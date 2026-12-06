@@ -1,0 +1,276 @@
+"""Step P1-09: Release packaging from external YAML template with manifest SHA-256 and safe cleanup."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from pilot.adapters.code_repo import CodeRepoClient, CodeRepoError
+from pilot.core.state_machine import Order, OrderStore, Stage
+
+
+class PathTraversalError(ValueError):
+    """Raised when a path attempts to escape its permitted root directory."""
+
+
+@dataclass(frozen=True)
+class VersionBucketRule:
+    prefix: str
+    bucket: str
+
+
+@dataclass(frozen=True)
+class PackageTemplate:
+    default_bucket: str
+    version_buckets: tuple[VersionBucketRule, ...]
+    app_subdir: str = "01_app"
+    sql_subdir: str = "02_sql"
+    doc_subdir: str = "03_doc"
+
+    def resolve_bucket(self, version_name: str) -> tuple[str, bool]:
+        """Return (bucket_name, matched_known_prefix)."""
+        for rule in self.version_buckets:
+            if version_name.startswith(rule.prefix):
+                return rule.bucket, True
+        return self.default_bucket, False
+
+
+def load_package_template(path: Path | str) -> PackageTemplate:
+    """Load external YAML packaging layout configuration."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("packaging template must be a YAML mapping")
+    section = raw.get("packaging", raw)
+    if not isinstance(section, dict):
+        raise ValueError("packaging section must be a mapping")
+    rules_raw = section.get("version_buckets", [])
+    rules = tuple(
+        VersionBucketRule(prefix=str(r["prefix"]), bucket=str(r["bucket"]))
+        for r in rules_raw
+        if isinstance(r, dict) and r.get("prefix") and r.get("bucket")
+    )
+    subdirs = section.get("subdirs", {})
+    if not isinstance(subdirs, dict):
+        subdirs = {}
+    return PackageTemplate(
+        default_bucket=str(section.get("default_bucket", "DEMO-DEFAULT")),
+        version_buckets=rules,
+        app_subdir=str(subdirs.get("app", "01_app")),
+        sql_subdir=str(subdirs.get("sql", "02_sql")),
+        doc_subdir=str(subdirs.get("doc", "03_doc")),
+    )
+
+
+def compute_manifest_sha256(file_hashes: dict[str, str]) -> str:
+    """Canonical manifest SHA-256 matching VersionRelay API v1."""
+    payload = json.dumps(sorted(file_hashes.items()), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _ensure_within(root: Path, candidate: Path) -> Path:
+    root_resolved = root.resolve()
+    cand_resolved = candidate.resolve()
+    if cand_resolved == root_resolved:
+        raise PathTraversalError("target path must be a strict child of work root")
+    try:
+        cand_resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise PathTraversalError("target path escapes permitted work root") from exc
+    return cand_resolved
+
+
+def safe_cleanup_workdir(work_root: Path, order_subdir: str | Path) -> bool:
+    """Safely remove a single local per-order scratch directory inside work_root.
+
+    Strictly rejects '..' path traversal, absolute escapes, or work_root itself.
+    """
+    raw_str = str(order_subdir)
+    if not raw_str.strip() or ".." in Path(raw_str).parts or Path(raw_str).is_absolute():
+        raise PathTraversalError("unsafe workdir path rejected")
+    target = _ensure_within(work_root, work_root / order_subdir)
+    if not target.exists():
+        return False
+    if not target.is_dir() or target.is_symlink():
+        raise PathTraversalError("target workdir must be a real directory")
+    shutil.rmtree(target)
+    return True
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member_path = Path(info.filename)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise PathTraversalError(f"unsafe zip member rejected: {info.filename}")
+            target = _ensure_within(dest_dir, dest_dir / member_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(info.filename))
+            extracted.append(target)
+    return extracted
+
+
+def run_package_step(
+    store: OrderStore,
+    order_id: str,
+    *,
+    template: PackageTemplate,
+    artifacts_dir: Path,
+    work_root: Path,
+    code_repo: CodeRepoClient,
+    actor: str = "system",
+) -> Order:
+    """Package verified build artifact + read-only manuals into 3-directory layout with manifest SHA-256."""
+    order = store.get_order(order_id)
+    if order.stage != Stage.PACKAGE:
+        raise ValueError(f"expected order in PACKAGE, got {order.stage.value}")
+
+    build_info = order.plan.get("build", {})
+    artifact_file = str(build_info.get("artifact_file", "")).strip()
+    if not artifact_file:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="MISSING_BUILD_ARTIFACT",
+            reason_message="缺少构建产物记录，请先完成构建步骤",
+            actor=actor,
+            evidence={"stage": Stage.PACKAGE.value},
+        )
+
+    artifact_path = artifacts_dir / Path(artifact_file).name
+    if not artifact_path.is_file():
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="MISSING_BUILD_ARTIFACT",
+            reason_message="构建产物文件不存在，请重新下载或重试构建",
+            actor=actor,
+            evidence={"artifact_file": Path(artifact_file).name},
+        )
+
+    bucket, matched_prefix = template.resolve_bucket(order.version_name)
+    warnings: list[dict[str, Any]] = []
+    if not matched_prefix:
+        warnings.append(
+            {
+                "code": "UNRECOGNIZED_VERSION_PREFIX",
+                "message": f"版本号 {order.version_name} 未命中预设前缀规则，已自动归入默认目录 {bucket}",
+                "bucket": bucket,
+            }
+        )
+
+    order_rel_dir = f"pkg_{order.id}"
+    pkg_dir = _ensure_within(work_root, work_root / order_rel_dir)
+    if pkg_dir.exists():
+        safe_cleanup_workdir(work_root, order_rel_dir)
+
+    app_dir = pkg_dir / template.app_subdir
+    sql_dir = pkg_dir / template.sql_subdir
+    doc_dir = pkg_dir / template.doc_subdir
+    app_dir.mkdir(parents=True, exist_ok=True)
+    sql_dir.mkdir(parents=True, exist_ok=True)
+    doc_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        _safe_extract_zip(artifact_path, app_dir)
+    except (zipfile.BadZipFile, PathTraversalError) as exc:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="PACKAGE_EXTRACT_FAILED",
+            reason_message=f"解包构建产物失败：{exc}",
+            actor=actor,
+            evidence={"artifact_file": Path(artifact_file).name},
+        )
+
+    entries = order.plan.get("entries", [])
+    try:
+        for entry in entries:
+            module = str(entry["module"])
+            repo = str(entry["repo"])
+            manual_path = str(entry["manual_path"])
+            manual_text = code_repo.get_file_text(repo, manual_path)
+            if manual_text is None:
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code="MANUAL_FETCH_FAILED",
+                    reason_message=f"拉取模块 {module} 变更手册失败：{manual_path}",
+                    actor=actor,
+                    evidence={"module": module, "manual_path": manual_path},
+                )
+            manual_name = f"{module}_{Path(manual_path).name}"
+            (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
+
+            if bool(entry.get("sql_flag", False)):
+                # Record SQL manifest marker (read-only metadata; actual scripts stay in repo/zip).
+                marker = (
+                    f"-- module: {module}\n"
+                    f"-- repo: {repo}\n"
+                    f"-- commit: {entry['commit']}\n"
+                )
+                (sql_dir / f"{module}_sql_manifest.txt").write_text(marker, encoding="utf-8")
+    except CodeRepoError as exc:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="MANUAL_FETCH_FAILED",
+            reason_message=str(exc),
+            actor=actor,
+            evidence={"source": "code_repo"},
+        )
+
+    # Collect deterministic file inventory (excluding manifest.json itself from the relay file hash map).
+    files_spec: list[dict[str, Any]] = []
+    file_hashes: dict[str, str] = {}
+    for file_path in sorted(p for p in pkg_dir.rglob("*") if p.is_file()):
+        rel_posix = file_path.relative_to(pkg_dir).as_posix()
+        raw = file_path.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        file_hashes[rel_posix] = sha
+        files_spec.append({"rel": rel_posix, "size": len(raw), "sha256": sha})
+
+    manifest_sha256 = compute_manifest_sha256(file_hashes)
+    manifest_doc = {
+        "order_id": order.id,
+        "version_name": order.version_name,
+        "bucket": bucket,
+        "target_path": f"{bucket}/{order.version_name}",
+        "manifest_sha256": manifest_sha256,
+        "files": files_spec,
+        "warnings": warnings,
+    }
+    (pkg_dir / "manifest.json").write_text(
+        json.dumps(manifest_doc, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+    updated_plan = dict(order.plan)
+    updated_plan["package"] = {
+        "order_rel_dir": order_rel_dir,
+        "bucket": bucket,
+        "target_path": f"{bucket}/{order.version_name}",
+        "file_count": len(files_spec),
+        "files": files_spec,
+        "manifest_sha256": manifest_sha256,
+        "warnings": warnings,
+    }
+    store.update_plan(order_id, plan=updated_plan, actor=actor)
+    return store.transition(
+        order_id,
+        Stage.INGEST,
+        actor=actor,
+        checkpoint="PACKAGE_READY",
+        evidence={
+            "bucket": bucket,
+            "target_path": f"{bucket}/{order.version_name}",
+            "file_count": len(files_spec),
+            "manifest_sha256": manifest_sha256,
+            "warnings": warnings,
+        },
+    )

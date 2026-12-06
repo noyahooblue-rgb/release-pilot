@@ -1,0 +1,15 @@
+# External packaging layout template for the fictional Demo Release structure (P1-09).
+# Site deployments provide their own external YAML outside the repository (R2/R3/R9).
+packaging:
+  default_bucket: "DEMO-DEFAULT"
+  version_buckets:
+    - prefix: "DEMO-G-APP_"
+      bucket: "DEMO-G-APP"
+    - prefix: "DEMO-G-PAY_"
+      bucket: "DEMO-G-PAY"
+    - prefix: "DEMO-G-WEB_"
+      bucket: "DEMO-G-WEB"
+  subdirs:
+    app: "01_app"
+    sql: "02_sql"
+    doc: "03_doc"
