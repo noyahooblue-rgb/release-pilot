@@ -340,6 +340,34 @@ class OrderStore:
             )
         return self.get_order(order_id)
 
+    def update_plan(
+        self,
+        order_id: str,
+        *,
+        plan: dict[str, Any],
+        actor: str = "system",
+    ) -> Order:
+        now = utc_now_iso()
+        plan_json = self._clean_evidence(plan)
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT id FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                raise OrderNotFoundError(order_id)
+            conn.execute(
+                "UPDATE orders SET plan_json = ?, updated_at = ? WHERE id = ?",
+                (plan_json, now, order_id),
+            )
+            self._audit.record(
+                "state_transition",
+                actor=actor,
+                order_id=order_id,
+                action="update_plan",
+                status_code=200,
+                detail={"keys": sorted(plan.keys())},
+                conn=conn,
+            )
+        return self.get_order(order_id)
+
     def update_checkpoint(
         self,
         order_id: str,
