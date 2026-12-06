@@ -101,8 +101,12 @@ class _DataBlob(ctypes.Structure):
 
 
 def _dpapi_protect(data: bytes) -> bytes:  # pragma: no cover - exercised on Windows CI
-    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if sys.platform != "win32":
+        raise RuntimeError("DPAPI requires Windows")
+    windll = ctypes.windll
+    crypt32 = windll.crypt32
+    kernel32 = windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     buf = ctypes.create_string_buffer(data, len(data))
     blob_in = _DataBlob(len(data), buf)
     blob_out = _DataBlob()
@@ -113,12 +117,16 @@ def _dpapi_protect(data: bytes) -> bytes:  # pragma: no cover - exercised on Win
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
 def _dpapi_unprotect(data: bytes) -> bytes:  # pragma: no cover - exercised on Windows CI
-    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if sys.platform != "win32":
+        raise RuntimeError("DPAPI requires Windows")
+    windll = ctypes.windll
+    crypt32 = windll.crypt32
+    kernel32 = windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     buf = ctypes.create_string_buffer(data, len(data))
     blob_in = _DataBlob(len(data), buf)
     blob_out = _DataBlob()
@@ -129,7 +137,7 @@ def _dpapi_unprotect(data: bytes) -> bytes:  # pragma: no cover - exercised on W
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
 def default_crypto_backend(store_dir: Path, *, prefer_dpapi: bool = True) -> CryptoBackend:
