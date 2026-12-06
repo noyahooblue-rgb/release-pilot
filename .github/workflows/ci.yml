@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["gemini/**"]
+  pull_request:
+    branches: ["main", "gemini/**"]
+
+jobs:
+  test-and-gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type check (mypy pilot/core strict)
+        run: mypy pilot/core
+
+      - name: Safety & hygiene gate (R1/R2/R4/R9)
+        run: python tools/gate.py
+
+      - name: Run unit tests (pytest)
+        run: pytest -v
