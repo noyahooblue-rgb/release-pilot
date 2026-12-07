@@ -1,0 +1,551 @@
+"""Release order state machine, SQLite WAL persistence, and crash-safe resume (P1-02)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, Protocol
+
+from pilot.core.audit import AuditLogger, utc_now_iso
+from pilot.core.config import PilotConfig
+from pilot.core.db import Database
+from pilot.core.sanitize import SecretRedactor
+
+
+class Stage(StrEnum):
+    DRAFT = "DRAFT"
+    COLLECT_PLAN = "COLLECT_PLAN"
+    CHECK_MATERIALS = "CHECK_MATERIALS"
+    BUILD = "BUILD"
+    PACKAGE = "PACKAGE"
+    INGEST = "INGEST"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    PUBLISHING = "PUBLISHING"
+    PUBLISHED = "PUBLISHED"
+    NEEDS_ACTION = "NEEDS_ACTION"
+    CANCELLED = "CANCELLED"
+
+
+TERMINAL_STAGES: frozenset[Stage] = frozenset({Stage.PUBLISHED, Stage.CANCELLED})
+
+ACTIVE_EXECUTION_STAGES: frozenset[Stage] = frozenset(
+    {
+        Stage.COLLECT_PLAN,
+        Stage.CHECK_MATERIALS,
+        Stage.BUILD,
+        Stage.PACKAGE,
+        Stage.INGEST,
+        Stage.PUBLISHING,
+    }
+)
+
+# Legal directed state transitions.
+ALLOWED_TRANSITIONS: dict[Stage, frozenset[Stage]] = {
+    Stage.DRAFT: frozenset({Stage.COLLECT_PLAN, Stage.CANCELLED}),
+    Stage.COLLECT_PLAN: frozenset({Stage.CHECK_MATERIALS, Stage.NEEDS_ACTION, Stage.CANCELLED}),
+    Stage.CHECK_MATERIALS: frozenset({Stage.BUILD, Stage.NEEDS_ACTION, Stage.CANCELLED}),
+    Stage.BUILD: frozenset({Stage.PACKAGE, Stage.NEEDS_ACTION, Stage.CANCELLED}),
+    Stage.PACKAGE: frozenset({Stage.INGEST, Stage.NEEDS_ACTION, Stage.CANCELLED}),
+    Stage.INGEST: frozenset({Stage.PENDING_APPROVAL, Stage.NEEDS_ACTION, Stage.CANCELLED}),
+    Stage.PENDING_APPROVAL: frozenset({Stage.PUBLISHING, Stage.NEEDS_ACTION, Stage.CANCELLED}),
+    Stage.PUBLISHING: frozenset({Stage.PUBLISHED, Stage.NEEDS_ACTION}),
+    Stage.NEEDS_ACTION: frozenset(
+        {
+            Stage.COLLECT_PLAN,
+            Stage.CHECK_MATERIALS,
+            Stage.BUILD,
+            Stage.PACKAGE,
+            Stage.INGEST,
+            Stage.PENDING_APPROVAL,
+            Stage.PUBLISHING,
+            Stage.CANCELLED,
+        }
+    ),
+    Stage.PUBLISHED: frozenset(),
+    Stage.CANCELLED: frozenset(),
+}
+
+PREVIOUS_STAGE: dict[Stage, Stage] = {
+    Stage.CHECK_MATERIALS: Stage.COLLECT_PLAN,
+    Stage.BUILD: Stage.CHECK_MATERIALS,
+    Stage.PACKAGE: Stage.BUILD,
+    Stage.INGEST: Stage.PACKAGE,
+    Stage.PENDING_APPROVAL: Stage.INGEST,
+    Stage.PUBLISHING: Stage.PENDING_APPROVAL,
+}
+
+NEXT_STAGE: dict[Stage, Stage] = {
+    Stage.COLLECT_PLAN: Stage.CHECK_MATERIALS,
+    Stage.CHECK_MATERIALS: Stage.BUILD,
+    Stage.BUILD: Stage.PACKAGE,
+    Stage.PACKAGE: Stage.INGEST,
+    Stage.INGEST: Stage.PENDING_APPROVAL,
+}
+
+
+class InvalidTransitionError(ValueError):
+    """Raised when a requested stage transition is forbidden by the state machine."""
+
+
+class DuplicateActiveOrderError(ValueError):
+    """Raised when an active (non-terminal) order already exists for the same version_name."""
+
+
+class OrderNotFoundError(KeyError):
+    """Raised when an order ID does not exist."""
+
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    version_name: str
+    stage: Stage
+    checkpoint: str
+    external_ref: str
+    failed_stage: str
+    reason_code: str
+    reason_message: str
+    evidence: dict[str, Any]
+    plan: dict[str, Any]
+    step_started_at: str
+    created_by: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class TransitionRecord:
+    id: int
+    order_id: str
+    from_stage: str
+    to_stage: str
+    checkpoint: str
+    actor: str
+    reason_code: str
+    evidence: dict[str, Any]
+    created_at: str
+
+
+class ResumeHandler(Protocol):
+    """Pluggable recovery hook invoked on startup for interrupted active orders."""
+
+    def resume_order(self, order: Order) -> tuple[Stage, str, dict[str, Any]] | None:
+        """Return (next_stage, checkpoint, evidence) if recovered cleanly, or None if uncertain."""
+        ...
+
+
+def _row_to_order(row: sqlite3.Row) -> Order:
+    return Order(
+        id=str(row["id"]),
+        version_name=str(row["version_name"]),
+        stage=Stage(str(row["stage"])),
+        checkpoint=str(row["checkpoint"]),
+        external_ref=str(row["external_ref"]),
+        failed_stage=str(row["failed_stage"]),
+        reason_code=str(row["reason_code"]),
+        reason_message=str(row["reason_message"]),
+        evidence=json.loads(str(row["evidence_json"]) or "{}"),
+        plan=json.loads(str(row["plan_json"]) or "{}"),
+        step_started_at=str(row["step_started_at"]),
+        created_by=str(row["created_by"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+class OrderStore:
+    """Transactional SQLite WAL state machine for ReleasePilot orders."""
+
+    def __init__(
+        self,
+        db: Database,
+        config: PilotConfig,
+        redactor: SecretRedactor,
+        audit: AuditLogger,
+    ) -> None:
+        self._db = db
+        self._config = config
+        self._redactor = redactor
+        self._audit = audit
+
+    def _clean_text(self, text: str) -> str:
+        return self._redactor.redact(text, scrub_paths=True)
+
+    def _clean_evidence(self, evidence: dict[str, Any] | None) -> str:
+        raw = json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)
+        return self._redactor.redact(raw, scrub_paths=True)
+
+    def create_order(
+        self,
+        *,
+        version_name: str,
+        actor: str,
+        plan: dict[str, Any] | None = None,
+    ) -> Order:
+        vname = version_name.strip()
+        if not vname:
+            raise ValueError("version_name must not be empty")
+        order_id = f"rp-{uuid.uuid4().hex[:12]}"
+        now = utc_now_iso()
+        plan_json = json.dumps(plan or {}, ensure_ascii=False, sort_keys=True)
+        try:
+            with self._db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO orders "
+                    "(id, version_name, stage, checkpoint, external_ref, failed_stage, "
+                    "reason_code, reason_message, evidence_json, plan_json, step_started_at, "
+                    "created_by, created_at, updated_at) "
+                    "VALUES (?, ?, ?, '', '', '', '', '', '{}', ?, ?, ?, ?, ?)",
+                    (order_id, vname, Stage.DRAFT.value, plan_json, now, actor, now, now),
+                )
+                conn.execute(
+                    "INSERT INTO order_transitions "
+                    "(order_id, from_stage, to_stage, checkpoint, actor, reason_code, evidence_json, created_at) "
+                    "VALUES (?, '', ?, 'CREATED', ?, '', '{}', ?)",
+                    (order_id, Stage.DRAFT.value, actor, now),
+                )
+                self._audit.record(
+                    "order_create",
+                    actor=actor,
+                    order_id=order_id,
+                    action="create_order",
+                    status_code=201,
+                    detail={"version_name": vname},
+                    conn=conn,
+                )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateActiveOrderError(
+                f"active release order already exists for version {vname}"
+            ) from exc
+        return self.get_order(order_id)
+
+    def get_order(self, order_id: str) -> Order:
+        with self._db.read() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            raise OrderNotFoundError(order_id)
+        return _row_to_order(row)
+
+    def list_orders(self, *, limit: int = 100) -> list[Order]:
+        with self._db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM orders ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+        return [_row_to_order(r) for r in rows]
+
+    def list_transitions(self, order_id: str) -> list[TransitionRecord]:
+        with self._db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM order_transitions WHERE order_id = ? ORDER BY id ASC",
+                (order_id,),
+            ).fetchall()
+        return [
+            TransitionRecord(
+                id=int(r["id"]),
+                order_id=str(r["order_id"]),
+                from_stage=str(r["from_stage"]),
+                to_stage=str(r["to_stage"]),
+                checkpoint=str(r["checkpoint"]),
+                actor=str(r["actor"]),
+                reason_code=str(r["reason_code"]),
+                evidence=json.loads(str(r["evidence_json"]) or "{}"),
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def transition(
+        self,
+        order_id: str,
+        to_stage: Stage,
+        *,
+        actor: str,
+        checkpoint: str = "",
+        external_ref: str | None = None,
+        reason_code: str = "",
+        reason_message: str = "",
+        evidence: dict[str, Any] | None = None,
+    ) -> Order:
+        now = utc_now_iso()
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                raise OrderNotFoundError(order_id)
+            cur = _row_to_order(row)
+            allowed = ALLOWED_TRANSITIONS.get(cur.stage, frozenset())
+            if to_stage not in allowed:
+                raise InvalidTransitionError(
+                    f"illegal transition {cur.stage.value} -> {to_stage.value}"
+                )
+
+            new_failed_stage = cur.stage.value if to_stage == Stage.NEEDS_ACTION else ""
+            new_ext_ref = cur.external_ref if external_ref is None else external_ref
+            if to_stage != cur.stage and to_stage != Stage.NEEDS_ACTION and external_ref is None:
+                # Moving to a new stage clears stale external_ref unless explicitly passed.
+                new_ext_ref = ""
+            clean_msg = self._clean_text(reason_message)
+            ev_json = self._clean_evidence(evidence)
+            step_started = now if to_stage in ACTIVE_EXECUTION_STAGES else cur.step_started_at
+
+            conn.execute(
+                "UPDATE orders SET stage = ?, checkpoint = ?, external_ref = ?, "
+                "failed_stage = ?, reason_code = ?, reason_message = ?, evidence_json = ?, "
+                "step_started_at = ?, updated_at = ? WHERE id = ?",
+                (
+                    to_stage.value,
+                    checkpoint,
+                    new_ext_ref,
+                    new_failed_stage,
+                    reason_code,
+                    clean_msg,
+                    ev_json,
+                    step_started,
+                    now,
+                    order_id,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO order_transitions "
+                "(order_id, from_stage, to_stage, checkpoint, actor, reason_code, evidence_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    order_id,
+                    cur.stage.value,
+                    to_stage.value,
+                    checkpoint,
+                    actor,
+                    reason_code,
+                    ev_json,
+                    now,
+                ),
+            )
+            self._audit.record(
+                "state_transition",
+                actor=actor,
+                order_id=order_id,
+                action=f"{cur.stage.value}->{to_stage.value}",
+                status_code=200,
+                detail={
+                    "from": cur.stage.value,
+                    "to": to_stage.value,
+                    "checkpoint": checkpoint,
+                    "reason_code": reason_code,
+                },
+                conn=conn,
+            )
+        return self.get_order(order_id)
+
+    def update_plan(
+        self,
+        order_id: str,
+        *,
+        plan: dict[str, Any],
+        actor: str = "system",
+    ) -> Order:
+        now = utc_now_iso()
+        plan_json = self._clean_evidence(plan)
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT id FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                raise OrderNotFoundError(order_id)
+            conn.execute(
+                "UPDATE orders SET plan_json = ?, updated_at = ? WHERE id = ?",
+                (plan_json, now, order_id),
+            )
+            self._audit.record(
+                "state_transition",
+                actor=actor,
+                order_id=order_id,
+                action="update_plan",
+                status_code=200,
+                detail={"keys": sorted(plan.keys())},
+                conn=conn,
+            )
+        return self.get_order(order_id)
+
+    def update_checkpoint(
+        self,
+        order_id: str,
+        *,
+        checkpoint: str,
+        actor: str = "system",
+        external_ref: str | None = None,
+        evidence: dict[str, Any] | None = None,
+    ) -> Order:
+        now = utc_now_iso()
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                raise OrderNotFoundError(order_id)
+            cur = _row_to_order(row)
+            if cur.stage in TERMINAL_STAGES or cur.stage == Stage.NEEDS_ACTION:
+                raise InvalidTransitionError(
+                    f"cannot update checkpoint in stage {cur.stage.value}"
+                )
+            new_ext = cur.external_ref if external_ref is None else external_ref
+            ev_json = (
+                self._clean_evidence(evidence)
+                if evidence is not None
+                else str(row["evidence_json"])
+            )
+            conn.execute(
+                "UPDATE orders SET checkpoint = ?, external_ref = ?, evidence_json = ?, updated_at = ? "
+                "WHERE id = ?",
+                (checkpoint, new_ext, ev_json, now, order_id),
+            )
+            conn.execute(
+                "INSERT INTO order_transitions "
+                "(order_id, from_stage, to_stage, checkpoint, actor, reason_code, evidence_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, '', ?, ?)",
+                (order_id, cur.stage.value, cur.stage.value, checkpoint, actor, ev_json, now),
+            )
+        return self.get_order(order_id)
+
+    def fail_to_needs_action(
+        self,
+        order_id: str,
+        *,
+        reason_code: str,
+        reason_message: str,
+        actor: str = "system",
+        evidence: dict[str, Any] | None = None,
+    ) -> Order:
+        return self.transition(
+            order_id,
+            Stage.NEEDS_ACTION,
+            actor=actor,
+            checkpoint="BLOCKED",
+            reason_code=reason_code,
+            reason_message=reason_message,
+            evidence=evidence,
+        )
+
+    def manual_action(self, order_id: str, *, action: str, actor: str) -> Order:
+        cur = self.get_order(order_id)
+        if cur.stage != Stage.NEEDS_ACTION:
+            raise InvalidTransitionError(
+                f"manual action '{action}' requires stage NEEDS_ACTION, got {cur.stage.value}"
+            )
+        failed = Stage(cur.failed_stage) if cur.failed_stage else Stage.COLLECT_PLAN
+        if action == "retry":
+            target = failed
+        elif action == "rollback":
+            if failed not in PREVIOUS_STAGE:
+                raise InvalidTransitionError(f"cannot rollback from stage {failed.value}")
+            target = PREVIOUS_STAGE[failed]
+        elif action == "cancel":
+            target = Stage.CANCELLED
+        elif action == "skip":
+            if failed.value not in self._config.skippable_stages:
+                raise InvalidTransitionError(
+                    f"stage {failed.value} is not configured as skippable"
+                )
+            if failed not in NEXT_STAGE:
+                raise InvalidTransitionError(f"stage {failed.value} has no skippable next stage")
+            target = NEXT_STAGE[failed]
+        else:
+            raise ValueError(f"unknown manual action: {action}")
+
+        self._audit.record(
+            "manual_action",
+            actor=actor,
+            order_id=order_id,
+            action=action,
+            status_code=200,
+            detail={"failed_stage": failed.value, "target_stage": target.value},
+        )
+        return self.transition(
+            order_id,
+            target,
+            actor=actor,
+            checkpoint=f"MANUAL_{action.upper()}",
+            reason_code="",
+            reason_message="",
+            evidence={"manual_action": action, "actor": actor},
+        )
+
+    def check_timeouts(self, *, now: datetime | None = None) -> list[Order]:
+        """Transition any active execution order exceeding its configured step timeout."""
+        ref_now = now or datetime.now(UTC)
+        timed_out: list[Order] = []
+        with self._db.read() as conn:
+            placeholders = ",".join("?" for _ in ACTIVE_EXECUTION_STAGES)
+            rows = conn.execute(
+                f"SELECT * FROM orders WHERE stage IN ({placeholders})",
+                tuple(s.value for s in ACTIVE_EXECUTION_STAGES),
+            ).fetchall()
+        for row in rows:
+            order = _row_to_order(row)
+            if not order.step_started_at:
+                continue
+            started = datetime.fromisoformat(order.step_started_at)
+            limit_sec = self._config.timeout_for(order.stage.value)
+            elapsed = (ref_now - started).total_seconds()
+            if elapsed > limit_sec:
+                updated = self.fail_to_needs_action(
+                    order.id,
+                    reason_code="STEP_TIMEOUT",
+                    reason_message=f"步骤 {order.stage.value} 执行超时（已耗时 {int(elapsed)} 秒，上限 {limit_sec} 秒）",
+                    actor="system",
+                    evidence={
+                        "stage": order.stage.value,
+                        "elapsed_seconds": int(elapsed),
+                        "timeout_seconds": limit_sec,
+                    },
+                )
+                timed_out.append(updated)
+        return timed_out
+
+    def resume_incomplete_orders(
+        self,
+        handler: ResumeHandler | None = None,
+    ) -> list[Order]:
+        """Scan interrupted active orders on startup and resume safely or flag RESUME_UNCERTAIN."""
+        resumed: list[Order] = []
+        with self._db.read() as conn:
+            placeholders = ",".join("?" for _ in ACTIVE_EXECUTION_STAGES)
+            rows = conn.execute(
+                f"SELECT * FROM orders WHERE stage IN ({placeholders}) ORDER BY created_at ASC",
+                tuple(s.value for s in ACTIVE_EXECUTION_STAGES),
+            ).fetchall()
+
+        for row in rows:
+            order = _row_to_order(row)
+            outcome = handler.resume_order(order) if handler is not None else None
+            if outcome is not None:
+                next_stage, next_cp, ev = outcome
+                if next_stage == order.stage:
+                    updated = self.update_checkpoint(
+                        order.id,
+                        checkpoint=next_cp,
+                        actor="system",
+                        evidence=ev,
+                    )
+                else:
+                    updated = self.transition(
+                        order.id,
+                        next_stage,
+                        actor="system",
+                        checkpoint=next_cp,
+                        evidence=ev,
+                    )
+                resumed.append(updated)
+            else:
+                updated = self.fail_to_needs_action(
+                    order.id,
+                    reason_code="RESUME_UNCERTAIN",
+                    reason_message="服务重启后无法自动确认中断步骤状态，请人工核对后重试或退回",
+                    actor="system",
+                    evidence={
+                        "interrupted_stage": order.stage.value,
+                        "last_checkpoint": order.checkpoint,
+                        "external_ref": order.external_ref,
+                    },
+                )
+                resumed.append(updated)
+        return resumed

@@ -1,0 +1,72 @@
+"""Typed runtime configuration for ReleasePilot."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_STEP_TIMEOUTS: dict[str, int] = {
+    "COLLECT_PLAN": 300,
+    "CHECK_MATERIALS": 300,
+    "BUILD": 1800,
+    "PACKAGE": 600,
+    "INGEST": 900,
+    "PUBLISHING": 900,
+}
+
+
+@dataclass
+class PilotConfig:
+    """Application configuration loaded from YAML or constructed in tests."""
+
+    data_dir: Path = field(default_factory=lambda: Path(".pilot-data"))
+    site_config_dir: Path | None = None
+    host: str = "127.0.0.1"
+    port: int = 8090
+    poll_interval_sec: float = 5.0
+    max_relay_ingest_concurrency: int = 2
+    skippable_stages: list[str] = field(default_factory=list)
+    step_timeouts: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_STEP_TIMEOUTS))
+    llm_enabled: bool = False
+    llm_endpoint: str = ""
+    llm_max_log_chars: int = 8000
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "pilot.db"
+
+    @property
+    def credentials_dir(self) -> Path:
+        return self.data_dir / "credentials"
+
+    @property
+    def work_dir(self) -> Path:
+        return self.data_dir / "work"
+
+    def timeout_for(self, stage_name: str) -> int:
+        return int(self.step_timeouts.get(stage_name, 600))
+
+    @classmethod
+    def from_yaml(cls, path: Path) -> PilotConfig:
+        raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        timeouts = dict(DEFAULT_STEP_TIMEOUTS)
+        if isinstance(raw.get("step_timeouts"), dict):
+            for k, v in raw["step_timeouts"].items():
+                timeouts[str(k)] = int(v)
+        site_dir_raw = raw.get("site_config_dir")
+        return cls(
+            data_dir=Path(str(raw.get("data_dir", ".pilot-data"))),
+            site_config_dir=Path(str(site_dir_raw)) if site_dir_raw else None,
+            host=str(raw.get("host", "127.0.0.1")),
+            port=int(raw.get("port", 8090)),
+            poll_interval_sec=float(raw.get("poll_interval_sec", 5.0)),
+            max_relay_ingest_concurrency=min(2, max(1, int(raw.get("max_relay_ingest_concurrency", 2)))),
+            skippable_stages=[str(s) for s in raw.get("skippable_stages", [])],
+            step_timeouts=timeouts,
+            llm_enabled=bool(raw.get("llm_enabled", False)),
+            llm_endpoint=str(raw.get("llm_endpoint", "")),
+            llm_max_log_chars=int(raw.get("llm_max_log_chars", 8000)),
+        )

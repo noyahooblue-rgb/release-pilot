@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ReleasePilot 发版工作台</title>
+  <link rel="stylesheet" href="/static/tokens.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">ReleasePilot 发版工作台</div>
+    <div>
+      {% if session %}
+        <span class="badge">{{ session.username }}（{{ session.role }}）</span>
+      {% else %}
+        <span class="badge badge-warn">未登录</span>
+      {% endif %}
+    </div>
+  </header>
+  <main class="container">
+    <section class="card" id="rp-orders-section">
+      <h2>发版单列表</h2>
+      {% if orders %}
+        {% for o in orders %}
+          <article class="card" data-order-id="{{ o.id }}">
+            <div><strong>{{ o.version_name }}</strong> <span class="badge">{{ o.stage.value }}</span></div>
+            <div style="font-size:13px;color:var(--ink-soft)">单号：{{ o.id }} · 创建人：{{ o.created_by }}</div>
+            {% if can_approve and o.stage.value == "PENDING_APPROVAL" %}
+              <button class="btn rp-approve-btn" data-order-id="{{ o.id }}">放行发布</button>
+            {% endif %}
+          </article>
+        {% endfor %}
+      {% else %}
+        <p style="color:var(--ink-soft)">当前暂无发版单。</p>
+      {% endif %}
+    </section>
+  </main>
+</body>
+</html>

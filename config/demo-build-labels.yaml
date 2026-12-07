@@ -1,0 +1,12 @@
+# External build platform label configuration for the fictional Demo Build Platform (P1-07).
+# Site deployments provide their own external YAML outside the repository (R2/R3/R9).
+build_labels:
+  default_batch: "B44"
+  default_region: "DEMO-REGION"
+  default_type: "FULL"
+  field_names:
+    version: "label_version"
+    batch: "label_batch"
+    region: "label_region"
+    type: "label_type"
+    joblist: "joblist"

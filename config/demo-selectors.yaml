@@ -1,0 +1,25 @@
+# External selector configuration for the fictional Demo Asset Platform (P1-05).
+# Site deployments supply their own external YAML file outside the repository (R2/R3/R9).
+selectors:
+  login_form: "#asset-login-form"
+  username_input: "#asset-user"
+  password_input: "#asset-pass"
+  submit_button: "#asset-submit"
+  release_list_table: "#release-list-table"
+  order_link: "#release-list-table a.order-link"
+  next_page: "#next-page"
+  order_title: "#order-title"
+  order_version: "#order-version"
+  entries_table: "#req-entries-table"
+  entry_row: "tbody tr.req-row"
+  col_module: "td.col-module"
+  col_repo: "td.col-repo"
+  col_branch: "td.col-branch"
+  col_commit: "td.col-commit"
+  col_manual: "td.col-manual"
+  col_sql: "td.col-sql"
+  sql_true_values:
+    - "是"
+    - "true"
+    - "1"
+    - "yes"
