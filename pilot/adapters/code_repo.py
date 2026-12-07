@@ -61,7 +61,7 @@ class CodeRepoClient:
     def _get(self, path: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
         attempts = 0
         last_retry_after = 0
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             while True:
                 attempts += 1
                 resp = client.get(path, headers=self._headers(), params=params)

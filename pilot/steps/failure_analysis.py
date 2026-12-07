@@ -187,7 +187,7 @@ def _query_optional_llm(
     }
     url = llm_config.base_url.rstrip("/") + "/chat/completions"
     try:
-        with httpx.Client(timeout=llm_config.timeout_sec) as client:
+        with httpx.Client(trust_env=False, timeout=llm_config.timeout_sec) as client:
             resp = client.post(url, json=payload, headers=headers)
         if resp.status_code >= 400:
             return ""

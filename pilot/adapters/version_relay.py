@@ -119,7 +119,7 @@ class VersionRelayClient:
             "idempotency_key": idempotency_key,
             "files": files,
         }
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.post("/api/v1/ingest", json=payload, headers=self._headers())
         _raise_for_relay_error(resp)
         result: dict[str, Any] = resp.json()
@@ -134,7 +134,7 @@ class VersionRelayClient:
         offset: int = 0,
     ) -> dict[str, Any]:
         clean = rel_path.strip("/")
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.put(
                 f"/api/v1/ingest/{session_id}/files/{clean}",
                 params={"offset": offset},
@@ -173,7 +173,7 @@ class VersionRelayClient:
         return offset
 
     def complete_ingest(self, session_id: str) -> dict[str, Any]:
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.post(
                 f"/api/v1/ingest/{session_id}/complete",
                 headers=self._headers(),
@@ -183,7 +183,7 @@ class VersionRelayClient:
         return result
 
     def seal(self, *, path: str, publish: bool = False) -> dict[str, Any]:
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.post(
                 "/api/v1/seal",
                 json={"path": path, "publish": publish},
@@ -195,14 +195,14 @@ class VersionRelayClient:
 
     def get_version_status(self, path: str) -> dict[str, Any]:
         clean = path.strip("/")
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.get(f"/api/v1/versions/{clean}", headers=self._headers())
         _raise_for_relay_error(resp)
         result: dict[str, Any] = resp.json()
         return result
 
     def get_job_status(self, job_id: str) -> dict[str, Any]:
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.get(f"/api/v1/jobs/{job_id}", headers=self._headers())
         _raise_for_relay_error(resp)
         result: dict[str, Any] = resp.json()

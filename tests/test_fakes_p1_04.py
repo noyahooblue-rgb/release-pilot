@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -28,7 +29,7 @@ def test_one_command_cluster_starts_all_four_fakes_healthy() -> None:
             "build_platform",
             "version_relay",
         }
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(trust_env=False) as client:
             for name, base_url in cluster.urls.items():
                 resp = client.get(f"{base_url}/health")
                 assert resp.status_code == 200, f"{name} unhealthy: {resp.text}"
@@ -48,21 +49,27 @@ def test_fake_asset_platform_fault_injections() -> None:
     r_ok = client.post("/login", data={"username": "dev-a", "password": "pw"}, follow_redirects=False)
     assert r_ok.status_code == 303
 
-    # 2. Pagination (page_size=2 across 3 orders -> page 1 has next-page, page 2 has DEMO-REQ-103)
-    p1 = client.get("/releases?page=1")
-    assert p1.status_code == 200 and 'id="next-page"' in p1.text
-    p2 = client.get("/releases?page=2")
-    assert p2.status_code == 200 and "DEMO-REQ-103" in p2.text
+    # 2. JS-rendered SPA shell: raw HTML has zero order rows; data is fetched from /api/releases*
+    raw_shell = client.get("/releases?page=1")
+    assert raw_shell.status_code == 200
+    assert "DEMO-REQ-101" not in raw_shell.text
+    assert "/api/releases" in raw_shell.text
+
+    # Pagination via /api/releases (page_size=2 across 3 orders -> page 1 has_next, page 2 has DEMO-REQ-103)
+    p1 = client.get("/api/releases?page=1")
+    assert p1.status_code == 200 and p1.json()["has_next"] is True
+    p2 = client.get("/api/releases?page=2")
+    assert p2.status_code == 200 and [o["order_no"] for o in p2.json()["orders"]] == ["DEMO-REQ-103"]
 
     # 3. Element rename injection
     client.post("/__control/faults", json={"rename_element": True})
-    renamed = client.get("/releases/DEMO-REQ-101")
-    assert "renamed-items-grid" in renamed.text and "req-entries-table" not in renamed.text
+    renamed = client.get("/api/releases/DEMO-REQ-101")
+    assert renamed.status_code == 200 and renamed.json()["table_id"] == "renamed-items-grid"
 
     # 4. Conflict commit injection
     client.post("/__control/faults", json={"rename_element": False, "conflict_commit": True})
-    conflict = client.get("/releases/DEMO-REQ-102")
-    assert "9999999fffffffffffffffffffffffffffffffff" in conflict.text
+    conflict = client.get("/api/releases/DEMO-REQ-102")
+    assert any(e["commit"] == "9999999fffffffffffffffffffffffffffffffff" for e in conflict.json()["entries"])
 
     # 5. Slow page injection
     client.post("/__control/faults", json={"slow_ms": 50})
@@ -229,3 +236,14 @@ def test_fake_version_relay_contract_and_d1_semantics() -> None:
     client.post(f"/api/v1/ingest/{sid_na}/complete", headers=hdr)
     p_na = client.post("/api/v1/seal", headers=hdr, json={"path": target, "publish": True})
     assert p_na.status_code == 202 and p_na.json()["state"] == "needs_action"
+
+
+def test_fake_cluster_and_adapters_ignore_socks_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: FakeCluster and intranet adapters must not fail with ValueError when ALL_PROXY=socks://... is set."""
+    monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "socks://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "socks://127.0.0.1:7890")
+    with FakeCluster(dynamic_ports=True) as cluster, httpx.Client(trust_env=False, timeout=5.0) as client:
+        for name, base_url in cluster.urls.items():
+            resp = client.get(f"{base_url}/health")
+            assert resp.status_code == 200, f"{name} unhealthy: {resp.text}"
