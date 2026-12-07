@@ -1,0 +1,109 @@
+openapi: 3.0.3
+info:
+  title: VersionRelay Open API v1 (ReleasePilot Contract Snapshot)
+  version: "0.9.1"
+  description: |
+    Contract snapshot aligned with VersionRelay 0.9 docs/api-v1.yaml plus D1 semantics:
+    POST /api/v1/seal on an already-sealed version with publish=true idempotently starts
+    or reuses the publish pipeline (202); publish=false returns current status (200).
+servers:
+  - url: /
+security:
+  - BearerToken: []
+components:
+  securitySchemes:
+    BearerToken:
+      type: http
+      scheme: bearer
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    IngestFileSpec:
+      type: object
+      required: [rel, size, sha256]
+      properties:
+        rel:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+    IngestCreateRequest:
+      type: object
+      required: [target_path, files]
+      properties:
+        target_path:
+          type: string
+          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-G-APP_V01.1Y_B44.10
+        idempotency_key:
+          type: string
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/IngestFileSpec'
+    SealRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-G-APP_V01.1Y_B44.10
+        publish:
+          type: boolean
+          default: false
+paths:
+  /api/v1/ingest:
+    post:
+      summary: "Create an ingest session (scope: ingest)"
+      responses:
+        "201": { description: Session created }
+        "200": { description: Idempotent replay of existing session }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+        "409": { description: Conflict }
+        "429": { description: Per-token concurrent ingest limit exceeded }
+  /api/v1/ingest/{id}/files/{file...}:
+    put:
+      summary: "Stream-upload one file in an ingest session with optional resume (scope: ingest)"
+      responses:
+        "200": { description: Chunk/file written }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+        "404": { description: Session or manifest file not found }
+  /api/v1/ingest/{id}/complete:
+    post:
+      summary: "Verify all uploaded file SHA-256 hashes and commit into target version (scope: ingest)"
+      responses:
+        "200": { description: Ingested }
+        "409": { description: Target layer sealed before commit }
+        "422": { description: SHA-256 or size mismatch }
+  /api/v1/seal:
+    post:
+      summary: "Seal a version/layer and optionally trigger publish (D1 idempotent semantics)"
+      responses:
+        "200": { description: Sealed or current status returned (publish=false) }
+        "202": { description: Publish pipeline started or reused (publish=true) }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+  /api/v1/versions/{rest...}:
+    get:
+      summary: "Query version/layer status and manifest SHA-256 (scope: read)"
+      responses:
+        "200": { description: Version status }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+  /api/v1/jobs/{id}:
+    get:
+      summary: "Poll seal/publish job status by job_id (scope: read)"
+      responses:
+        "200": { description: Job status }
+        "404": { description: Job not found }

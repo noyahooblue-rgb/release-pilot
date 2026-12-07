@@ -1,0 +1,362 @@
+"""Fake VersionRelay Open API v1 service aligned with docs/api-v1.yaml + §6 D1 semantics (P1-04)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+DEMO_RELAY_TOKENS: dict[str, set[str]] = {
+    "demo-relay-full-token": {"ingest", "seal", "read"},
+    "demo-relay-read-only": {"read"},
+}
+
+
+class IngestFileSpec(BaseModel):
+    rel: str
+    size: int
+    sha256: str
+
+
+class IngestCreateRequest(BaseModel):
+    target_path: str
+    idempotency_key: str = ""
+    files: list[IngestFileSpec]
+
+
+class SealRequest(BaseModel):
+    path: str
+    publish: bool = False
+
+
+class RelayFaultUpdate(BaseModel):
+    force_401: bool | None = None
+    force_403: bool | None = None
+    force_409_sealed: bool | None = None
+    force_409_conflict: bool | None = None
+    publish_needs_action: bool | None = None
+    publish_reason_code: str | None = None
+    publish_reason_message: str | None = None
+
+
+@dataclass
+class RelayFaults:
+    force_401: bool = False
+    force_403: bool = False
+    force_409_sealed: bool = False
+    force_409_conflict: bool = False
+    publish_needs_action: bool = False
+    publish_reason_code: str = "REMOTE_PRECHECK_CONFLICT"
+    publish_reason_message: str = "远端已存在同名不同内容文件，需人工清理后复检"
+
+
+@dataclass
+class IngestSession:
+    session_id: str
+    token: str
+    target_path: str
+    idempotency_key: str
+    specs: dict[str, IngestFileSpec]
+    buffers: dict[str, bytearray] = field(default_factory=dict)
+    completed: bool = False
+
+
+@dataclass
+class VersionRecord:
+    path: str
+    files: dict[str, str] = field(default_factory=dict)  # rel -> sha256
+    sealed: bool = False
+    manifest_sha256: str = ""
+    publish_job_id: str = ""
+    publish_state: str = "unsealed"
+
+
+@dataclass
+class RelayState:
+    faults: RelayFaults = field(default_factory=RelayFaults)
+    sessions: dict[str, IngestSession] = field(default_factory=dict)
+    idempotency_map: dict[str, str] = field(default_factory=dict)
+    versions: dict[str, VersionRecord] = field(default_factory=dict)
+    jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    audit_log: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _compute_manifest_sha256(files: dict[str, str]) -> str:
+    payload = json.dumps(sorted(files.items()), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def create_version_relay_app() -> FastAPI:
+    app = FastAPI(title="FakeVersionRelayAPIv1", version="0.9.0")
+    state = RelayState()
+    app.state.fake_state = state
+
+    def _err(status_code: int, code: str, message: str) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"code": code, "message": message})
+
+    def _auth(authorization: str | None, scope: str) -> str:
+        if state.faults.force_401:
+            raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "injected 401"})
+        if state.faults.force_403:
+            raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "injected 403"})
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "missing bearer token"})
+        token = authorization.split(" ", 1)[1].strip()
+        scopes = DEMO_RELAY_TOKENS.get(token)
+        if scopes is None:
+            raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "invalid token"})
+        if scope not in scopes:
+            raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": f"missing scope {scope}"})
+        return token
+
+    @app.exception_handler(HTTPException)
+    async def http_err_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+        if isinstance(exc.detail, dict) and "code" in exc.detail:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+        return JSONResponse(status_code=exc.status_code, content={"code": "HTTP_ERROR", "message": str(exc.detail)})
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "service": "fake-version-relay"}
+
+    @app.post("/__control/faults")
+    def set_faults(body: RelayFaultUpdate) -> dict[str, Any]:
+        updates = body.model_dump(exclude_none=True) if hasattr(body, "model_dump") else body.dict(exclude_none=True)
+        for k, v in updates.items():
+            setattr(state.faults, k, v)
+        return state.faults.__dict__
+
+    @app.post("/__control/reset")
+    def reset() -> dict[str, str]:
+        state.faults = RelayFaults()
+        state.sessions.clear()
+        state.idempotency_map.clear()
+        state.versions.clear()
+        state.jobs.clear()
+        state.audit_log.clear()
+        return {"status": "reset"}
+
+    @app.get("/__control/audit")
+    def audit() -> dict[str, Any]:
+        return {"audit_log": list(state.audit_log)}
+
+    @app.post("/api/v1/ingest")
+    def create_ingest(
+        body: IngestCreateRequest,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        token = _auth(authorization, "ingest")
+        target = body.target_path.strip("/")
+        state.audit_log.append({"endpoint": "POST /api/v1/ingest", "target_path": target})
+
+        if body.idempotency_key:
+            existing_id = state.idempotency_map.get(f"{token}:{body.idempotency_key}")
+            if existing_id and existing_id in state.sessions:
+                sess = state.sessions[existing_id]
+                return JSONResponse(
+                    status_code=200,
+                    content={"session_id": sess.session_id, "target_path": sess.target_path, "replayed": True},
+                )
+
+        if state.faults.force_409_sealed:
+            return _err(409, "ALREADY_SEALED", "目标版本已封版，禁止覆盖写入")
+        if state.faults.force_409_conflict:
+            return _err(409, "CONTENT_CONFLICT", "目标存在同名不同内容文件")
+
+        ver = state.versions.get(target)
+        if ver is not None:
+            if ver.sealed:
+                return _err(409, "ALREADY_SEALED", "目标版本已封版，禁止覆盖写入")
+            for f in body.files:
+                if f.rel in ver.files and ver.files[f.rel] != f.sha256:
+                    return _err(409, "CONTENT_CONFLICT", f"同名异内容冲突：{f.rel}")
+
+        active_for_token = sum(
+            1 for s in state.sessions.values() if s.token == token and not s.completed
+        )
+        if active_for_token >= 2:
+            return _err(429, "CONCURRENCY_LIMIT", "单令牌并发入库会话上限为 2")
+
+        sid = f"ing-{uuid.uuid4().hex[:10]}"
+        specs = {f.rel: f for f in body.files}
+        state.sessions[sid] = IngestSession(
+            session_id=sid,
+            token=token,
+            target_path=target,
+            idempotency_key=body.idempotency_key,
+            specs=specs,
+            buffers={f.rel: bytearray() for f in body.files},
+        )
+        if body.idempotency_key:
+            state.idempotency_map[f"{token}:{body.idempotency_key}"] = sid
+        return JSONResponse(
+            status_code=201,
+            content={"session_id": sid, "target_path": target, "replayed": False},
+        )
+
+    @app.put("/api/v1/ingest/{session_id}/files/{file_path:path}")
+    async def upload_file_chunk(
+        session_id: str,
+        file_path: str,
+        request: Request,
+        offset: int = Query(default=0, ge=0),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _auth(authorization, "ingest")
+        sess = state.sessions.get(session_id)
+        clean_rel = file_path.strip("/")
+        if sess is None or clean_rel not in sess.specs:
+            raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "session or file not found"})
+        chunk = await request.body()
+        buf = sess.buffers[clean_rel]
+        if offset == 0:
+            buf[:] = chunk
+        elif offset == len(buf):
+            buf.extend(chunk)
+        elif offset < len(buf):
+            buf[offset : offset + len(chunk)] = chunk
+        else:
+            raise HTTPException(status_code=400, detail={"code": "BAD_OFFSET", "message": "offset exceeds written bytes"})
+        return {"session_id": session_id, "file": clean_rel, "received_bytes": len(buf)}
+
+    @app.post("/api/v1/ingest/{session_id}/complete")
+    def complete_ingest(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _auth(authorization, "ingest")
+        sess = state.sessions.get(session_id)
+        if sess is None:
+            return _err(404, "NOT_FOUND", "session not found")
+        ver = state.versions.get(sess.target_path)
+        if ver is not None and ver.sealed:
+            return _err(409, "ALREADY_SEALED", "目标层在提交前已封版")
+
+        committed: dict[str, str] = {}
+        for rel, spec in sess.specs.items():
+            raw = bytes(sess.buffers.get(rel, b""))
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if len(raw) != spec.size or actual_sha != spec.sha256:
+                return _err(422, "HASH_MISMATCH", f"文件 {rel} 大小或 SHA-256 校验不符")
+            committed[rel] = actual_sha
+
+        sess.completed = True
+        if ver is None:
+            ver = VersionRecord(path=sess.target_path)
+            state.versions[sess.target_path] = ver
+        ver.files.update(committed)
+        ver.manifest_sha256 = _compute_manifest_sha256(ver.files)
+        state.audit_log.append({"endpoint": "POST /api/v1/ingest/complete", "target_path": sess.target_path})
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ingested",
+                "target_path": sess.target_path,
+                "manifest_sha256": ver.manifest_sha256,
+                "file_count": len(ver.files),
+            },
+        )
+
+    @app.post("/api/v1/seal")
+    def seal_version(
+        body: SealRequest,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _auth(authorization, "seal")
+        target = body.path.strip("/")
+        state.audit_log.append({"endpoint": "POST /api/v1/seal", "path": target, "publish": body.publish})
+
+        ver = state.versions.get(target)
+        if ver is None:
+            return _err(404, "NOT_FOUND", "版本不存在")
+
+        # D1 semantics:
+        # - publish=false on already-sealed version returns current status 200 without error.
+        # - publish=true on unsealed OR already-sealed version starts/reuses publish idempotently (202).
+        if not ver.sealed:
+            ver.sealed = True
+            ver.manifest_sha256 = _compute_manifest_sha256(ver.files)
+            ver.publish_state = "sealed"
+
+        if not body.publish:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": ver.publish_state,
+                    "path": target,
+                    "sealed": True,
+                    "manifest_sha256": ver.manifest_sha256,
+                },
+            )
+
+        # Idempotent publish trigger (D1): reuse existing active/done job_id if already started.
+        if ver.publish_job_id and ver.publish_job_id in state.jobs:
+            job = state.jobs[ver.publish_job_id]
+            return JSONResponse(status_code=202, content=job)
+
+        job_id = f"job-{uuid.uuid4().hex[:10]}"
+        if state.faults.publish_needs_action:
+            job = {
+                "job_id": job_id,
+                "path": target,
+                "state": "needs_action",
+                "reason_code": state.faults.publish_reason_code,
+                "reason_message": state.faults.publish_reason_message,
+            }
+            ver.publish_state = "needs_action"
+        else:
+            job = {
+                "job_id": job_id,
+                "path": target,
+                "state": "published",
+                "reason_code": "",
+                "reason_message": "",
+            }
+            ver.publish_state = "published"
+        ver.publish_job_id = job_id
+        state.jobs[job_id] = job
+        return JSONResponse(status_code=202, content=job)
+
+    @app.get("/api/v1/versions/{rest:path}")
+    def get_version_status(
+        rest: str,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _auth(authorization, "read")
+        target = rest.strip("/")
+        ver = state.versions.get(target)
+        if ver is None:
+            return _err(404, "NOT_FOUND", "版本不存在")
+        job = state.jobs.get(ver.publish_job_id, {})
+        return JSONResponse(
+            status_code=200,
+            content={
+                "path": ver.path,
+                "sealed": ver.sealed,
+                "manifest_sha256": ver.manifest_sha256,
+                "publish_state": ver.publish_state,
+                "job_id": ver.publish_job_id,
+                "reason_code": job.get("reason_code", ""),
+                "reason_message": job.get("reason_message", ""),
+                "files": ver.files,
+            },
+        )
+
+    @app.get("/api/v1/jobs/{job_id}")
+    def get_job_status(
+        job_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _auth(authorization, "read")
+        job = state.jobs.get(job_id)
+        if job is None:
+            return _err(404, "NOT_FOUND", "任务不存在")
+        return JSONResponse(status_code=200, content=job)
+
+    return app
