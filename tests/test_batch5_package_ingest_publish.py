@@ -49,7 +49,7 @@ def cluster() -> Any:
 
 def _reset_fakes(cluster: FakeCluster) -> None:
     for name in ("asset_platform", "code_repo", "build_platform", "version_relay"):
-        httpx.post(f"{cluster.urls[name]}/__control/reset", timeout=5.0)
+        httpx.Client(trust_env=False).post(f"{cluster.urls[name]}/__control/reset")
 
 
 def _make_store(tmp_path: Path) -> tuple[OrderStore, AuditLogger, SecretRedactor]:
@@ -176,7 +176,7 @@ def test_p1_10_ingest_seal_zero_publish_before_approval_and_rbac_gate(
     assert pending.checkpoint == "SEALED_AWAITING_APPROVAL"
 
     # Verify ZERO publish=True calls in VersionRelay audit log before human approval!
-    relay_audit = httpx.get(f"{cluster.urls['version_relay']}/__control/audit", timeout=5.0).json()["audit_log"]
+    relay_audit = httpx.Client(trust_env=False).get(f"{cluster.urls['version_relay']}/__control/audit").json()["audit_log"]
     seal_calls = [e for e in relay_audit if e.get("endpoint") == "POST /api/v1/seal"]
     assert len(seal_calls) == 1
     assert seal_calls[0]["publish"] is False
@@ -208,7 +208,7 @@ def test_p1_10_ingest_seal_zero_publish_before_approval_and_rbac_gate(
         )
 
     # Still zero publish=True calls!
-    relay_audit_2 = httpx.get(f"{cluster.urls['version_relay']}/__control/audit", timeout=5.0).json()["audit_log"]
+    relay_audit_2 = httpx.Client(trust_env=False).get(f"{cluster.urls['version_relay']}/__control/audit").json()["audit_log"]
     assert all(e.get("publish") is not True for e in relay_audit_2)
 
     # Approver with exact 2nd confirmation succeeds -> PUBLISHED.
@@ -238,7 +238,7 @@ def test_p1_10_publish_needs_action_and_401_403_409_error_handling(
     app_user = UserSession(username="demo-approver", role="approver", expires_at="2099-01-01T00:00:00+00:00")
 
     # Case 1: publish_needs_action -> PUBLISHING -> NEEDS_ACTION with remote reason code.
-    httpx.post(
+    httpx.Client(trust_env=False).post(
         f"{cluster.urls['version_relay']}/__control/faults",
         json={"publish_needs_action": True},
         timeout=5.0,
@@ -254,7 +254,7 @@ def test_p1_10_publish_needs_action_and_401_403_409_error_handling(
 
     # Case 2: 409 ALREADY_SEALED during ingest -> NEEDS_ACTION.
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['version_relay']}/__control/faults", json={"force_409_sealed": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['version_relay']}/__control/faults", json={"force_409_sealed": True})
     o2 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-G-APP_V01.1Y_B44.52")
     run_package_step(store, o2, template=tpl, artifacts_dir=tmp_path / "artifacts", work_root=work_root, code_repo=repo_client)
     r2 = run_ingest_and_seal(store, o2, relay_full, work_root=work_root, audit=audit)

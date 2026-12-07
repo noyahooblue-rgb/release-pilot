@@ -47,7 +47,7 @@ def cluster() -> Any:
 
 def _reset_all(cluster: FakeCluster) -> None:
     for url in cluster.urls.values():
-        httpx.post(f"{url}/__control/reset", timeout=5.0)
+        httpx.Client(trust_env=False).post(f"{url}/__control/reset")
 
 
 def test_e2e_01_happy_path_full_pipeline_to_done(cluster: FakeCluster, tmp_path: Path) -> None:
@@ -59,19 +59,19 @@ def test_e2e_01_happy_path_full_pipeline_to_done(cluster: FakeCluster, tmp_path:
     assert done.checkpoint == "PUBLISHED"
 
     # R1 audit check: asset platform only GET + POST /login; code repo strictly GET.
-    asset_log = httpx.get(f"{cluster.urls['asset_platform']}/__control/audit", timeout=5.0).json()["access_log"]
+    asset_log = httpx.Client(trust_env=False).get(f"{cluster.urls['asset_platform']}/__control/audit").json()["access_log"]
     for rec in asset_log:
         if rec["method"] != "GET":
             assert rec["method"] == "POST" and rec["path"] == "/login"
 
-    repo_log = httpx.get(f"{cluster.urls['code_repo']}/__control/audit", timeout=5.0).json()["access_log"]
+    repo_log = httpx.Client(trust_env=False).get(f"{cluster.urls['code_repo']}/__control/audit").json()["access_log"]
     assert repo_log and all(rec["method"] == "GET" for rec in repo_log)
 
 
 def test_e2e_02_conflict_commit_blocks_and_recovers_after_retry(cluster: FakeCluster, tmp_path: Path) -> None:
     """Scenario 2: Conflicting commit across orders -> NEEDS_ACTION(CONFLICT_COMMIT) -> retry."""
     _reset_all(cluster)
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"conflict_commit": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"conflict_commit": True})
     ctx = create_e2e_context(tmp_path)
     order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.62", actor="dev-a")
     asset_client = AssetPlatformClient(
@@ -85,7 +85,7 @@ def test_e2e_02_conflict_commit_blocks_and_recovers_after_retry(cluster: FakeClu
     assert blocked.reason_code == "CONFLICT_COMMIT"
 
     # Clear conflict fault, retry, and advance cleanly.
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/reset", timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/reset")
     ctx.store.manual_action(order.id, action="retry", actor="dev-a")
     recovered = run_collect_plan(ctx.store, order.id, asset_client, actor="dev-a")
     assert recovered.stage == Stage.CHECK_MATERIALS
@@ -95,7 +95,7 @@ def test_e2e_02_conflict_commit_blocks_and_recovers_after_retry(cluster: FakeClu
 def test_e2e_03_page_changed_html_png_evidence_and_yaml_hotfix(cluster: FakeCluster, tmp_path: Path) -> None:
     """Scenario 3: DOM rename -> PAGE_CHANGED with HTML+PNG snapshot -> external YAML fix -> recover."""
     _reset_all(cluster)
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"rename_element": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"rename_element": True})
     ctx = create_e2e_context(tmp_path)
     order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.63", actor="dev-a")
 
@@ -143,7 +143,7 @@ def test_e2e_04_materials_401_429_and_404_resilience(cluster: FakeCluster, tmp_p
     run_collect_plan(ctx.store, order.id, asset_client, actor="dev-a")
 
     # 401 -> AUTH_FAILED
-    httpx.post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_invalid_401": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_invalid_401": True})
     r401 = run_check_materials(
         ctx.store,
         order.id,
@@ -155,8 +155,8 @@ def test_e2e_04_materials_401_429_and_404_resilience(cluster: FakeCluster, tmp_p
     assert VALID_DEMO_TOKEN not in r401.reason_message
 
     # Reset -> 429 backoff -> succeeds to BUILD
-    httpx.post(f"{cluster.urls['code_repo']}/__control/reset", timeout=5.0)
-    httpx.post(
+    httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/reset")
+    httpx.Client(trust_env=False).post(
         f"{cluster.urls['code_repo']}/__control/faults",
         json={"rate_limit_429_remaining": 1, "retry_after_sec": 1},
         timeout=5.0,
@@ -176,7 +176,7 @@ def test_e2e_04_materials_401_429_and_404_resilience(cluster: FakeCluster, tmp_p
 def test_e2e_05_build_failure_classification_and_blame_attribution(cluster: FakeCluster, tmp_path: Path) -> None:
     """Scenario 5: Compile error triggers code classification + CodeRepo blame attribution."""
     _reset_all(cluster)
-    httpx.post(f"{cluster.urls['build_platform']}/__control/faults", json={"failure_mode": "code_compile"}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['build_platform']}/__control/faults", json={"failure_mode": "code_compile"})
     ctx = create_e2e_context(tmp_path)
     order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.65", actor="dev-a")
     asset_client = AssetPlatformClient(
@@ -302,7 +302,7 @@ def test_e2e_08_version_relay_r8_concurrency_cap_and_publish_needs_action(
     )
     assert capped.max_concurrent_sessions == 2
 
-    httpx.post(f"{cluster.urls['version_relay']}/__control/faults", json={"publish_needs_action": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['version_relay']}/__control/faults", json={"publish_needs_action": True})
     ctx = create_e2e_context(tmp_path)
     version = "DEMO-G-APP_V01.1Y_B44.68"
     order = ctx.store.create_order(version_name=version, actor="dev-a")

@@ -36,8 +36,8 @@ def cluster() -> Any:
 
 
 def _reset_fakes(cluster: FakeCluster) -> None:
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/reset", timeout=5.0)
-    httpx.post(f"{cluster.urls['code_repo']}/__control/reset", timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/reset")
+    httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/reset")
 
 
 def _make_store(tmp_path: Path) -> tuple[OrderStore, AuditLogger, SecretRedactor]:
@@ -54,7 +54,7 @@ def _make_store(tmp_path: Path) -> tuple[OrderStore, AuditLogger, SecretRedactor
 def test_p1_05_pagination_dedup_and_readonly_audit(cluster: FakeCluster, tmp_path: Path) -> None:
     _reset_fakes(cluster)
     # page_size=2 forces 2 pages across 3 orders (DEMO-REQ-101, 102, 103).
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"page_size": 2}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"page_size": 2})
 
     store, _, _ = _make_store(tmp_path)
     order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.10", actor="demo-op")
@@ -80,7 +80,7 @@ def test_p1_05_pagination_dedup_and_readonly_audit(cluster: FakeCluster, tmp_pat
     assert by_mod["demo-pay"]["sql_flag"] is False
 
     # Verify read-only access against asset platform (GET + POST /login only).
-    audit_log = httpx.get(f"{cluster.urls['asset_platform']}/__control/audit", timeout=5.0).json()["access_log"]
+    audit_log = httpx.Client(trust_env=False).get(f"{cluster.urls['asset_platform']}/__control/audit").json()["access_log"]
     assert len(audit_log) >= 5
     for rec in audit_log:
         if rec["method"] != "GET":
@@ -89,7 +89,7 @@ def test_p1_05_pagination_dedup_and_readonly_audit(cluster: FakeCluster, tmp_pat
 
 def test_p1_05_conflict_commit_triggers_needs_action(cluster: FakeCluster, tmp_path: Path) -> None:
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"conflict_commit": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"conflict_commit": True})
 
     store, _, _ = _make_store(tmp_path)
     order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.11", actor="demo-op")
@@ -115,7 +115,7 @@ def test_p1_05_page_changed_saves_snapshot_and_external_yaml_fixes_it(
     tmp_path: Path,
 ) -> None:
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"rename_element": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"rename_element": True})
 
     store, _, _ = _make_store(tmp_path)
     order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.12", actor="demo-op")
@@ -162,7 +162,7 @@ def test_p1_05_page_changed_saves_snapshot_and_external_yaml_fixes_it(
 
 def test_p1_05_login_fail_and_timeout(cluster: FakeCluster, tmp_path: Path) -> None:
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"login_fail": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"login_fail": True})
     store, _, _ = _make_store(tmp_path)
     o1 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.13", actor="demo-op")
     client = AssetPlatformClient(
@@ -176,7 +176,7 @@ def test_p1_05_login_fail_and_timeout(cluster: FakeCluster, tmp_path: Path) -> N
     assert r1.reason_code == "AUTH_FAILED"
 
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['asset_platform']}/__control/faults", json={"slow_ms": 400}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"slow_ms": 400})
     o2 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.14", actor="demo-op")
     fast_timeout_client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
@@ -211,14 +211,14 @@ def test_p1_06_materials_happy_path_and_get_only_audit(cluster: FakeCluster, tmp
     assert checked.evidence["warnings"] == []
 
     # R1: Strictly GET-only against code repo.
-    repo_log = httpx.get(f"{cluster.urls['code_repo']}/__control/audit", timeout=5.0).json()["access_log"]
+    repo_log = httpx.Client(trust_env=False).get(f"{cluster.urls['code_repo']}/__control/audit").json()["access_log"]
     assert len(repo_log) > 0
     assert all(entry["method"] == "GET" for entry in repo_log)
 
 
 def test_p1_06_write_scope_warning_is_non_blocking(cluster: FakeCluster, tmp_path: Path) -> None:
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_has_write_scope": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_has_write_scope": True})
 
     store, audit, _ = _make_store(tmp_path)
     order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.21", actor="demo-op")
@@ -246,7 +246,7 @@ def test_p1_06_missing_manual_and_sql_dir_triggers_needs_action(
     tmp_path: Path,
 ) -> None:
     _reset_fakes(cluster)
-    httpx.post(
+    httpx.Client(trust_env=False).post(
         f"{cluster.urls['code_repo']}/__control/faults",
         json={"force_404_paths": ["docs/manual-pay.md", "/contents/sql"]},
         timeout=5.0,
@@ -285,7 +285,7 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
     )
 
     # Case 1: 401 token invalid -> AUTH_FAILED, zero token leak.
-    httpx.post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_invalid_401": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_invalid_401": True})
     o1 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.23", actor="demo-op")
     run_collect_plan(store, o1.id, asset_client, actor="demo-op")
     r1 = run_check_materials(
@@ -302,7 +302,7 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
 
     # Case 2: 429 twice with Retry-After=2 -> backs off and succeeds.
     _reset_fakes(cluster)
-    httpx.post(
+    httpx.Client(trust_env=False).post(
         f"{cluster.urls['code_repo']}/__control/faults",
         json={"rate_limit_429_remaining": 2, "retry_after_sec": 2},
         timeout=5.0,
@@ -322,7 +322,7 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
 
     # Case 3: 429 exceeds max_retries -> NEEDS_ACTION with RATE_LIMITED.
     _reset_fakes(cluster)
-    httpx.post(
+    httpx.Client(trust_env=False).post(
         f"{cluster.urls['code_repo']}/__control/faults",
         json={"rate_limit_429_remaining": 5, "retry_after_sec": 3},
         timeout=5.0,
@@ -351,7 +351,7 @@ def test_p1_05_plain_httpx_gets_zero_rows_while_playwright_scrapes_js_dom(
     base = cluster.urls["asset_platform"]
 
     # Plain httpx + BeautifulSoup gets 0 order links and 0 entry rows because data is JS-rendered.
-    with httpx.Client(base_url=base, follow_redirects=True, timeout=5.0) as raw:
+    with httpx.Client(trust_env=False, base_url=base, follow_redirects=True) as raw:
         r_login = raw.post("/login", data={"username": "demo-op", "password": "demo-asset-pass"})
         assert r_login.status_code == 200
         soup_list = BeautifulSoup(r_login.text, "html.parser")

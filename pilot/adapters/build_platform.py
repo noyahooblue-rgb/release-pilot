@@ -106,7 +106,7 @@ class BuildPlatformClient:
             label_config.field_type: build_type.strip(),
             label_config.field_joblist: joblist_text,
         }
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.post("/build/trigger", data=form_data)
         if resp.status_code == 409:
             raise BuildDisabledError("构建平台当前禁止执行构建（执行按钮不可用）")
@@ -116,7 +116,7 @@ class BuildPlatformClient:
         return result
 
     def get_build_status(self, build_id: str) -> dict[str, Any]:
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.get(f"/build/{build_id}")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"查询构建状态失败（HTTP {resp.status_code}）")
@@ -124,7 +124,7 @@ class BuildPlatformClient:
         return result
 
     def get_build_log(self, build_id: str) -> str:
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.get(f"/build/{build_id}/log")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"获取构建日志失败（HTTP {resp.status_code}）")
@@ -137,7 +137,7 @@ class BuildPlatformClient:
         dest_path: Path,
         expected_sha256: str | None = None,
     ) -> str:
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout_sec) as client:
+        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
             resp = client.get(f"/build/{build_id}/artifact")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"下载构建产物失败（HTTP {resp.status_code}）")

@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -28,7 +29,7 @@ def test_one_command_cluster_starts_all_four_fakes_healthy() -> None:
             "build_platform",
             "version_relay",
         }
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(trust_env=False) as client:
             for name, base_url in cluster.urls.items():
                 resp = client.get(f"{base_url}/health")
                 assert resp.status_code == 200, f"{name} unhealthy: {resp.text}"
@@ -235,3 +236,14 @@ def test_fake_version_relay_contract_and_d1_semantics() -> None:
     client.post(f"/api/v1/ingest/{sid_na}/complete", headers=hdr)
     p_na = client.post("/api/v1/seal", headers=hdr, json={"path": target, "publish": True})
     assert p_na.status_code == 202 and p_na.json()["state"] == "needs_action"
+
+
+def test_fake_cluster_and_adapters_ignore_socks_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: FakeCluster and intranet adapters must not fail with ValueError when ALL_PROXY=socks://... is set."""
+    monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "socks://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "socks://127.0.0.1:7890")
+    with FakeCluster(dynamic_ports=True) as cluster, httpx.Client(trust_env=False, timeout=5.0) as client:
+        for name, base_url in cluster.urls.items():
+            resp = client.get(f"{base_url}/health")
+            assert resp.status_code == 200, f"{name} unhealthy: {resp.text}"

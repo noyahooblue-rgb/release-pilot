@@ -66,7 +66,7 @@ class FakeCluster:
             self._procs[spec.name] = proc
 
         deadline = time.monotonic() + timeout_sec
-        with httpx.Client(timeout=2.0) as client:
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
             for spec in SERVICE_SPECS:
                 url = f"{self.urls[spec.name]}/health"
                 while True:

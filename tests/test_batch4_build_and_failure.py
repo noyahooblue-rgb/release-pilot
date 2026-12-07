@@ -38,8 +38,8 @@ def cluster() -> Any:
 
 
 def _reset_fakes(cluster: FakeCluster) -> None:
-    httpx.post(f"{cluster.urls['build_platform']}/__control/reset", timeout=5.0)
-    httpx.post(f"{cluster.urls['code_repo']}/__control/reset", timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['build_platform']}/__control/reset")
+    httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/reset")
 
 
 def _make_store(tmp_path: Path) -> tuple[OrderStore, SecretRedactor]:
@@ -112,7 +112,7 @@ def test_p1_07_normalize_joblist_and_happy_path_build(cluster: FakeCluster, tmp_
     assert (tmp_path / "artifacts" / artifact_file).is_file()
     assert len(done.plan["build"]["artifact_sha256"]) == 64
 
-    stats = httpx.get(f"{cluster.urls['build_platform']}/__control/stats", timeout=5.0).json()
+    stats = httpx.Client(trust_env=False).get(f"{cluster.urls['build_platform']}/__control/stats").json()
     assert stats["trigger_count"] == 1
     assert stats["submissions"][0]["joblist"] == ["demo-core", "demo-pay"]
 
@@ -122,7 +122,7 @@ def test_p1_07_disable_execute_and_crash_resume_no_double_trigger(
     tmp_path: Path,
 ) -> None:
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['build_platform']}/__control/faults", json={"disable_execute": True}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['build_platform']}/__control/faults", json={"disable_execute": True})
     store, redactor = _make_store(tmp_path)
     labels = load_build_labels(DEMO_LABELS_PATH)
     client = BuildPlatformClient(base_url=cluster.urls["build_platform"])
@@ -143,7 +143,7 @@ def test_p1_07_disable_execute_and_crash_resume_no_double_trigger(
 
     # Crash resume & timeout test: trigger once with slow_polls=3, time out, then retry -> trigger_count stays 1.
     _reset_fakes(cluster)
-    httpx.post(f"{cluster.urls['build_platform']}/__control/faults", json={"slow_polls": 3}, timeout=5.0)
+    httpx.Client(trust_env=False).post(f"{cluster.urls['build_platform']}/__control/faults", json={"slow_polls": 3})
     o2 = _prepare_build_order(store, "DEMO-G-APP_V01.1Y_B44.32")
 
     clock = {"t": 0.0}
@@ -192,7 +192,7 @@ def test_p1_07_disable_execute_and_crash_resume_no_double_trigger(
         sleep_fn=lambda _: None,
     )
     assert completed.stage == Stage.PACKAGE
-    stats = httpx.get(f"{cluster.urls['build_platform']}/__control/stats", timeout=5.0).json()
+    stats = httpx.Client(trust_env=False).get(f"{cluster.urls['build_platform']}/__control/stats").json()
     assert stats["trigger_count"] == 1
 
 
@@ -215,7 +215,7 @@ def test_p1_08_all_six_failure_modes_and_blame_attribution(
     expect_blame: bool,
 ) -> None:
     _reset_fakes(cluster)
-    httpx.post(
+    httpx.Client(trust_env=False).post(
         f"{cluster.urls['build_platform']}/__control/faults",
         json={"failure_mode": failure_mode},
         timeout=5.0,
