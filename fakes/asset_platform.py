@@ -1,12 +1,16 @@
-"""Fake Asset Platform web service with fault injection (P1-04).
+"""Fake Asset Platform web service with client-side JS rendering & fault injection (P1-04 / P1-05).
 
 100% fictional data and intentionally generic HTML structure (R2 / R9).
+The /releases and /releases/{order_no} pages render their tables dynamically via
+client-side JavaScript fetching JSON from /api/releases*, so a plain HTTP/HTML
+scraper sees zero rows and real browser execution (Playwright) is required.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import secrets
-import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,7 +107,7 @@ class AssetState:
 
 
 def create_asset_app() -> FastAPI:
-    app = FastAPI(title="FakeAssetPlatform", version="0.1.0")
+    app = FastAPI(title="FakeAssetPlatform", version="0.2.0")
     state = AssetState()
     app.state.fake_state = state
 
@@ -112,7 +116,7 @@ def create_asset_app() -> FastAPI:
         if not request.url.path.startswith("/__control"):
             state.access_log.append({"method": request.method, "path": request.url.path})
             if state.faults.slow_ms > 0:
-                time.sleep(state.faults.slow_ms / 1000.0)
+                await asyncio.sleep(state.faults.slow_ms / 1000.0)
         resp: Response = await call_next(request)
         return resp
 
@@ -157,47 +161,45 @@ def create_asset_app() -> FastAPI:
         sid = secrets.token_hex(12)
         state.sessions.add(sid)
         resp = RedirectResponse(url="/releases", status_code=303)
-        resp.set_cookie("fake_asset_sid", sid, httponly=True)
+        resp.set_cookie("fake_asset_sid", sid, httponly=True, samesite="lax")
         return resp
 
     def _check_auth(sid: str | None) -> None:
         if not sid or sid not in state.sessions:
             raise HTTPException(status_code=401, detail="unauthenticated")
 
-    @app.get("/releases", response_class=HTMLResponse)
-    def list_releases(
+    @app.get("/api/releases")
+    def api_list_releases(
         page: int = 1,
         fake_asset_sid: str | None = Cookie(default=None),
-    ) -> HTMLResponse:
+    ) -> dict[str, Any]:
         _check_auth(fake_asset_sid)
         order_ids = sorted(DEFAULT_ORDERS.keys())
         ps = max(1, state.faults.page_size)
-        start = (max(1, page) - 1) * ps
+        cur_page = max(1, page)
+        start = (cur_page - 1) * ps
         chunk = order_ids[start : start + ps]
         total_pages = (len(order_ids) + ps - 1) // ps
-        rows = "".join(
-            f'<tr data-order="{oid}"><td><a class="order-link" href="/releases/{oid}">{oid}</a></td>'
-            f'<td>{DEFAULT_ORDERS[oid]["version_name"]}</td></tr>'
-            for oid in chunk
-        )
-        next_link = (
-            f'<a id="next-page" href="/releases?page={page + 1}">下一页</a>'
-            if page < total_pages
-            else ""
-        )
-        return HTMLResponse(
-            f"""<!DOCTYPE html><html lang="zh-CN"><body>
-            <h1>发版单列表（第 {page}/{total_pages} 页）</h1>
-            <table id="release-list-table"><tbody>{rows}</tbody></table>
-            {next_link}
-            </body></html>"""
-        )
+        return {
+            "page": cur_page,
+            "total_pages": total_pages,
+            "has_next": cur_page < total_pages,
+            "next_url": f"/releases?page={cur_page + 1}" if cur_page < total_pages else None,
+            "orders": [
+                {
+                    "order_no": oid,
+                    "version_name": DEFAULT_ORDERS[oid]["version_name"],
+                    "detail_url": f"/releases/{oid}",
+                }
+                for oid in chunk
+            ],
+        }
 
-    @app.get("/releases/{order_no}", response_class=HTMLResponse)
-    def release_detail(
+    @app.get("/api/releases/{order_no}")
+    def api_release_detail(
         order_no: str,
         fake_asset_sid: str | None = Cookie(default=None),
-    ) -> HTMLResponse:
+    ) -> dict[str, Any]:
         _check_auth(fake_asset_sid)
         order = DEFAULT_ORDERS.get(order_no)
         if order is None:
@@ -207,24 +209,134 @@ def create_asset_app() -> FastAPI:
             for e in entries:
                 if e["module"] == "demo-core":
                     e["commit"] = "9999999fffffffffffffffffffffffffffffffff"
-
         table_id = "renamed-items-grid" if state.faults.rename_element else "req-entries-table"
-        rows = "".join(
-            f'<tr class="req-row">'
-            f'<td class="col-module">{e["module"]}</td>'
-            f'<td class="col-repo">{e["repo"]}</td>'
-            f'<td class="col-branch">{e["branch"]}</td>'
-            f'<td class="col-commit">{e["commit"]}</td>'
-            f'<td class="col-manual">{e["manual_path"]}</td>'
-            f'<td class="col-sql">{"是" if e["sql_flag"] else "否"}</td>'
-            f"</tr>"
-            for e in entries
-        )
+        return {
+            "order_no": order_no,
+            "version_name": order["version_name"],
+            "table_id": table_id,
+            "entries": entries,
+        }
+
+    @app.get("/releases", response_class=HTMLResponse)
+    def list_releases(
+        page: int = 1,
+        fake_asset_sid: str | None = Cookie(default=None),
+    ) -> HTMLResponse:
+        _check_auth(fake_asset_sid)
+        cur_page = max(1, page)
         return HTMLResponse(
-            f"""<!DOCTYPE html><html lang="zh-CN"><body>
-            <h1 id="order-title">{order_no}</h1>
-            <div id="order-version">{order["version_name"]}</div>
-            <table id="{table_id}"><tbody>{rows}</tbody></table>
+            f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>发版单列表</title></head><body>
+            <div id="app" data-page="{cur_page}">正在加载发版单列表...</div>
+            <script>
+            (async function () {{
+              const page = {cur_page};
+              const resp = await fetch('/api/releases?page=' + page, {{ credentials: 'same-origin' }});
+              if (!resp.ok) {{
+                document.getElementById('app').textContent = '加载失败: HTTP ' + resp.status;
+                return;
+              }}
+              const data = await resp.json();
+              const root = document.getElementById('app');
+              root.textContent = '';
+              const h1 = document.createElement('h1');
+              h1.textContent = '发版单列表（第 ' + data.page + '/' + data.total_pages + ' 页）';
+              root.appendChild(h1);
+
+              const table = document.createElement('table');
+              table.id = 'release-list-table';
+              const tbody = document.createElement('tbody');
+              for (const item of data.orders) {{
+                const tr = document.createElement('tr');
+                tr.dataset.order = item.order_no;
+                const td1 = document.createElement('td');
+                const a = document.createElement('a');
+                a.className = 'order-link';
+                a.href = item.detail_url;
+                a.textContent = item.order_no;
+                td1.appendChild(a);
+                const td2 = document.createElement('td');
+                td2.textContent = item.version_name;
+                tr.appendChild(td1);
+                tr.appendChild(td2);
+                tbody.appendChild(tr);
+              }}
+              table.appendChild(tbody);
+              root.appendChild(table);
+
+              if (data.has_next && data.next_url) {{
+                const nxt = document.createElement('a');
+                nxt.id = 'next-page';
+                nxt.href = data.next_url;
+                nxt.textContent = '下一页';
+                root.appendChild(nxt);
+              }}
+              document.body.dataset.rendered = '1';
+            }})();
+            </script>
+            </body></html>"""
+        )
+
+    @app.get("/releases/{order_no}", response_class=HTMLResponse)
+    def release_detail(
+        order_no: str,
+        fake_asset_sid: str | None = Cookie(default=None),
+    ) -> HTMLResponse:
+        _check_auth(fake_asset_sid)
+        if order_no not in DEFAULT_ORDERS:
+            raise HTTPException(status_code=404, detail="order not found")
+        safe_order_json = json.dumps(order_no)
+        return HTMLResponse(
+            f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>发版单详情</title></head><body>
+            <div id="app">正在加载发版单详情...</div>
+            <script>
+            (async function () {{
+              const orderNo = {safe_order_json};
+              const resp = await fetch('/api/releases/' + encodeURIComponent(orderNo), {{ credentials: 'same-origin' }});
+              if (!resp.ok) {{
+                document.getElementById('app').textContent = '加载失败: HTTP ' + resp.status;
+                return;
+              }}
+              const data = await resp.json();
+              const root = document.getElementById('app');
+              root.textContent = '';
+
+              const h1 = document.createElement('h1');
+              h1.id = 'order-title';
+              h1.textContent = data.order_no;
+              root.appendChild(h1);
+
+              const ver = document.createElement('div');
+              ver.id = 'order-version';
+              ver.textContent = data.version_name;
+              root.appendChild(ver);
+
+              const table = document.createElement('table');
+              table.id = data.table_id;
+              const tbody = document.createElement('tbody');
+              for (const e of data.entries) {{
+                const tr = document.createElement('tr');
+                tr.className = 'req-row';
+                const cols = [
+                  ['col-module', e.module],
+                  ['col-repo', e.repo],
+                  ['col-branch', e.branch],
+                  ['col-commit', e.commit],
+                  ['col-manual', e.manual_path],
+                  ['col-sql', e.sql_flag ? '是' : '否'],
+                ];
+                for (const [cls, val] of cols) {{
+                  const td = document.createElement('td');
+                  td.className = cls;
+                  td.textContent = val;
+                  tr.appendChild(td);
+                }}
+                tbody.appendChild(tr);
+              }}
+              table.appendChild(tbody);
+              root.appendChild(table);
+              document.body.dataset.rendered = '1';
+            }})();
+            </script>
             </body></html>"""
         )
 

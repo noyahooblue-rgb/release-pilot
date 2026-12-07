@@ -8,32 +8,94 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">ReleasePilot 发版工作台</div>
-    <div>
+    <div class="brand-group">
+      <div class="brand">ReleasePilot 发版工作台</div>
+      <nav class="nav-links">
+        <a href="/" class="active">发版单</a>
+        <a href="/settings">凭据与审计</a>
+      </nav>
+    </div>
+    <div class="user-bar">
       {% if session %}
         <span class="badge">{{ session.username }}（{{ session.role }}）</span>
+        <button id="rp-logout-btn" class="btn btn-secondary btn-sm" type="button">退出</button>
       {% else %}
         <span class="badge badge-warn">未登录</span>
       {% endif %}
     </div>
   </header>
+
   <main class="container">
+    {% if not session %}
+      <section class="card" id="rp-login-section">
+        <h2>登录发版工作台</h2>
+        <form id="rp-login-form" class="form-inline">
+          <input id="rp-login-user" class="input" type="text" placeholder="用户名" autocomplete="username" required>
+          <input id="rp-login-pass" class="input" type="password" placeholder="密码" autocomplete="current-password" required>
+          <button class="btn" type="submit">登录</button>
+        </form>
+        <div id="rp-login-toast" class="toast"></div>
+      </section>
+    {% endif %}
+
+    <section class="stats-grid" aria-label="发版单概览">
+      <div class="stat-card">
+        <div class="stat-label">全部发版单</div>
+        <div class="stat-value">{{ summary.total }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">进行中</div>
+        <div class="stat-value">{{ summary.active }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">需人工介入</div>
+        <div class="stat-value">{{ summary.needs_action }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">待放行 / 已完成</div>
+        <div class="stat-value">{{ summary.pending_approval }} / {{ summary.done }}</div>
+      </div>
+    </section>
+
+    {% if session %}
+      <section class="card" id="rp-create-section">
+        <h2>新建发版单</h2>
+        <form id="rp-create-order-form" class="form-inline">
+          <input id="rp-version-name" class="input" type="text" placeholder="目标版本号，例如 DEMO-G-APP_V01.1Y_B44.10" required>
+          <button class="btn" type="submit">创建发版单</button>
+        </form>
+        <div id="rp-create-toast" class="toast"></div>
+      </section>
+    {% endif %}
+
     <section class="card" id="rp-orders-section">
       <h2>发版单列表</h2>
       {% if orders %}
         {% for o in orders %}
-          <article class="card" data-order-id="{{ o.id }}">
-            <div><strong>{{ o.version_name }}</strong> <span class="badge">{{ o.stage.value }}</span></div>
-            <div style="font-size:13px;color:var(--ink-soft)">单号：{{ o.id }} · 创建人：{{ o.created_by }}</div>
-            {% if can_approve and o.stage.value == "PENDING_APPROVAL" %}
-              <button class="btn rp-approve-btn" data-order-id="{{ o.id }}">放行发布</button>
-            {% endif %}
+          <article class="order-row" data-order-id="{{ o.id }}">
+            <div>
+              <div>
+                <a href="/orders/{{ o.id }}"><strong>{{ o.version_name }}</strong></a>
+                <span class="badge {{ stage_badge_class(o.stage.value) }}">{{ stage_labels.get(o.stage.value, o.stage.value) }}</span>
+                <span class="badge">{{ o.stage.value }}</span>
+              </div>
+              <div class="order-meta">
+                单号：{{ o.id }} · 创建人：{{ o.created_by }}{% if o.reason_code %} · 阻塞原因：{{ o.reason_code }}{% endif %}
+              </div>
+            </div>
+            <div class="order-actions">
+              <a class="btn btn-secondary btn-sm" href="/orders/{{ o.id }}">查看详情</a>
+              {% if can_approve and o.stage.value == "PENDING_APPROVAL" %}
+                <button class="btn btn-sm rp-approve-btn" data-order-id="{{ o.id }}" data-version-name="{{ o.version_name }}" type="button">放行发布</button>
+              {% endif %}
+            </div>
           </article>
         {% endfor %}
       {% else %}
-        <p style="color:var(--ink-soft)">当前暂无发版单。</p>
+        <p style="color:var(--ink-soft);margin:0">当前暂无发版单。</p>
       {% endif %}
     </section>
   </main>
+  <script src="/static/workbench.js"></script>
 </body>
 </html>

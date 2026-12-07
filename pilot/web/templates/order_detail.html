@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ order.version_name }} · ReleasePilot 发版单详情</title>
+  <link rel="stylesheet" href="/static/tokens.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand">ReleasePilot 发版工作台</div>
+      <nav class="nav-links">
+        <a href="/">发版单</a>
+        <a href="/settings">凭据与审计</a>
+      </nav>
+    </div>
+    <div class="user-bar">
+      {% if session %}
+        <span class="badge">{{ session.username }}（{{ session.role }}）</span>
+        <button id="rp-logout-btn" class="btn btn-secondary btn-sm" type="button">退出</button>
+      {% else %}
+        <a class="btn btn-sm" href="/">前往登录</a>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <div>
+          <h2 style="margin:0">{{ order.version_name }}</h2>
+          <div class="order-meta">单号：{{ order.id }} · 创建人：{{ order.created_by }} · 检查点：{{ order.checkpoint or "无" }}</div>
+        </div>
+        <div>
+          <span class="badge {{ stage_badge_class(order.stage.value) }}">{{ stage_labels.get(order.stage.value, order.stage.value) }}</span>
+          <span class="badge">{{ order.stage.value }}</span>
+        </div>
+      </div>
+
+      <div class="stepper" style="margin-top:14px">
+        {% for st_key, st_label in pipeline_stages %}
+          <span class="step-pill {% if order.stage.value == st_key %}current{% endif %}">{{ st_label }}</span>
+        {% endfor %}
+      </div>
+      <div id="rp-detail-toast" class="toast"></div>
+    </section>
+
+    {% if order.stage.value == "NEEDS_ACTION" %}
+      <section class="card" id="rp-needs-action-card">
+        <h3>需人工介入</h3>
+        <div class="alert alert-danger">
+          <strong>{{ order.reason_code or "NEEDS_ACTION" }}</strong>：{{ order.reason_message or "步骤执行受阻，请核对证据后处理。" }}
+        </div>
+        {% if session %}
+          <div class="order-actions">
+            <button class="btn rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="retry" type="button">重试当前步骤</button>
+            <button class="btn btn-secondary rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="skip" type="button">跳过并继续</button>
+            <button class="btn btn-danger rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="abort" type="button">中止发版单</button>
+          </div>
+        {% endif %}
+      </section>
+    {% endif %}
+
+    {% if can_approve and order.stage.value == "PENDING_APPROVAL" %}
+      <section class="card" id="rp-approval-card">
+        <h3>审批放行（二次确认）</h3>
+        <div class="alert alert-warn">
+          请核对版本内容与校验和。输入完整版本号 <strong>{{ order.version_name }}</strong> 后点击“放行发布”。
+        </div>
+        <div class="form-inline">
+          <input id="rp-confirm-version" class="input" type="text" placeholder="输入完整版本号二次确认">
+          <button class="btn rp-approve-btn" data-order-id="{{ order.id }}" data-version-name="{{ order.version_name }}" type="button">放行发布</button>
+        </div>
+      </section>
+    {% endif %}
+
+    <section class="card">
+      <h3>发版模块清单</h3>
+      {% set entries = order.plan.get("entries", []) if order.plan else [] %}
+      {% if entries %}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>模块</th><th>代码仓库</th><th>分支</th><th>提交号</th><th>手册路径</th><th>含 SQL</th></tr>
+            </thead>
+            <tbody>
+              {% for e in entries %}
+                <tr>
+                  <td><strong>{{ e.module }}</strong></td>
+                  <td>{{ e.repo }}</td>
+                  <td>{{ e.branch }}</td>
+                  <td><code>{{ e.commit[:12] }}</code></td>
+                  <td>{{ e.manual_path }}</td>
+                  <td>{{ "是" if e.sql_flag else "否" }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p style="color:var(--ink-soft);margin:0">尚未采集到模块清单。</p>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <h3>状态流转时间线</h3>
+      {% if transitions %}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>时间</th><th>状态变更</th><th>检查点</th><th>操作人</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+              {% for t in transitions %}
+                <tr>
+                  <td>{{ t.created_at }}</td>
+                  <td>{{ t.from_stage or "INIT" }} → <strong>{{ t.to_stage }}</strong></td>
+                  <td>{{ t.checkpoint or "-" }}</td>
+                  <td>{{ t.actor }}</td>
+                  <td>{{ t.reason_code }} {{ t.reason_message }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p style="color:var(--ink-soft);margin:0">暂无流转记录。</p>
+      {% endif %}
+    </section>
+  </main>
+  <script src="/static/workbench.js"></script>
+</body>
+</html>

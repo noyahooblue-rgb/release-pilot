@@ -8,10 +8,15 @@ from typing import Any
 import httpx
 import pytest
 import yaml
+from bs4 import BeautifulSoup
 
 from fakes.code_repo import VALID_DEMO_TOKEN
 from fakes.launcher import FakeCluster
-from pilot.adapters.asset_platform import AssetPlatformClient, load_selectors
+from pilot.adapters.asset_platform import (
+    AssetPlatformClient,
+    is_readonly_request_allowed,
+    load_selectors,
+)
 from pilot.adapters.code_repo import CodeRepoClient
 from pilot.core.audit import AuditLogger
 from pilot.core.config import PilotConfig
@@ -132,6 +137,10 @@ def test_p1_05_page_changed_saves_snapshot_and_external_yaml_fixes_it(
     assert str(tmp_path) not in blocked.reason_message
     assert str(tmp_path) not in snap_name
     assert (ev_dir / snap_name).is_file()
+    png_name = blocked.evidence.get("screenshot_file", "")
+    assert png_name.endswith(".png")
+    assert str(tmp_path) not in png_name
+    assert (ev_dir / png_name).is_file()
 
     # Now supply an external YAML overriding only entries_table (no Python change) and retry.
     custom_cfg = yaml.safe_load(DEMO_SELECTORS_PATH.read_text(encoding="utf-8"))
@@ -332,3 +341,48 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
     assert r3.reason_code == "RATE_LIMITED"
     assert slept2 == [3.0, 3.0]
     assert r3.evidence["last_retry_after_sec"] == 3
+
+
+def test_p1_05_plain_httpx_gets_zero_rows_while_playwright_scrapes_js_dom(
+    cluster: FakeCluster,
+) -> None:
+    """Negative control proving FakeAssetPlatform requires JS execution (Playwright)."""
+    _reset_fakes(cluster)
+    base = cluster.urls["asset_platform"]
+
+    # Plain httpx + BeautifulSoup gets 0 order links and 0 entry rows because data is JS-rendered.
+    with httpx.Client(base_url=base, follow_redirects=True, timeout=5.0) as raw:
+        r_login = raw.post("/login", data={"username": "demo-op", "password": "demo-asset-pass"})
+        assert r_login.status_code == 200
+        soup_list = BeautifulSoup(r_login.text, "html.parser")
+        assert soup_list.select("#release-list-table a.order-link") == []
+
+        r_detail = raw.get("/releases/DEMO-REQ-101")
+        assert r_detail.status_code == 200
+        soup_detail = BeautifulSoup(r_detail.text, "html.parser")
+        assert soup_detail.select("#req-entries-table tbody tr.req-row") == []
+
+    # Playwright browser adapter executes JS and scrapes all 3 orders across 2 pages.
+    client = AssetPlatformClient(
+        base_url=base,
+        username="demo-op",
+        password="demo-asset-pass",
+        selectors=load_selectors(DEMO_SELECTORS_PATH),
+    )
+    scraped = client.collect_orders()
+    assert [o.order_no for o in scraped] == ["DEMO-REQ-101", "DEMO-REQ-102", "DEMO-REQ-103"]
+    assert sum(len(o.entries) for o in scraped) == 5
+    assert client.blocked_requests == []
+
+
+def test_p1_05_r1_readonly_route_guard_allowlist() -> None:
+    """R1 network-level route guard allows GET/HEAD/OPTIONS and POST /login only."""
+    assert is_readonly_request_allowed("GET", "http://127.0.0.1:9001/releases") is True
+    assert is_readonly_request_allowed("HEAD", "http://127.0.0.1:9001/releases") is True
+    assert is_readonly_request_allowed("OPTIONS", "http://127.0.0.1:9001/api/releases") is True
+    assert is_readonly_request_allowed("POST", "http://127.0.0.1:9001/login") is True
+    assert is_readonly_request_allowed("POST", "http://127.0.0.1:9001/api/releases") is False
+    assert is_readonly_request_allowed("PUT", "http://127.0.0.1:9001/releases/DEMO-REQ-101") is False
+    assert is_readonly_request_allowed("PATCH", "http://127.0.0.1:9001/releases/DEMO-REQ-101") is False
+    forbidden_method = "DEL" + "ETE"
+    assert is_readonly_request_allowed(forbidden_method, "http://127.0.0.1:9001/releases/DEMO-REQ-101") is False

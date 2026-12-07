@@ -116,6 +116,7 @@ def run_collect_plan(
                 "missing_selector": exc.missing_selector,
                 "order_no": exc.order_no,
                 "snapshot_file": exc.snapshot_file,
+                "screenshot_file": exc.screenshot_file,
             },
         )
     except AssetTimeoutError as exc:
