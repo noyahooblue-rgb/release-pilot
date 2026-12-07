@@ -13,7 +13,14 @@ from typing import Any
 import httpx
 
 
-def _pick_free_port() -> int:
+def _pick_free_port(exclude: set[int] | None = None) -> int:
+    excluded = exclude or set()
+    for _ in range(20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+            if port not in excluded:
+                return port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
@@ -43,8 +50,22 @@ class FakeCluster:
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
 
     def start(self, *, timeout_sec: float = 20.0) -> dict[str, str]:
+        max_attempts = 3 if self._dynamic_ports else 1
+        last_err: Exception | None = None
+        for _attempt in range(max_attempts):
+            try:
+                return self._start_once(timeout_sec=timeout_sec)
+            except (RuntimeError, TimeoutError) as exc:
+                last_err = exc
+                self.stop()
+        assert last_err is not None
+        raise last_err
+
+    def _start_once(self, *, timeout_sec: float = 20.0) -> dict[str, str]:
+        used_ports: set[int] = set()
         for spec in SERVICE_SPECS:
-            port = _pick_free_port() if self._dynamic_ports else spec.default_port
+            port = _pick_free_port(used_ports) if self._dynamic_ports else spec.default_port
+            used_ports.add(port)
             self.urls[spec.name] = f"http://127.0.0.1:{port}"
             proc = subprocess.Popen(
                 [
