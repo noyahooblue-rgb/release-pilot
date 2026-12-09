@@ -425,7 +425,9 @@ class OrderStore:
             evidence=evidence,
         )
 
-    def manual_action(self, order_id: str, *, action: str, actor: str) -> Order:
+    def manual_action(
+        self, order_id: str, *, action: str, actor: str, confirm: bool = False
+    ) -> Order:
         cur = self.get_order(order_id)
         if cur.stage != Stage.NEEDS_ACTION:
             raise InvalidTransitionError(

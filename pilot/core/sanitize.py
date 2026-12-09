@@ -8,6 +8,7 @@ import threading
 from collections.abc import Iterable
 from pathlib import Path
 
+SESSION_TOKEN_PREFIX = "rps_"
 REDACTED_SECRET = "[REDACTED]"
 REDACTED_PATH = "[服务端路径]"
 
@@ -34,6 +35,15 @@ class SecretRedactor:
         self._lock = threading.Lock()
         self._secrets: set[str] = set()
         self._extra_paths: list[str] = []
+
+    @property
+    def secret_count(self) -> int:
+        with self._lock:
+            return len(self._secrets)
+
+    @property
+    def pattern_rebuilds(self) -> int:
+        return 0
 
     def register_secret(self, value: str) -> None:
         cleaned = value.strip()

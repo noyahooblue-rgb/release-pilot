@@ -103,6 +103,28 @@ def safe_cleanup_workdir(work_root: Path, order_subdir: str | Path) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class ZipLimits:
+    max_entries: int = 20000
+    max_total_bytes: int = 16 * 1024**3
+    max_ratio: float = 1000.0
+    ratio_min_size: int = 1024 * 1024
+
+
+class ZipBombError(PathTraversalError):
+    """The archive exceeds the configured entry, size or compression-ratio limits."""
+
+
+def sha256_stream(path: Path) -> tuple[int, str]:
+    raise NotImplementedError
+
+
+def safe_extract_zip(
+    zip_path: Path, dest_dir: Path, *, limits: ZipLimits = ZipLimits()
+) -> dict[str, tuple[int, str]]:
+    raise NotImplementedError
+
+
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []

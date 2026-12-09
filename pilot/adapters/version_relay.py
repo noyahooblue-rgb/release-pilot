@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+DEFAULT_CHUNK_SIZE = 65536
+
 
 class VersionRelayError(RuntimeError):
     """Base error for VersionRelay API v1 operations."""
@@ -88,6 +90,15 @@ class VersionRelayClient:
         self._lock = threading.Lock()
         self.active_sessions = 0
         self.peak_concurrent_sessions = 0
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> VersionRelayClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"}
