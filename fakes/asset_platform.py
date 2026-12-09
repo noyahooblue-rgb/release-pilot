@@ -31,7 +31,7 @@ class AssetFaults:
 DEFAULT_ORDERS: dict[str, dict[str, Any]] = {
     "DEMO-REQ-101": {
         "order_no": "DEMO-REQ-101",
-        "version_name": "DEMO-G-APP_V01.1Y_B44.10",
+        "version_name": "DEMO-ABC-V1.2.3-20260101",
         "entries": [
             {
                 "module": "demo-core",
@@ -53,7 +53,7 @@ DEFAULT_ORDERS: dict[str, dict[str, Any]] = {
     },
     "DEMO-REQ-102": {
         "order_no": "DEMO-REQ-102",
-        "version_name": "DEMO-G-APP_V01.1Y_B44.10",
+        "version_name": "DEMO-ABC-V1.2.3-20260101",
         "entries": [
             {
                 # Duplicate of demo-core from DEMO-REQ-101 (should be deduplicated).
@@ -76,7 +76,7 @@ DEFAULT_ORDERS: dict[str, dict[str, Any]] = {
     },
     "DEMO-REQ-103": {
         "order_no": "DEMO-REQ-103",
-        "version_name": "DEMO-G-APP_V01.1Y_B44.10",
+        "version_name": "DEMO-ABC-V1.2.3-20260101",
         "entries": [
             {
                 "module": "demo-notify",

@@ -3,6 +3,8 @@
 packaging:
   default_bucket: "DEMO-DEFAULT"
   version_buckets:
+    - prefix: "DEMO-ABC-"
+      bucket: "DEMO-ABC"
     - prefix: "DEMO-G-APP_"
       bucket: "DEMO-G-APP"
     - prefix: "DEMO-G-PAY_"
