@@ -42,7 +42,7 @@ def test_p1_11_workbench_pages_offline_safe_and_rbac_isolated(tmp_path: Path) ->
     assert me_admin["can_approve"] is True and me_admin["can_manage_credentials"] is True
 
     # Create order and advance to PENDING_APPROVAL.
-    created = op_client.post("/api/orders", json={"version_name": "DEMO-G-APP_V01.1Y_B44.50"})
+    created = op_client.post("/api/orders", json={"version_name": "DEMO-ABC-V1.2.18-20260101"})
     assert created.status_code == 201
     oid = created.json()["id"]
     for st in (
@@ -102,7 +102,7 @@ def test_p1_11_same_origin_csrf_guard_blocks_cross_origin_writes(tmp_path: Path)
     # Cross-origin Origin header MUST be rejected with 403.
     bad_origin = client.post(
         "/api/orders",
-        json={"version_name": "DEMO-G-APP_V01.1Y_B44.51"},
+        json={"version_name": "DEMO-ABC-V1.2.19-20260101"},
         headers={"Origin": "https://evil.example.com"},
     )
     assert bad_origin.status_code == 403
@@ -110,7 +110,7 @@ def test_p1_11_same_origin_csrf_guard_blocks_cross_origin_writes(tmp_path: Path)
     # Cross-origin Referer header (when Origin absent) MUST also be rejected with 403.
     bad_referer = client.post(
         "/api/orders",
-        json={"version_name": "DEMO-G-APP_V01.1Y_B44.51"},
+        json={"version_name": "DEMO-ABC-V1.2.19-20260101"},
         headers={"Referer": "https://evil.example.com/attack.html"},
     )
     assert bad_referer.status_code == 403
@@ -118,7 +118,7 @@ def test_p1_11_same_origin_csrf_guard_blocks_cross_origin_writes(tmp_path: Path)
     # Same-origin Origin header succeeds.
     ok_origin = client.post(
         "/api/orders",
-        json={"version_name": "DEMO-G-APP_V01.1Y_B44.51"},
+        json={"version_name": "DEMO-ABC-V1.2.19-20260101"},
         headers={"Origin": "http://testserver"},
     )
     assert ok_origin.status_code == 201

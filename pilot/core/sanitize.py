@@ -8,6 +8,7 @@ import threading
 from collections.abc import Iterable
 from pathlib import Path
 
+SESSION_TOKEN_PREFIX = "rps_"
 REDACTED_SECRET = "[REDACTED]"
 REDACTED_PATH = "[服务端路径]"
 
@@ -27,19 +28,43 @@ _UNIX_OS_PATH_RE = re.compile(
 )
 
 
+#: Session tokens start with this fixed prefix, so one pattern recognises all of them and none
+#: has to be registered (a registry that grows with every login gets slower with every login).
+_SESSION_TOKEN_RE = re.compile(re.escape(SESSION_TOKEN_PREFIX) + r"[A-Za-z0-9_-]{20,}")
+
+
 class SecretRedactor:
-    """Thread-safe registry of runtime secret values to redact from all logs/outputs."""
+    """Thread-safe registry of runtime secret values to redact from all logs/outputs.
+
+    Static secrets (passwords, API tokens) are compiled into one alternation, longest first.
+    The pattern is rebuilt only when the set of secrets changes.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._secrets: set[str] = set()
         self._extra_paths: list[str] = []
+        self._compiled: re.Pattern[str] | None = None
+        self._dirty = False
+        self._rebuilds = 0
+
+    @property
+    def secret_count(self) -> int:
+        with self._lock:
+            return len(self._secrets)
+
+    @property
+    def pattern_rebuilds(self) -> int:
+        with self._lock:
+            return self._rebuilds
 
     def register_secret(self, value: str) -> None:
         cleaned = value.strip()
         if len(cleaned) >= 4:
             with self._lock:
-                self._secrets.add(cleaned)
+                if cleaned not in self._secrets:
+                    self._secrets.add(cleaned)
+                    self._dirty = True
 
     def register_secrets(self, values: Iterable[str]) -> None:
         for val in values:
@@ -58,17 +83,23 @@ class SecretRedactor:
                     self._extra_paths.append(v)
             self._extra_paths.sort(key=len, reverse=True)
 
+    def _static_pattern(self) -> re.Pattern[str] | None:
+        with self._lock:
+            if self._dirty:
+                ordered = sorted(self._secrets, key=len, reverse=True)
+                self._compiled = (
+                    re.compile("|".join(re.escape(s) for s in ordered)) if ordered else None
+                )
+                self._dirty = False
+                self._rebuilds += 1
+            return self._compiled
+
     def redact(self, text: str, *, scrub_paths: bool = False) -> str:
         if not text:
             return text
-        out = text
-        with self._lock:
-            secrets_snapshot = sorted(self._secrets, key=len, reverse=True)
-            paths_snapshot = list(self._extra_paths)
-
-        for secret in secrets_snapshot:
-            if secret in out:
-                out = out.replace(secret, REDACTED_SECRET)
+        pattern = self._static_pattern()
+        out = pattern.sub(REDACTED_SECRET, text) if pattern is not None else text
+        out = _SESSION_TOKEN_RE.sub(REDACTED_SECRET, out)
 
         for pat in _SECRET_PATTERNS:
             if pat.groups >= 2:
@@ -77,6 +108,8 @@ class SecretRedactor:
                 out = pat.sub(REDACTED_SECRET, out)
 
         if scrub_paths:
+            with self._lock:
+                paths_snapshot = list(self._extra_paths)
             out = scrub_server_paths(out, extra_prefixes=paths_snapshot)
         return out
 

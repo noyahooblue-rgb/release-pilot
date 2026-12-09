@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: ["gemini/**"]
+    branches: ["main", "gemini/**", "kiro/**"]
   pull_request:
     branches: ["main", "gemini/**"]
+
+permissions:
+  contents: read
 
 jobs:
   test-and-gates:

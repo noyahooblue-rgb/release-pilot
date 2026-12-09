@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from pilot.core.audit import AuditLogger, utc_now_iso
 from pilot.core.db import Database
-from pilot.core.sanitize import SecretRedactor
+from pilot.core.sanitize import SESSION_TOKEN_PREFIX, SecretRedactor
 
 VALID_ROLES = frozenset({"operator", "approver", "admin"})
 SESSION_TTL_HOURS = 12
@@ -86,8 +86,8 @@ class AuthManager:
             self._audit.record("login", actor=uname, action="login_failed", status_code=401)
             return None
 
-        raw_token = secrets.token_urlsafe(32)
-        self._redactor.register_secret(raw_token)
+        # Recognised by its prefix in the redactor: no per-session registration.
+        raw_token = SESSION_TOKEN_PREFIX + secrets.token_urlsafe(32)
         token_hash = _hash_token(raw_token)
         now = datetime.now(UTC)
         expires = (now + timedelta(hours=SESSION_TTL_HOURS)).isoformat(timespec="milliseconds")

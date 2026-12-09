@@ -121,7 +121,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
     # Operator creates order and system moves it to PENDING_APPROVAL.
     created = client.post(
         "/api/orders",
-        json={"version_name": "DEMO-G-APP_V01.1Y_B44.20"},
+        json={"version_name": "DEMO-ABC-V1.2.9-20260101"},
         cookies=op_cookies,
     )
     assert created.status_code == 201
@@ -145,7 +145,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
     # API check: operator direct POST to approve MUST return 403.
     denied = client.post(
         f"/api/orders/{order_id}/approve",
-        json={"confirm_version_name": "DEMO-G-APP_V01.1Y_B44.20"},
+        json={"confirm_version_name": "DEMO-ABC-V1.2.9-20260101"},
         cookies=op_cookies,
     )
     assert denied.status_code == 403
@@ -161,7 +161,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
     # Approver with exact version confirmation succeeds -> PUBLISHING.
     ok = client.post(
         f"/api/orders/{order_id}/approve",
-        json={"confirm_version_name": "DEMO-G-APP_V01.1Y_B44.20"},
+        json={"confirm_version_name": "DEMO-ABC-V1.2.9-20260101"},
         cookies=ap_cookies,
     )
     assert ok.status_code == 200
@@ -186,7 +186,7 @@ def test_audit_covers_all_six_event_types_and_filters(tmp_path: Path) -> None:
     # 3. order_create
     o = client.post(
         "/api/orders",
-        json={"version_name": "DEMO-G-APP_V01.1Y_B44.21"},
+        json={"version_name": "DEMO-ABC-V1.2.30-20260101"},
         cookies=admin_cookies,
     ).json()
     oid = o["id"]
