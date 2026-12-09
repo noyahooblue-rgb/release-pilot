@@ -93,13 +93,13 @@ def test_upload_streams_and_never_loads_the_file(
 
     monkeypatch.setattr(Path, "read_bytes", forbidden)
     offsets: list[tuple[int, int]] = []
-    original = VersionRelayClient.upload_file_chunk
+    original = VersionRelayClient.upload_file_range
 
     def spy(self: VersionRelayClient, **kw: Any) -> dict[str, Any]:
-        offsets.append((kw["offset"], len(kw["chunk"])))
+        offsets.append((kw["offset"], kw["length"]))
         return original(self, **kw)
 
-    monkeypatch.setattr(VersionRelayClient, "upload_file_chunk", spy)
+    monkeypatch.setattr(VersionRelayClient, "upload_file_range", spy)
     with _client(cluster) as client:
         done = _ingest(client, big, 9 * MIB + 123, sha, "1")
     assert done["file_count"] == 1

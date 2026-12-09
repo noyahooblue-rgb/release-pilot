@@ -434,8 +434,19 @@ class OrderStore:
                 f"manual action '{action}' requires stage NEEDS_ACTION, got {cur.stage.value}"
             )
         failed = Stage(cur.failed_stage) if cur.failed_stage else Stage.COLLECT_PLAN
+        keep_ref: str | None = None
         if action == "retry":
+            # Back to the same stage with the same external reference: a build or job that was
+            # already started must be resumed, never started a second time.
             target = failed
+            keep_ref = cur.external_ref
+        elif action == "rebuild":
+            if not confirm:
+                raise ValueError("rebuild requires explicit confirm=True")
+            if failed != Stage.BUILD:
+                raise InvalidTransitionError("rebuild is only possible for a failed BUILD stage")
+            target = Stage.BUILD
+            keep_ref = ""  # forget the old build id on purpose; the audit record says so
         elif action == "rollback":
             if failed not in PREVIOUS_STAGE:
                 raise InvalidTransitionError(f"cannot rollback from stage {failed.value}")
@@ -459,13 +470,18 @@ class OrderStore:
             order_id=order_id,
             action=action,
             status_code=200,
-            detail={"failed_stage": failed.value, "target_stage": target.value},
+            detail={
+                "failed_stage": failed.value,
+                "target_stage": target.value,
+                **({"dropped_external_ref": cur.external_ref} if action == "rebuild" else {}),
+            },
         )
         return self.transition(
             order_id,
             target,
             actor=actor,
             checkpoint=f"MANUAL_{action.upper()}",
+            external_ref=keep_ref,
             reason_code="",
             reason_message="",
             evidence={"manual_action": action, "actor": actor},

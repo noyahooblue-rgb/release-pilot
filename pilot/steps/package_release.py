@@ -115,31 +115,84 @@ class ZipBombError(PathTraversalError):
     """The archive exceeds the configured entry, size or compression-ratio limits."""
 
 
+_CHUNK = 1024 * 1024
+
+
 def sha256_stream(path: Path) -> tuple[int, str]:
-    raise NotImplementedError
+    """(size, sha256 hex) of a file, read one chunk at a time."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            block = fh.read(_CHUNK)
+            if not block:
+                break
+            size += len(block)
+            digest.update(block)
+    return size, digest.hexdigest()
 
 
 def safe_extract_zip(
     zip_path: Path, dest_dir: Path, *, limits: ZipLimits = ZipLimits()
 ) -> dict[str, tuple[int, str]]:
-    raise NotImplementedError
+    """Extract a zip without ever holding a member in memory; return rel -> (size, sha256).
 
-
-def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    extracted: list[Path] = []
+    Everything that can be judged from the archive's directory is judged BEFORE the first byte is
+    written: path tricks, entry count, declared total size, compression ratio. While writing, the
+    bytes actually produced are counted again, so a header that lies cannot get past the limits.
+    """
+    result: dict[str, tuple[int, str]] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
+        members = [i for i in zf.infolist() if not i.is_dir()]
+        if len(members) > limits.max_entries:
+            raise ZipBombError(f"archive has {len(members)} entries (limit {limits.max_entries})")
+        declared_total = 0
+        for info in members:
             member_path = Path(info.filename)
             if member_path.is_absolute() or ".." in member_path.parts:
                 raise PathTraversalError(f"unsafe zip member rejected: {info.filename}")
-            target = _ensure_within(dest_dir, dest_dir / member_path)
+            _ensure_within(dest_dir, dest_dir / member_path)
+            declared_total += info.file_size
+            if declared_total > limits.max_total_bytes:
+                raise ZipBombError(
+                    f"archive expands beyond {limits.max_total_bytes} bytes (declared)"
+                )
+            if info.file_size >= limits.ratio_min_size and (
+                info.compress_size == 0 or info.file_size / info.compress_size > limits.max_ratio
+            ):
+                raise ZipBombError(f"compression ratio of {info.filename} exceeds the limit")
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        written_total = 0
+        for info in members:
+            target = _ensure_within(dest_dir, dest_dir / Path(info.filename))
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(info.filename))
-            extracted.append(target)
-    return extracted
+            partial = target.with_name(target.name + ".part")
+            digest = hashlib.sha256()
+            size = 0
+            try:
+                with zf.open(info) as src, partial.open("wb") as dst:
+                    while True:
+                        block = src.read(_CHUNK)
+                        if not block:
+                            break
+                        size += len(block)
+                        written_total += len(block)
+                        if size > info.file_size or written_total > limits.max_total_bytes:
+                            raise ZipBombError(f"{info.filename} expands beyond its declared size")
+                        digest.update(block)
+                        dst.write(block)
+                partial.replace(target)
+            except BaseException:
+                partial.unlink(missing_ok=True)
+                raise
+            result[Path(info.filename).as_posix()] = (size, digest.hexdigest())
+    return result
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
+    """Compatibility wrapper: the extracted paths only."""
+    return [dest_dir / rel for rel in safe_extract_zip(zip_path, dest_dir)]
 
 
 def run_package_step(
@@ -202,7 +255,7 @@ def run_package_step(
     doc_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        _safe_extract_zip(artifact_path, app_dir)
+        extracted = safe_extract_zip(artifact_path, app_dir)
     except (zipfile.BadZipFile, PathTraversalError) as exc:
         return store.fail_to_needs_action(
             order_id,
@@ -248,14 +301,18 @@ def run_package_step(
         )
 
     # Collect deterministic file inventory (excluding manifest.json itself from the relay file hash map).
+    known_hashes = {(app_dir / rel).resolve(): sh for rel, sh in extracted.items()}
     files_spec: list[dict[str, Any]] = []
     file_hashes: dict[str, str] = {}
     for file_path in sorted(p for p in pkg_dir.rglob("*") if p.is_file()):
         rel_posix = file_path.relative_to(pkg_dir).as_posix()
-        raw = file_path.read_bytes()
-        sha = hashlib.sha256(raw).hexdigest()
+        known = known_hashes.get(file_path.resolve())
+        if known is not None and known[0] == file_path.stat().st_size:
+            size, sha = known  # hashed while it was extracted
+        else:
+            size, sha = sha256_stream(file_path)
         file_hashes[rel_posix] = sha
-        files_spec.append({"rel": rel_posix, "size": len(raw), "sha256": sha})
+        files_spec.append({"rel": rel_posix, "size": size, "sha256": sha})
 
     manifest_sha256 = compute_manifest_sha256(file_hashes)
     manifest_doc = {

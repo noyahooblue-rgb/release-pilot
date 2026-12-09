@@ -6,11 +6,18 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 
-DEFAULT_CHUNK_SIZE = 65536
+#: Upload chunk size. Large enough to keep per-request overhead small, small enough to bound memory.
+DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
+
+#: R8: at most two connections to the relay, whatever the number of orders.
+MAX_CONNECTIONS = 2
+
+#: Size of the pieces a chunk body is streamed in.
+_PIECE = 64 * 1024
 
 
 class VersionRelayError(RuntimeError):
@@ -71,7 +78,11 @@ def _raise_for_relay_error(resp: httpx.Response) -> None:
 
 
 class VersionRelayClient:
-    """Client exclusively for the 6 VersionRelay Open API v1 routes (R1 / R8)."""
+    """Client exclusively for the 6 VersionRelay Open API v1 routes (R1 / R8).
+
+    One ``httpx.Client`` is kept for the life of this object (connection reuse, at most two
+    connections). Use it as a context manager, or call :meth:`close`.
+    """
 
     def __init__(
         self,
@@ -88,11 +99,29 @@ class VersionRelayClient:
         self.max_concurrent_sessions = max(1, min(int(max_concurrent_sessions), 2))
         self._semaphore = threading.BoundedSemaphore(self.max_concurrent_sessions)
         self._lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
         self.active_sessions = 0
         self.peak_concurrent_sessions = 0
 
+    def _http(self) -> httpx.Client:
+        with self._lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(
+                    trust_env=False,
+                    base_url=self._base_url,
+                    timeout=self._timeout_sec,
+                    limits=httpx.Limits(
+                        max_connections=MAX_CONNECTIONS,
+                        max_keepalive_connections=MAX_CONNECTIONS,
+                    ),
+                )
+            return self._http_client
+
     def close(self) -> None:
-        return None
+        with self._lock:
+            client, self._http_client = self._http_client, None
+        if client is not None:
+            client.close()
 
     def __enter__(self) -> VersionRelayClient:
         return self
@@ -118,6 +147,11 @@ class VersionRelayClient:
                 self.active_sessions -= 1
             self._semaphore.release()
 
+    def _json(self, resp: httpx.Response) -> dict[str, Any]:
+        _raise_for_relay_error(resp)
+        result: dict[str, Any] = resp.json()
+        return result
+
     def create_ingest(
         self,
         *,
@@ -130,11 +164,7 @@ class VersionRelayClient:
             "idempotency_key": idempotency_key,
             "files": files,
         }
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.post("/api/v1/ingest", json=payload, headers=self._headers())
-        _raise_for_relay_error(resp)
-        result: dict[str, Any] = resp.json()
-        return result
+        return self._json(self._http().post("/api/v1/ingest", json=payload, headers=self._headers()))
 
     def upload_file_chunk(
         self,
@@ -145,16 +175,47 @@ class VersionRelayClient:
         offset: int = 0,
     ) -> dict[str, Any]:
         clean = rel_path.strip("/")
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.put(
-                f"/api/v1/ingest/{session_id}/files/{clean}",
-                params={"offset": offset},
-                content=chunk,
-                headers=self._headers(),
-            )
-        _raise_for_relay_error(resp)
-        result: dict[str, Any] = resp.json()
-        return result
+        resp = self._http().put(
+            f"/api/v1/ingest/{session_id}/files/{clean}",
+            params={"offset": offset},
+            content=chunk,
+            headers=self._headers(),
+        )
+        return self._json(resp)
+
+    def upload_file_range(
+        self,
+        *,
+        session_id: str,
+        rel_path: str,
+        fh: BinaryIO,
+        offset: int,
+        length: int,
+    ) -> dict[str, Any]:
+        """PUT ``length`` bytes read from ``fh`` (already positioned at ``offset``).
+
+        The body is sent from an iterator in small pieces, so memory stays flat however large
+        ``length`` is. (A ``bytes`` body is kept alive by httpx until the garbage collector
+        breaks a reference cycle: four MiB per chunk piling up.)
+        """
+
+        def body() -> Iterator[bytes]:
+            remaining = length
+            while remaining > 0:
+                piece = fh.read(min(_PIECE, remaining))
+                if not piece:
+                    raise VersionRelayError("file ended before the announced chunk length")
+                remaining -= len(piece)
+                yield piece
+
+        clean = rel_path.strip("/")
+        resp = self._http().put(
+            f"/api/v1/ingest/{session_id}/files/{clean}",
+            params={"offset": offset},
+            content=body(),
+            headers={**self._headers(), "Content-Length": str(length)},
+        )
+        return self._json(resp)
 
     def upload_file_resumable(
         self,
@@ -163,58 +224,49 @@ class VersionRelayClient:
         rel_path: str,
         file_path: Path,
         start_offset: int = 0,
-        chunk_size: int = 65536,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
     ) -> int:
-        """Upload a file in chunks starting at start_offset using ?offset= resume."""
-        raw = file_path.read_bytes()
+        """Upload a file in chunks starting at start_offset using ?offset= resume.
+
+        The file is never read as a whole: each chunk is streamed from disk.
+        """
         step = max(1, chunk_size)
         offset = max(0, start_offset)
-        if not raw and offset == 0:
+        size = file_path.stat().st_size
+        if size == 0 and offset == 0:
             self.upload_file_chunk(session_id=session_id, rel_path=rel_path, chunk=b"", offset=0)
             return 0
-        while offset < len(raw):
-            chunk = raw[offset : offset + step]
-            self.upload_file_chunk(
-                session_id=session_id,
-                rel_path=rel_path,
-                chunk=chunk,
-                offset=offset,
-            )
-            offset += len(chunk)
+        with file_path.open("rb") as fh:
+            fh.seek(offset)
+            while offset < size:
+                length = min(step, size - offset)
+                self.upload_file_range(
+                    session_id=session_id,
+                    rel_path=rel_path,
+                    fh=fh,
+                    offset=offset,
+                    length=length,
+                )
+                offset += length
         return offset
 
     def complete_ingest(self, session_id: str) -> dict[str, Any]:
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.post(
-                f"/api/v1/ingest/{session_id}/complete",
-                headers=self._headers(),
-            )
-        _raise_for_relay_error(resp)
-        result: dict[str, Any] = resp.json()
-        return result
+        return self._json(
+            self._http().post(f"/api/v1/ingest/{session_id}/complete", headers=self._headers())
+        )
 
     def seal(self, *, path: str, publish: bool = False) -> dict[str, Any]:
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.post(
+        return self._json(
+            self._http().post(
                 "/api/v1/seal",
                 json={"path": path, "publish": publish},
                 headers=self._headers(),
             )
-        _raise_for_relay_error(resp)
-        result: dict[str, Any] = resp.json()
-        return result
+        )
 
     def get_version_status(self, path: str) -> dict[str, Any]:
         clean = path.strip("/")
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.get(f"/api/v1/versions/{clean}", headers=self._headers())
-        _raise_for_relay_error(resp)
-        result: dict[str, Any] = resp.json()
-        return result
+        return self._json(self._http().get(f"/api/v1/versions/{clean}", headers=self._headers()))
 
     def get_job_status(self, job_id: str) -> dict[str, Any]:
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.get(f"/api/v1/jobs/{job_id}", headers=self._headers())
-        _raise_for_relay_error(resp)
-        result: dict[str, Any] = resp.json()
-        return result
+        return self._json(self._http().get(f"/api/v1/jobs/{job_id}", headers=self._headers()))
