@@ -1,11 +1,13 @@
 """RB0 (P2-RP4 + parity with the web-pilot WB0 gate fixes): the gate must not be bypassable by
-workflow spelling, by where the checkout lives, or by file naming."""
+workflow spelling, by where the checkout lives, or by file naming; and CI must actually run on the kiro/** branches that carry the
+red/green evidence."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tools.gate import scan_repo, scan_text
 
@@ -110,3 +112,12 @@ def test_gate_scans_its_own_source(tmp_path: Path) -> None:
     ip_lit = ".".join(["10", "24", "8", "99"])
     _write(tmp_path, "tools/gate.py", f"HOST = '{ip_lit}'\n")
     assert any(f.rule == "R2_RAW_IP" for f in scan_repo(tmp_path))
+
+
+def test_ci_runs_on_main_and_kiro_branches() -> None:
+    wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
+    triggers = wf.get("on", wf.get(True))
+    branches = triggers["push"]["branches"]
+    assert "main" in branches
+    assert "kiro/**" in branches
+    assert wf["permissions"] == {"contents": "read"}
