@@ -187,6 +187,42 @@ def _is_text_file(path: Path) -> bool:
     )
 
 
+def read_for_scan(path: Path) -> tuple[str | None, str | None]:
+    """(text, finding) for a file the gate must judge. A file is never silently skipped.
+
+    UTF-8 (with or without BOM) has no finding. Anything else is still decoded so that its rules
+    apply, and is reported on its own: UTF-16/32 with a BOM, GB18030/GBK, text with NUL bytes
+    (UTF-16 without a BOM). A file no decoder understands is (None, finding): a failure.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"file cannot be read: {exc.__class__.__name__}"
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None:
+        if "\x00" in text:
+            return text.replace("\x00", ""), "text file contains NUL bytes (UTF-16 without a BOM?)"
+        return text, None
+    for bom, codec in (
+        (b"\xff\xfe\x00\x00", "utf-32"),
+        (b"\x00\x00\xfe\xff", "utf-32"),
+        (b"\xff\xfe", "utf-16"),
+        (b"\xfe\xff", "utf-16"),
+    ):
+        if raw.startswith(bom):
+            try:
+                return raw.decode(codec), f"file is {codec.upper()} encoded, not UTF-8"
+            except UnicodeDecodeError:
+                break
+    try:
+        return raw.decode("gb18030"), "file is not UTF-8 (decoded as GB18030)"
+    except UnicodeDecodeError:
+        return None, "file cannot be decoded (not UTF-8, UTF-16/32 or GB18030)"
+
+
 def scan_repo(root: Path) -> list[Finding]:
     """Walk the repository and scan all text files."""
     findings: list[Finding] = []
@@ -200,11 +236,11 @@ def scan_repo(root: Path) -> list[Finding]:
             continue
         if not _is_text_file(path):
             continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        findings.extend(scan_text(text, rel_obj.as_posix()))
+        text, note = read_for_scan(path)
+        if note is not None:
+            findings.append(Finding("R_GATE_ENCODING", rel_obj.as_posix(), 0, note))
+        if text is not None:
+            findings.extend(scan_text(text, rel_obj.as_posix()))
     return findings
 
 
