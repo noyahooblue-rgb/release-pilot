@@ -73,7 +73,7 @@ def run_happy_path_to_done(
     cluster: FakeCluster,
     ctx: E2EContext,
     *,
-    version_name: str = "DEMO-G-APP_V01.1Y_B44.10",
+    version_name: str = "DEMO-ABC-V1.2.3-20260101",
     operator: str = "dev-a",
     approver: str = "dev-b",
 ) -> Order:

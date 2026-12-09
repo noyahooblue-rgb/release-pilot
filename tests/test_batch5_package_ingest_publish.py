@@ -150,7 +150,7 @@ def test_p1_10_ingest_seal_zero_publish_before_approval_and_rbac_gate(
     relay_client = VersionRelayClient(base_url=cluster.urls["version_relay"], token=RELAY_FULL_TOKEN)
     tpl = load_package_template(DEMO_PKG_TEMPLATE_PATH)
 
-    version_name = "DEMO-G-APP_V01.1Y_B44.50"
+    version_name = "DEMO-ABC-V1.2.18-20260101"
     order_id = _advance_to_package(cluster, store, audit, redactor, tmp_path, version_name)
     run_package_step(
         store,
@@ -243,7 +243,7 @@ def test_p1_10_publish_needs_action_and_401_403_409_error_handling(
         json={"publish_needs_action": True},
         timeout=5.0,
     )
-    v1 = "DEMO-G-APP_V01.1Y_B44.51"
+    v1 = "DEMO-ABC-V1.2.19-20260101"
     o1 = _advance_to_package(cluster, store, audit, redactor, tmp_path, v1)
     run_package_step(store, o1, template=tpl, artifacts_dir=tmp_path / "artifacts", work_root=work_root, code_repo=repo_client)
     relay_full = VersionRelayClient(base_url=cluster.urls["version_relay"], token=RELAY_FULL_TOKEN)
@@ -255,7 +255,7 @@ def test_p1_10_publish_needs_action_and_401_403_409_error_handling(
     # Case 2: 409 ALREADY_SEALED during ingest -> NEEDS_ACTION.
     _reset_fakes(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['version_relay']}/__control/faults", json={"force_409_sealed": True})
-    o2 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-G-APP_V01.1Y_B44.52")
+    o2 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-ABC-V1.2.20-20260101")
     run_package_step(store, o2, template=tpl, artifacts_dir=tmp_path / "artifacts", work_root=work_root, code_repo=repo_client)
     r2 = run_ingest_and_seal(store, o2, relay_full, work_root=work_root, audit=audit)
     assert r2.stage == Stage.NEEDS_ACTION
@@ -263,7 +263,7 @@ def test_p1_10_publish_needs_action_and_401_403_409_error_handling(
 
     # Case 3: 403 read-only token on ingest -> NEEDS_ACTION (RELAY_FORBIDDEN).
     _reset_fakes(cluster)
-    o3 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-G-APP_V01.1Y_B44.53")
+    o3 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-ABC-V1.2.21-20260101")
     run_package_step(store, o3, template=tpl, artifacts_dir=tmp_path / "artifacts", work_root=work_root, code_repo=repo_client)
     relay_ro = VersionRelayClient(base_url=cluster.urls["version_relay"], token=RELAY_READ_TOKEN)
     r3 = run_ingest_and_seal(store, o3, relay_ro, work_root=work_root, audit=audit)
@@ -271,7 +271,7 @@ def test_p1_10_publish_needs_action_and_401_403_409_error_handling(
     assert r3.reason_code == "RELAY_FORBIDDEN"
 
     # Case 4: 401 invalid token -> NEEDS_ACTION (RELAY_AUTH_FAILED), zero token leak.
-    o4 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-G-APP_V01.1Y_B44.54")
+    o4 = _advance_to_package(cluster, store, audit, redactor, tmp_path, "DEMO-ABC-V1.2.22-20260101")
     run_package_step(store, o4, template=tpl, artifacts_dir=tmp_path / "artifacts", work_root=work_root, code_repo=repo_client)
     relay_bad = VersionRelayClient(base_url=cluster.urls["version_relay"], token="bad-token-xyz")
     r4 = run_ingest_and_seal(store, o4, relay_bad, work_root=work_root, audit=audit)

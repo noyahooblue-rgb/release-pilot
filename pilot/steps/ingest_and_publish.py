@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from pilot.adapters.version_relay import (
+    DEFAULT_CHUNK_SIZE,
     RelayAuthError,
     RelayChecksumError,
     RelayConcurrencyError,
@@ -27,7 +28,7 @@ def run_ingest_and_seal(
     *,
     work_root: Path,
     actor: str = "system",
-    chunk_size: int = 65536,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
     audit: AuditLogger | None = None,
 ) -> Order:
     """Ingest packaged files into VersionRelay and seal with publish=False ONLY -> PENDING_APPROVAL."""

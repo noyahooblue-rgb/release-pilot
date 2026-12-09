@@ -57,7 +57,7 @@ def test_p1_05_pagination_dedup_and_readonly_audit(cluster: FakeCluster, tmp_pat
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"page_size": 2})
 
     store, _, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.10", actor="demo-op")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.3-20260101", actor="demo-op")
     selectors = load_selectors(DEMO_SELECTORS_PATH)
     client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
@@ -92,7 +92,7 @@ def test_p1_05_conflict_commit_triggers_needs_action(cluster: FakeCluster, tmp_p
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"conflict_commit": True})
 
     store, _, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.11", actor="demo-op")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.4-20260101", actor="demo-op")
     client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
         username="demo-op",
@@ -118,7 +118,7 @@ def test_p1_05_page_changed_saves_snapshot_and_external_yaml_fixes_it(
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"rename_element": True})
 
     store, _, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.12", actor="demo-op")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.5-20260101", actor="demo-op")
     ev_dir = tmp_path / "evidence"
     client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
@@ -164,7 +164,7 @@ def test_p1_05_login_fail_and_timeout(cluster: FakeCluster, tmp_path: Path) -> N
     _reset_fakes(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"login_fail": True})
     store, _, _ = _make_store(tmp_path)
-    o1 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.13", actor="demo-op")
+    o1 = store.create_order(version_name="DEMO-ABC-V1.2.6-20260101", actor="demo-op")
     client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
         username="demo-op",
@@ -177,7 +177,7 @@ def test_p1_05_login_fail_and_timeout(cluster: FakeCluster, tmp_path: Path) -> N
 
     _reset_fakes(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"slow_ms": 400})
-    o2 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.14", actor="demo-op")
+    o2 = store.create_order(version_name="DEMO-ABC-V1.2.7-20260101", actor="demo-op")
     fast_timeout_client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
         username="demo-op",
@@ -193,7 +193,7 @@ def test_p1_05_login_fail_and_timeout(cluster: FakeCluster, tmp_path: Path) -> N
 def test_p1_06_materials_happy_path_and_get_only_audit(cluster: FakeCluster, tmp_path: Path) -> None:
     _reset_fakes(cluster)
     store, audit, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.20", actor="demo-op")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.9-20260101", actor="demo-op")
     asset_client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
         username="demo-op",
@@ -221,7 +221,7 @@ def test_p1_06_write_scope_warning_is_non_blocking(cluster: FakeCluster, tmp_pat
     httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_has_write_scope": True})
 
     store, audit, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.21", actor="demo-op")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.30-20260101", actor="demo-op")
     asset_client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
         username="demo-op",
@@ -253,7 +253,7 @@ def test_p1_06_missing_manual_and_sql_dir_triggers_needs_action(
     )
 
     store, audit, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.22", actor="demo-op")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.11-20260101", actor="demo-op")
     asset_client = AssetPlatformClient(
         base_url=cluster.urls['asset_platform'],
         username="demo-op",
@@ -286,7 +286,7 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
 
     # Case 1: 401 token invalid -> AUTH_FAILED, zero token leak.
     httpx.Client(trust_env=False).post(f"{cluster.urls['code_repo']}/__control/faults", json={"token_invalid_401": True})
-    o1 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.23", actor="demo-op")
+    o1 = store.create_order(version_name="DEMO-ABC-V1.2.12-20260101", actor="demo-op")
     run_collect_plan(store, o1.id, asset_client, actor="demo-op")
     r1 = run_check_materials(
         store,
@@ -308,7 +308,7 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
         timeout=5.0,
     )
     slept: list[float] = []
-    o2 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.24", actor="demo-op")
+    o2 = store.create_order(version_name="DEMO-ABC-V1.2.13-20260101", actor="demo-op")
     run_collect_plan(store, o2.id, asset_client, actor="demo-op")
     repo_client = CodeRepoClient(
         base_url=cluster.urls['code_repo'],
@@ -328,7 +328,7 @@ def test_p1_06_auth_401_and_429_backoff_and_exhaustion(
         timeout=5.0,
     )
     slept2: list[float] = []
-    o3 = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.25", actor="demo-op")
+    o3 = store.create_order(version_name="DEMO-ABC-V1.2.14-20260101", actor="demo-op")
     run_collect_plan(store, o3.id, asset_client, actor="demo-op")
     repo_client_exhaust = CodeRepoClient(
         base_url=cluster.urls['code_repo'],

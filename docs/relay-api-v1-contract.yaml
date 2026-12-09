@@ -43,7 +43,7 @@ components:
       properties:
         target_path:
           type: string
-          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-G-APP_V01.1Y_B44.10
+          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-ABC-V1.2.3-20260101
         idempotency_key:
           type: string
         files:
@@ -56,7 +56,7 @@ components:
       properties:
         path:
           type: string
-          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-G-APP_V01.1Y_B44.10
+          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-ABC-V1.2.3-20260101
         publish:
           type: boolean
           default: false

@@ -36,7 +36,7 @@ def _make_store(tmp_path: Path, **cfg_kwargs: Any) -> tuple[OrderStore, AuditLog
 
 def test_full_valid_lifecycle_and_illegal_transitions_rejected(tmp_path: Path) -> None:
     store, _, _ = _make_store(tmp_path)
-    order = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.10", actor="dev-a")
+    order = store.create_order(version_name="DEMO-ABC-V1.2.3-20260101", actor="dev-a")
     assert order.stage == Stage.DRAFT
 
     # Illegal skip directly from DRAFT to BUILD must fail.
@@ -67,13 +67,13 @@ def test_full_valid_lifecycle_and_illegal_transitions_rejected(tmp_path: Path) -
 
 def test_duplicate_active_version_rejected_and_allowed_after_terminal(tmp_path: Path) -> None:
     store, _, _ = _make_store(tmp_path)
-    first = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.10", actor="dev-a")
+    first = store.create_order(version_name="DEMO-ABC-V1.2.3-20260101", actor="dev-a")
 
     with pytest.raises(DuplicateActiveOrderError):
-        store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.10", actor="dev-b")
+        store.create_order(version_name="DEMO-ABC-V1.2.3-20260101", actor="dev-b")
 
     store.transition(first.id, Stage.CANCELLED, actor="dev-a")
-    second = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.10", actor="dev-b")
+    second = store.create_order(version_name="DEMO-ABC-V1.2.3-20260101", actor="dev-b")
     assert second.id != first.id
     assert second.stage == Stage.DRAFT
 
@@ -81,7 +81,7 @@ def test_duplicate_active_version_rejected_and_allowed_after_terminal(tmp_path: 
 def test_manual_actions_retry_rollback_skip_and_cancel(tmp_path: Path) -> None:
     # Default config has empty skippable_stages -> skip must be rejected.
     store, _, _ = _make_store(tmp_path)
-    o = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.11", actor="dev-a")
+    o = store.create_order(version_name="DEMO-ABC-V1.2.4-20260101", actor="dev-a")
     store.transition(o.id, Stage.COLLECT_PLAN, actor="system")
     store.transition(o.id, Stage.CHECK_MATERIALS, actor="system")
     store.fail_to_needs_action(
@@ -105,7 +105,7 @@ def test_manual_actions_retry_rollback_skip_and_cancel(tmp_path: Path) -> None:
 
     # Explicit skippable_stages allows skip.
     store2, _, _ = _make_store(tmp_path / "skip_ok", skippable_stages=["CHECK_MATERIALS"])
-    o2 = store2.create_order(version_name="DEMO-G-APP_V01.1Y_B44.12", actor="dev-a")
+    o2 = store2.create_order(version_name="DEMO-ABC-V1.2.5-20260101", actor="dev-a")
     store2.transition(o2.id, Stage.COLLECT_PLAN, actor="system")
     store2.transition(o2.id, Stage.CHECK_MATERIALS, actor="system")
     store2.fail_to_needs_action(o2.id, reason_code="NON_CRITICAL", reason_message="可跳过项")
@@ -115,7 +115,7 @@ def test_manual_actions_retry_rollback_skip_and_cancel(tmp_path: Path) -> None:
 
 def test_step_timeout_transitions_to_needs_action(tmp_path: Path) -> None:
     store, _, _ = _make_store(tmp_path, step_timeouts={"BUILD": 30})
-    o = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.13", actor="dev-a")
+    o = store.create_order(version_name="DEMO-ABC-V1.2.6-20260101", actor="dev-a")
     for st in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS, Stage.BUILD):
         o = store.transition(o.id, st, actor="system")
 
@@ -149,7 +149,7 @@ redactor = SecretRedactor()
 audit = AuditLogger(db, redactor)
 store = OrderStore(db, cfg, redactor, audit)
 
-o = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.14", actor="dev-a")
+o = store.create_order(version_name="DEMO-ABC-V1.2.7-20260101", actor="dev-a")
 store.transition(o.id, Stage.COLLECT_PLAN, actor="system")
 store.transition(o.id, Stage.CHECK_MATERIALS, actor="system")
 store.transition(o.id, Stage.BUILD, actor="system", checkpoint="PARAMS_FILLED")
@@ -211,7 +211,7 @@ time.sleep(30)
 
 def test_uncertain_resume_becomes_needs_action_zero_zombies(tmp_path: Path) -> None:
     store, _, _ = _make_store(tmp_path)
-    o = store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.15", actor="dev-a")
+    o = store.create_order(version_name="DEMO-ABC-V1.2.8-20260101", actor="dev-a")
     store.transition(o.id, Stage.COLLECT_PLAN, actor="system", checkpoint="MID_SCRAPE")
 
     # Without a safe recovery handler, startup recovery MUST mark RESUME_UNCERTAIN.

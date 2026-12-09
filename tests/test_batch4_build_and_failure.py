@@ -90,7 +90,7 @@ def test_p1_07_normalize_joblist_and_happy_path_build(cluster: FakeCluster, tmp_
     assert normalize_joblist("demo-core, demo-pay, demo-core\ndemo-web") == "demo-core\ndemo-pay\ndemo-web"
 
     store, redactor = _make_store(tmp_path)
-    order_id = _prepare_build_order(store, "DEMO-G-APP_V01.1Y_B44.30")
+    order_id = _prepare_build_order(store, "DEMO-ABC-V1.2.15-20260101")
     labels = load_build_labels(DEMO_LABELS_PATH)
     client = BuildPlatformClient(base_url=cluster.urls["build_platform"])
 
@@ -127,7 +127,7 @@ def test_p1_07_disable_execute_and_crash_resume_no_double_trigger(
     labels = load_build_labels(DEMO_LABELS_PATH)
     client = BuildPlatformClient(base_url=cluster.urls["build_platform"])
 
-    o1 = _prepare_build_order(store, "DEMO-G-APP_V01.1Y_B44.31")
+    o1 = _prepare_build_order(store, "DEMO-ABC-V1.2.16-20260101")
     blocked = run_build_step(
         store,
         o1,
@@ -144,7 +144,7 @@ def test_p1_07_disable_execute_and_crash_resume_no_double_trigger(
     # Crash resume & timeout test: trigger once with slow_polls=3, time out, then retry -> trigger_count stays 1.
     _reset_fakes(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['build_platform']}/__control/faults", json={"slow_polls": 3})
-    o2 = _prepare_build_order(store, "DEMO-G-APP_V01.1Y_B44.32")
+    o2 = _prepare_build_order(store, "DEMO-ABC-V1.2.17-20260101")
 
     clock = {"t": 0.0}
 
@@ -221,7 +221,7 @@ def test_p1_08_all_six_failure_modes_and_blame_attribution(
         timeout=5.0,
     )
     store, redactor = _make_store(tmp_path)
-    order_id = _prepare_build_order(store, f"DEMO-G-APP_V01.1Y_{failure_mode}")
+    order_id = _prepare_build_order(store, "DEMO-ABC-V1.2.40-20260101")
     build_client = BuildPlatformClient(base_url=cluster.urls["build_platform"])
     repo_client = CodeRepoClient(base_url=cluster.urls["code_repo"], token=VALID_DEMO_TOKEN)
 
@@ -300,7 +300,7 @@ def test_p1_08_optional_llm_adapter_redacts_and_truncates(
         )
         res = analyze_build_failure(
             noisy_log,
-            version_name="DEMO-G-APP_V01.1Y_LLM",
+            version_name="DEMO-ABC-V1.2.41-20260101",
             build_id="DEMO-BUILD-9999",
             redactor=redactor,
             llm_config=LLMAnalysisConfig(

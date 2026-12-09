@@ -54,7 +54,7 @@ def test_e2e_01_happy_path_full_pipeline_to_done(cluster: FakeCluster, tmp_path:
     """Scenario 1: End-to-end DRAFT -> Playwright COLLECT_PLAN -> ... -> DONE."""
     _reset_all(cluster)
     ctx = create_e2e_context(tmp_path)
-    done = run_happy_path_to_done(cluster, ctx, version_name="DEMO-G-APP_V01.1Y_B44.10")
+    done = run_happy_path_to_done(cluster, ctx, version_name="DEMO-ABC-V1.2.3-20260101")
     assert done.stage == Stage.PUBLISHED
     assert done.checkpoint == "PUBLISHED"
 
@@ -73,7 +73,7 @@ def test_e2e_02_conflict_commit_blocks_and_recovers_after_retry(cluster: FakeClu
     _reset_all(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"conflict_commit": True})
     ctx = create_e2e_context(tmp_path)
-    order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.62", actor="dev-a")
+    order = ctx.store.create_order(version_name="DEMO-ABC-V1.2.23-20260101", actor="dev-a")
     asset_client = AssetPlatformClient(
         base_url=cluster.urls["asset_platform"],
         username="dev-a",
@@ -97,7 +97,7 @@ def test_e2e_03_page_changed_html_png_evidence_and_yaml_hotfix(cluster: FakeClus
     _reset_all(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['asset_platform']}/__control/faults", json={"rename_element": True})
     ctx = create_e2e_context(tmp_path)
-    order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.63", actor="dev-a")
+    order = ctx.store.create_order(version_name="DEMO-ABC-V1.2.24-20260101", actor="dev-a")
 
     client = AssetPlatformClient(
         base_url=cluster.urls["asset_platform"],
@@ -139,7 +139,7 @@ def test_e2e_04_materials_401_429_and_404_resilience(cluster: FakeCluster, tmp_p
         selectors=load_selectors(DEFAULT_SELECTORS_YAML),
     )
 
-    order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.64", actor="dev-a")
+    order = ctx.store.create_order(version_name="DEMO-ABC-V1.2.25-20260101", actor="dev-a")
     run_collect_plan(ctx.store, order.id, asset_client, actor="dev-a")
 
     # 401 -> AUTH_FAILED
@@ -178,7 +178,7 @@ def test_e2e_05_build_failure_classification_and_blame_attribution(cluster: Fake
     _reset_all(cluster)
     httpx.Client(trust_env=False).post(f"{cluster.urls['build_platform']}/__control/faults", json={"failure_mode": "code_compile"})
     ctx = create_e2e_context(tmp_path)
-    order = ctx.store.create_order(version_name="DEMO-G-APP_V01.1Y_B44.65", actor="dev-a")
+    order = ctx.store.create_order(version_name="DEMO-ABC-V1.2.26-20260101", actor="dev-a")
     asset_client = AssetPlatformClient(
         base_url=cluster.urls["asset_platform"],
         username="dev-a",
@@ -210,7 +210,7 @@ def test_e2e_06_duplicate_active_order_guard_and_crash_resume(cluster: FakeClust
     """Scenario 6: Duplicate active version rejected; reopening OrderStore resumes from PENDING_APPROVAL."""
     _reset_all(cluster)
     ctx = create_e2e_context(tmp_path)
-    version = "DEMO-G-APP_V01.1Y_B44.66"
+    version = "DEMO-ABC-V1.2.27-20260101"
     order = ctx.store.create_order(version_name=version, actor="dev-a")
 
     with pytest.raises(DuplicateActiveOrderError):
@@ -304,7 +304,7 @@ def test_e2e_08_version_relay_r8_concurrency_cap_and_publish_needs_action(
 
     httpx.Client(trust_env=False).post(f"{cluster.urls['version_relay']}/__control/faults", json={"publish_needs_action": True})
     ctx = create_e2e_context(tmp_path)
-    version = "DEMO-G-APP_V01.1Y_B44.68"
+    version = "DEMO-ABC-V1.2.28-20260101"
     order = ctx.store.create_order(version_name=version, actor="dev-a")
     asset_client = AssetPlatformClient(
         base_url=cluster.urls["asset_platform"],
@@ -361,7 +361,7 @@ def test_e2e_09_rbac_double_confirm_and_audit_trail(cluster: FakeCluster, tmp_pa
     """Scenario 9: Operator denied approval, wrong version rejected, Approver succeeds with full audit trail."""
     _reset_all(cluster)
     ctx = create_e2e_context(tmp_path)
-    version = "DEMO-G-APP_V01.1Y_B44.69"
+    version = "DEMO-ABC-V1.2.29-20260101"
     ctx.auth.create_user(username="op-9", password="OpPassword123!", role="operator")
     ctx.auth.create_user(username="ap-9", password="ApPassword123!", role="approver")
     op_sess = ctx.auth.authenticate(username="op-9", password="OpPassword123!")
