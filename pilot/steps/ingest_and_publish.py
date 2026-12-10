@@ -21,6 +21,7 @@ from pilot.adapters.version_relay import (
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.steps.handoff import HandoffSender
 
 
 def run_ingest_and_seal(
@@ -32,7 +33,7 @@ def run_ingest_and_seal(
     actor: str = "system",
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     audit: AuditLogger | None = None,
-    transfer: FileTransfer | None = None,
+    handoff_dir: Path | None = None,
 ) -> Order:
     """Ingest packaged files into VersionRelay and seal with publish=False ONLY -> PENDING_APPROVAL."""
     order = store.get_order(order_id)
@@ -59,6 +60,7 @@ def run_ingest_and_seal(
     attempt_no = max(1, int(order.plan.get("relay_attempt_no", 1) or 1))
     client_ref = order.id
     idempotency_key = f"{order.id}:{local_manifest_sha[:16]}"
+    handoff = HandoffSender(root=handoff_dir) if handoff_dir is not None else None
 
     try:
         # API 1.1 compatibility (GET /api/v1/status). An older relay without it answers 404:
@@ -94,7 +96,7 @@ def run_ingest_and_seal(
                         client_ref="" if legacy else client_ref,
                         attempt_no=attempt_no,
                         idempotency_key=idempotency_key if legacy else "",
-                        transfer=transfer,
+                        handoff=handoff,
                     )
                     break
                 except RelayNotFoundError as exc:
@@ -190,6 +192,7 @@ def run_ingest_and_seal(
                 "local_manifest_sha256": local_manifest_sha,
                 "layer_manifest_sha256": layer_sha,
                 "publish": False,
+                **({"handoff": handoff.evidence()} if handoff is not None else {}),
             },
         )
 
@@ -206,6 +209,7 @@ def run_ingest_and_seal(
         "layer_manifest_sha256": layer_sha,
         "layer_file_count": layer_files,
         "sealed": True,
+        **({"handoff": handoff.evidence()} if handoff is not None else {}),
     }
     store.update_plan(order_id, plan=updated_plan, actor=actor)
     return store.transition(
@@ -222,10 +226,6 @@ def run_ingest_and_seal(
     )
 
 
-#: How one file reaches the relay session: (session_id, rel, local path) -> None.
-FileTransfer = Callable[[str, str, Path], None]
-
-
 def _ingest_once(
     store: OrderStore,
     order_id: str,
@@ -239,7 +239,7 @@ def _ingest_once(
     client_ref: str,
     attempt_no: int,
     idempotency_key: str,
-    transfer: FileTransfer | None,
+    handoff: HandoffSender | None,
 ) -> str:
     """Open (or replay) the session, send every file, complete. Returns the session id.
 
@@ -263,16 +263,22 @@ def _ingest_once(
     )
     for fspec in files_spec:
         rel = str(fspec["rel"])
-        if transfer is not None:
-            transfer(session_id, rel, pkg_dir / rel)
-        else:
-            relay_client.upload_file_resumable(
-                session_id=session_id,
-                rel_path=rel,
-                file_path=pkg_dir / rel,
-                start_offset=0,
-                chunk_size=chunk_size,
-            )
+        if handoff is not None and handoff.send(
+            relay_client,
+            session_id=session_id,
+            client_ref=client_ref,
+            attempt_no=attempt_no,
+            rel=rel,
+            source=pkg_dir / rel,
+        ):
+            continue
+        relay_client.upload_file_resumable(
+            session_id=session_id,
+            rel_path=rel,
+            file_path=pkg_dir / rel,
+            start_offset=0,
+            chunk_size=chunk_size,
+        )
     relay_client.complete_ingest(session_id)
     return session_id
 

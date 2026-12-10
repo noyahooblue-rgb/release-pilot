@@ -213,6 +213,7 @@ class PipelineRunner:
                 work_root=work / "packages",
                 actor=actor,
                 audit=self._audit,
+                handoff_dir=cfg.relay_handoff_dir,
             )
         if stage == Stage.PUBLISHING:
             approver = str(order.plan.get("approval", {}).get("approved_by", "")).strip()
