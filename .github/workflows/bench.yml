@@ -44,3 +44,4 @@ jobs:
         with:
           name: bench-${{ matrix.os }}
           path: bench-${{ matrix.os }}.json
+          retention-days: 7

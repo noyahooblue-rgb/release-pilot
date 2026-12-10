@@ -136,6 +136,43 @@ def sha256_stream(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def windows_unsafe_segment(seg: str) -> bool:
+    """True for a path segment Windows cannot store as named.
+
+    Reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9), with or without an extension
+    and in any case ("nul.txt", "Com1.log"), open the device instead of a file. A trailing dot
+    or space is silently dropped by Windows, so "a." and "a" would become the same file.
+    """
+    if seg.endswith((".", " ")):
+        return True
+    stem = seg.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED
+
+
+def _member_rel(raw_name: str) -> str:
+    """Normalised relative path of a zip member, the same on every platform.
+
+    Backslashes count as separators (archives built on Windows use them, and on Windows they ARE
+    separators, so a check that ignores them is a check that does not run there). Empty and "."
+    segments are dropped. Anything absolute, with a drive, a UNC prefix, ".." or a colon (NTFS
+    alternate stream) is refused.
+    """
+    name = raw_name.replace("\\", "/")
+    if name.startswith("/") or (len(name) >= 2 and name[1] == ":"):
+        raise PathTraversalError(f"unsafe zip member rejected: {raw_name}")
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." or ":" in p for p in parts):
+        raise PathTraversalError(f"unsafe zip member rejected: {raw_name}")
+    if any(windows_unsafe_segment(p) for p in parts):
+        raise PathTraversalError(f"zip member name not storable on Windows: {raw_name}")
+    return "/".join(parts)
+
+
 def safe_extract_zip(
     zip_path: Path, dest_dir: Path, *, limits: ZipLimits = ZipLimits()
 ) -> dict[str, tuple[int, str]]:
@@ -147,15 +184,25 @@ def safe_extract_zip(
     """
     result: dict[str, tuple[int, str]] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
-        members = [i for i in zf.infolist() if not i.is_dir()]
+        members = [
+            i for i in zf.infolist() if not (i.is_dir() or i.filename.endswith("\\"))
+        ]
         if len(members) > limits.max_entries:
             raise ZipBombError(f"archive has {len(members)} entries (limit {limits.max_entries})")
         declared_total = 0
-        for info in members:
-            member_path = Path(info.filename)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                raise PathTraversalError(f"unsafe zip member rejected: {info.filename}")
-            _ensure_within(dest_dir, dest_dir / member_path)
+        rels: dict[int, str] = {}
+        seen: dict[str, str] = {}
+        for idx, info in enumerate(members):
+            rel = _member_rel(info.filename)
+            # Case-insensitive: the target is a Windows file system, where A.TXT overwrites a.txt.
+            key = rel.casefold()
+            if key in seen:
+                raise PathTraversalError(
+                    f"duplicate zip member rejected: {info.filename} (same file as {seen[key]})"
+                )
+            seen[key] = info.filename
+            rels[idx] = rel
+            _ensure_within(dest_dir, dest_dir / rel)
             declared_total += info.file_size
             if declared_total > limits.max_total_bytes:
                 raise ZipBombError(
@@ -168,8 +215,9 @@ def safe_extract_zip(
 
         dest_dir.mkdir(parents=True, exist_ok=True)
         written_total = 0
-        for info in members:
-            target = _ensure_within(dest_dir, dest_dir / Path(info.filename))
+        for idx, info in enumerate(members):
+            rel = rels[idx]
+            target = _ensure_within(dest_dir, dest_dir / rel)
             target.parent.mkdir(parents=True, exist_ok=True)
             partial = target.with_name(target.name + ".part")
             digest = hashlib.sha256()
@@ -190,7 +238,7 @@ def safe_extract_zip(
             except BaseException:
                 partial.unlink(missing_ok=True)
                 raise
-            result[Path(info.filename).as_posix()] = (size, digest.hexdigest())
+            result[rel] = (size, digest.hexdigest())
     return result
 
 
@@ -246,7 +294,7 @@ def run_package_step(
         bad = [
             n
             for n, v in (("项目", relay_project.strip()), ("批次", batch_name), ("版本", order.version_name))
-            if not _SEGMENT_RE.fullmatch(v) or v.strip(".") == ""
+            if not _SEGMENT_RE.fullmatch(v) or v.strip(".") == "" or windows_unsafe_segment(v)
         ]
         if not batch_name or bad:
             return store.fail_to_needs_action(
