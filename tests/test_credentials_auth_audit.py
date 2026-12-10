@@ -13,6 +13,10 @@ from pilot.core.state_machine import Stage
 from pilot.web.app import create_app
 
 
+def _csrf(cookies: dict[str, str]) -> dict[str, str]:
+    return {"X-CSRF-Token": cookies["rp_csrf"]}
+
+
 def _login(client: TestClient, username: str, password: str) -> dict[str, str]:
     resp = client.post("/api/login", json={"username": username, "password": password})
     assert resp.status_code == 200, resp.text
@@ -54,6 +58,7 @@ def test_zero_plaintext_secrets_in_db_logs_html_and_api(tmp_path: Path) -> None:
                     "endpoint": "http://127.0.0.1:9999",
                 },
                 cookies=admin_cookies,
+            headers=_csrf(admin_cookies),
             )
             assert res.status_code == 200, res.text
             assert secret_val not in res.text
@@ -63,6 +68,7 @@ def test_zero_plaintext_secrets_in_db_logs_html_and_api(tmp_path: Path) -> None:
             "/api/settings/credentials",
             json={"system": "external_repo_x", "secret": "FAKE_X_0000"},
             cookies=admin_cookies,
+            headers=_csrf(admin_cookies),
         )
         assert bad_sys.status_code == 400
 
@@ -123,6 +129,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
         "/api/orders",
         json={"version_name": "DEMO-ABC-V1.2.9-20260101"},
         cookies=op_cookies,
+            headers=_csrf(op_cookies),
     )
     assert created.status_code == 201
     order_id = created.json()["id"]
@@ -147,6 +154,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
         f"/api/orders/{order_id}/approve",
         json={"confirm_version_name": "DEMO-ABC-V1.2.9-20260101"},
         cookies=op_cookies,
+            headers=_csrf(op_cookies),
     )
     assert denied.status_code == 403
 
@@ -155,6 +163,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
         f"/api/orders/{order_id}/approve",
         json={"confirm_version_name": "WRONG-VERSION"},
         cookies=ap_cookies,
+            headers=_csrf(ap_cookies),
     )
     assert wrong.status_code == 400
 
@@ -163,6 +172,7 @@ def test_operator_cannot_approve_in_ui_or_api_and_approver_can(tmp_path: Path) -
         f"/api/orders/{order_id}/approve",
         json={"confirm_version_name": "DEMO-ABC-V1.2.9-20260101"},
         cookies=ap_cookies,
+            headers=_csrf(ap_cookies),
     )
     assert ok.status_code == 200
     assert ok.json()["stage"] == Stage.PUBLISHING.value
@@ -182,12 +192,14 @@ def test_audit_covers_all_six_event_types_and_filters(tmp_path: Path) -> None:
         "/api/settings/credentials",
         json={"system": "code_repo", "secret": "FAKE_AUDIT_TOK_1234"},
         cookies=admin_cookies,
+            headers=_csrf(admin_cookies),
     )
     # 3. order_create
     o = client.post(
         "/api/orders",
         json={"version_name": "DEMO-ABC-V1.2.30-20260101"},
         cookies=admin_cookies,
+            headers=_csrf(admin_cookies),
     ).json()
     oid = o["id"]
     # 4. state_transition -> NEEDS_ACTION -> 5. manual_action

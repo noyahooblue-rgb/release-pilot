@@ -59,7 +59,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     role TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
+    csrf_hash TEXT NOT NULL DEFAULT '',
     FOREIGN KEY(username) REFERENCES users(username)
+);
+
+CREATE TABLE IF NOT EXISTS login_failures (
+    username TEXT NOT NULL,
+    source TEXT NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failed_at TEXT NOT NULL,
+    locked_until TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (username, source)
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -101,6 +111,10 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            # Databases created before RB2a have a sessions table without the CSRF column.
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sessions)")}
+            if "csrf_hash" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN csrf_hash TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 
