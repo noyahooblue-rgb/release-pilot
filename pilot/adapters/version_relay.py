@@ -10,6 +10,8 @@ from typing import Any, BinaryIO
 
 import httpx
 
+from pilot.core.credential_provider import CredentialProvider, CredentialUnavailableError
+
 #: Upload chunk size. Large enough to keep per-request overhead small, small enough to bound memory.
 DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 
@@ -88,12 +90,18 @@ class VersionRelayClient:
         self,
         *,
         base_url: str,
-        token: str,
+        token: str = "",
         timeout_sec: float = 30.0,
         max_concurrent_sessions: int = 2,
+        credentials: CredentialProvider | None = None,
+        system: str = "version_relay",
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._token = token
+        # RB3: with a provider the token is read right before every request, so the one
+        # process-wide client (and its R8 semaphore) survives a credential change.
+        self._credentials = credentials
+        self._system = system
         self._timeout_sec = timeout_sec
         # R8 hard cap: never exceed 2 concurrent ingest sessions.
         self.max_concurrent_sessions = max(1, min(int(max_concurrent_sessions), 2))
@@ -130,7 +138,13 @@ class VersionRelayClient:
         self.close()
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
+        token = self._token
+        if self._credentials is not None:
+            try:
+                token = self._credentials.get(self._system).secret
+            except CredentialUnavailableError as exc:
+                raise RelayAuthError(str(exc), status_code=0, code="credential_unavailable") from exc
+        return {"Authorization": f"Bearer {token}"}
 
     @contextmanager
     def ingest_slot(self) -> Iterator[None]:

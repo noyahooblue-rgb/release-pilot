@@ -17,14 +17,18 @@ from pydantic import BaseModel
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import LOGIN_LOCK_MINUTES, AuthManager, LoginLockedError, UserSession
 from pilot.core.config import PilotConfig
+from pilot.core.credential_provider import VaultCredentialProvider
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
+from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
+from pilot.core.pipeline import PipelineRunner
 from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
 from pilot.core.state_machine import (
     DuplicateActiveOrderError,
     InvalidTransitionError,
     OrderNotFoundError,
     OrderStore,
+    SelfApprovalError,
     Stage,
 )
 
@@ -93,6 +97,7 @@ class ApproveOrderRequest(BaseModel):
 
 class ManualActionRequest(BaseModel):
     action: str
+    confirm: bool = False
 
 
 class SetCredentialRequest(BaseModel):
@@ -120,10 +125,36 @@ class PilotServices:
         )
         self.orders = OrderStore(self.db, self.config, self.redactor, self.audit)
         self.initial_admin_password = self.auth.ensure_initial_admin()
+        # RB3: steps run in the executor; adapters get credentials only via the provider.
+        self.credential_provider = VaultCredentialProvider(self.credentials)
+        self.pipeline = PipelineRunner(
+            config=self.config,
+            store=self.orders,
+            credentials=self.credential_provider,
+            redactor=self.redactor,
+            audit=self.audit,
+        )
+        self.executor = StepExecutor(
+            self.orders,
+            self.pipeline,
+            workers=self.config.executor_workers,
+            lease_sec=self.config.executor_lease_sec,
+        )
 
         # Attach R4 redacting filter to root pilot logger.
         pilot_logger = logging.getLogger("pilot")
         pilot_logger.addFilter(RedactingLogFilter(self.redactor))
+
+    def start_background(self) -> None:
+        """Startup recovery: void this host's stale leases, re-check interrupted orders, queue them."""
+        self.orders.clear_all_leases(owner_prefix=host_owner_prefix())
+        self.orders.resume_incomplete_orders(self.pipeline)
+        self.executor.submit_runnable()
+
+    def shutdown(self) -> None:
+        self.executor.shutdown(wait=False)
+        self.pipeline.close()
+        self.db.close()
 
 
 def _is_same_origin(header_url: str, request: Request) -> bool:
@@ -156,7 +187,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     services = PilotServices(cfg)
     app = FastAPI(title="ReleasePilot", version="0.1.0")
     app.state.services = services
-    app.router.on_shutdown.append(services.db.close)
+    app.router.on_shutdown.append(services.shutdown)
+    services.start_background()
 
     templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
     static_dir = WEB_DIR / "static"
@@ -383,12 +415,32 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         try:
             order = services.orders.manual_action(
-                order_id, action=body.action, actor=sess.username
+                order_id, action=body.action, actor=sess.username, confirm=body.confirm
             )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
         except (InvalidTransitionError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if order.stage in RUNNABLE_STAGES:
+            services.executor.submit(order_id, actor=sess.username)
+        return asdict(order)
+
+    @app.post("/api/orders/{order_id}/start", status_code=202)
+    def api_start_order(
+        order_id: str,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """DRAFT -> COLLECT_PLAN, then the executor runs the steps up to PENDING_APPROVAL."""
+        sess = require_session(rp_session)
+        try:
+            order = services.orders.transition(
+                order_id, Stage.COLLECT_PLAN, actor=sess.username, checkpoint="STARTED"
+            )
+        except OrderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="发版单不存在") from exc
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail="只有草稿状态的发版单可以开始执行") from exc
+        services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
 
     @app.post("/api/orders/{order_id}/approve")
@@ -409,21 +461,28 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             )
             raise HTTPException(status_code=403, detail="当前角色无放行权限")
         try:
-            cur = services.orders.get_order(order_id)
+            updated = services.orders.approve(
+                order_id,
+                approver=sess.username,
+                confirm_version_name=body.confirm_version_name,
+            )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
-        if body.confirm_version_name.strip() != cur.version_name:
-            raise HTTPException(status_code=400, detail="确认版本号与当前发版单不一致")
-        try:
-            updated = services.orders.transition(
-                order_id,
-                Stage.PUBLISHING,
+        except SelfApprovalError as exc:
+            services.audit.record(
+                "manual_action",
                 actor=sess.username,
-                checkpoint="APPROVED",
-                evidence={"approved_by": sess.username},
+                order_id=order_id,
+                action="approve_denied",
+                status_code=403,
+                detail={"reason": "self_approval"},
             )
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except InvalidTransitionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        services.executor.submit(order_id, actor=sess.username)
         return asdict(updated)
 
     @app.get("/api/settings/credentials")

@@ -6,7 +6,7 @@ import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -93,6 +93,10 @@ class InvalidTransitionError(ValueError):
 
 class DuplicateActiveOrderError(ValueError):
     """Raised when an active (non-terminal) order already exists for the same version_name."""
+
+
+class SelfApprovalError(PermissionError):
+    """The opener of an order tried to approve it (two-person rule)."""
 
 
 class OrderNotFoundError(KeyError):
@@ -486,6 +490,110 @@ class OrderStore:
             reason_message="",
             evidence={"manual_action": action, "actor": actor},
         )
+
+    # ---- RB3: approval and execution lease ---------------------------------------------
+
+    def approve(self, order_id: str, *, approver: str, confirm_version_name: str) -> Order:
+        """PENDING_APPROVAL -> PUBLISHING in ONE transaction (compare-and-set).
+
+        Refuses: another stage (a second click while PUBLISHING, or a NEEDS_ACTION order);
+        a mismatched confirmation name; and the person who opened the order (two-person rule).
+        The approver is written into plan.approval in the same transaction.
+        """
+        now = utc_now_iso()
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                raise OrderNotFoundError(order_id)
+            cur = _row_to_order(row)
+            if cur.stage != Stage.PENDING_APPROVAL:
+                raise InvalidTransitionError(
+                    f"只有待放行的发版单可以放行，当前阶段 {cur.stage.value}"
+                )
+            if confirm_version_name.strip() != cur.version_name:
+                raise ValueError("确认版本号与当前发版单不一致")
+            if approver == cur.created_by:
+                raise SelfApprovalError("放行人不能是开单人（双人放行）")
+            plan = dict(cur.plan)
+            plan["approval"] = {"approved_by": approver, "approved_at": now}
+            ev = {"approved_by": approver}
+            conn.execute(
+                "UPDATE orders SET stage = ?, checkpoint = 'APPROVED', external_ref = '', "
+                "failed_stage = '', reason_code = '', reason_message = '', evidence_json = ?, "
+                "plan_json = ?, step_started_at = ?, updated_at = ? WHERE id = ? AND stage = ?",
+                (
+                    Stage.PUBLISHING.value,
+                    self._clean_evidence(ev),
+                    json.dumps(plan, ensure_ascii=False, sort_keys=True),
+                    now,
+                    now,
+                    order_id,
+                    Stage.PENDING_APPROVAL.value,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO order_transitions "
+                "(order_id, from_stage, to_stage, checkpoint, actor, reason_code, evidence_json, created_at) "
+                "VALUES (?, ?, ?, 'APPROVED', ?, '', ?, ?)",
+                (
+                    order_id,
+                    Stage.PENDING_APPROVAL.value,
+                    Stage.PUBLISHING.value,
+                    approver,
+                    self._clean_evidence(ev),
+                    now,
+                ),
+            )
+            self._audit.record(
+                "manual_action",
+                actor=approver,
+                order_id=order_id,
+                target_system="version_relay",
+                action="approve",
+                status_code=200,
+                detail={"version_name": cur.version_name, "created_by": cur.created_by},
+                conn=conn,
+            )
+        return self.get_order(order_id)
+
+    def try_lease(self, order_id: str, *, owner: str, seconds: int) -> bool:
+        """Take the execution lease if it is free, expired, or already ours (CAS)."""
+        now = datetime.now(UTC)
+        until = (now + timedelta(seconds=max(1, seconds))).isoformat()
+        with self._db.transaction(durable=False) as conn:
+            cur = conn.execute(
+                "UPDATE orders SET lease_owner = ?, lease_until = ? WHERE id = ? AND "
+                "(lease_owner = '' OR lease_owner = ? OR lease_until < ?)",
+                (owner, until, order_id, owner, now.isoformat()),
+            )
+            return cur.rowcount == 1
+
+    def release_lease(self, order_id: str, *, owner: str) -> None:
+        with self._db.transaction(durable=False) as conn:
+            conn.execute(
+                "UPDATE orders SET lease_owner = '', lease_until = '' WHERE id = ? AND lease_owner = ?",
+                (order_id, owner),
+            )
+
+    def clear_all_leases(self, *, owner_prefix: str) -> None:
+        """Startup: leases held by an earlier run of this host are void (its threads are gone)."""
+        with self._db.transaction(durable=False) as conn:
+            conn.execute(
+                "UPDATE orders SET lease_owner = '', lease_until = '' WHERE lease_owner LIKE ?",
+                (owner_prefix.replace("%", "") + "%",),
+            )
+
+    def list_runnable(self) -> list[Order]:
+        """Active-stage orders an executor may pick up (no lease held, or lease expired)."""
+        now = datetime.now(UTC).isoformat()
+        placeholders = ",".join("?" for _ in ACTIVE_EXECUTION_STAGES)
+        with self._db.read() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM orders WHERE stage IN ({placeholders}) "
+                "AND (lease_owner = '' OR lease_until < ?) ORDER BY created_at ASC",
+                (*(s.value for s in ACTIVE_EXECUTION_STAGES), now),
+            ).fetchall()
+        return [_row_to_order(r) for r in rows]
 
     def check_timeouts(self, *, now: datetime | None = None) -> list[Order]:
         """Transition any active execution order exceeding its configured step timeout."""

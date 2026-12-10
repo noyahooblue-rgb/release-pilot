@@ -76,15 +76,40 @@
     btn.addEventListener("click", async () => {
       const orderId = btn.dataset.orderId;
       const action = btn.dataset.action;
+      const confirmText = btn.dataset.confirmText || "";
+      if (confirmText && !window.confirm(confirmText)) return;
       const toast = document.getElementById("rp-detail-toast");
       try {
-        await postJson("/api/orders/" + encodeURIComponent(orderId) + "/action", { action });
+        await postJson("/api/orders/" + encodeURIComponent(orderId) + "/action", {
+          action,
+          confirm: confirmText !== "",
+        });
         window.location.reload();
       } catch (err) {
         showToast(toast, err.message, true);
       }
     });
   });
+
+  document.querySelectorAll(".rp-start-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const toast = document.getElementById("rp-detail-toast");
+      btn.disabled = true;
+      try {
+        await postJson("/api/orders/" + encodeURIComponent(btn.dataset.orderId) + "/start", {});
+        window.location.reload();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(toast, err.message, true);
+      }
+    });
+  });
+
+  // Running stages refresh themselves so the page follows the executor.
+  const running = document.querySelector("[data-rp-running='1']");
+  if (running) {
+    window.setTimeout(() => window.location.reload(), 5000);
+  }
 
   document.querySelectorAll(".rp-approve-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {

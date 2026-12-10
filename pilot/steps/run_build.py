@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pilot.adapters.build_platform import (
     BuildChecksumError,
+    BuildCredentialError,
     BuildDisabledError,
     BuildLabelConfig,
     BuildPlatformClient,
@@ -66,6 +67,14 @@ def run_build_step(
                 modules=modules,
                 label_config=label_config,
             )
+        except BuildCredentialError as exc:
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="BUILD_CREDENTIAL",
+                reason_message=str(exc),
+                actor=actor,
+                evidence={"source": "build_platform"},
+            )
         except BuildDisabledError as exc:
             return store.fail_to_needs_action(
                 order_id,
@@ -105,6 +114,14 @@ def run_build_step(
     while True:
         try:
             status_data = build_client.get_build_status(build_id)
+        except BuildCredentialError as exc:
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="BUILD_CREDENTIAL",
+                reason_message=str(exc),
+                actor=actor,
+                evidence={"build_id": build_id},
+            )
         except BuildPlatformError as exc:
             return store.fail_to_needs_action(
                 order_id,
