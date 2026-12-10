@@ -9,13 +9,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from pilot.core.audit import AuditLogger
-from pilot.core.auth import AuthManager, UserSession
+from pilot.core.auth import LOGIN_LOCK_MINUTES, AuthManager, LoginLockedError, UserSession
 from pilot.core.config import PilotConfig
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
@@ -29,6 +29,18 @@ from pilot.core.state_machine import (
 )
 
 SESSION_COOKIE_NAME = "rp_session"
+#: Readable by the page's own script (not HttpOnly); sent back in CSRF_HEADER_NAME on every write.
+CSRF_COOKIE_NAME = "rp_csrf"
+CSRF_HEADER_NAME = "X-CSRF-Token"
+
+#: The only routes reachable without a session. Everything else, including routes added later,
+#: needs one: the check sits in front of the router, not in each handler.
+PUBLIC_ROUTES = frozenset({("GET", "/health"), ("HEAD", "/health"), ("GET", "/"), ("POST", "/api/login")})
+PUBLIC_PREFIXES = ("/static/",)
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+LOGIN_FAILED_DETAIL = "用户名或密码错误"
+LOGIN_LOCKED_DETAIL = f"登录失败次数过多，请 {LOGIN_LOCK_MINUTES} 分钟后再试"
 WEB_DIR = Path(__file__).resolve().parent
 
 STAGE_LABELS: dict[str, str] = {
@@ -151,8 +163,11 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     @app.middleware("http")
-    async def same_origin_write_guard(request: Request, call_next: Any) -> Response:
-        if request.method.upper() in {"POST", "PUT", "PATCH"}:
+    async def access_guard(request: Request, call_next: Any) -> Response:
+        method = request.method.upper()
+        path = request.url.path
+        # 1) Same-origin check on writes (second line behind the CSRF token).
+        if method in UNSAFE_METHODS:
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
             if origin and not _is_same_origin(origin, request):
@@ -165,7 +180,21 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                     status_code=403,
                     content={"detail": "跨站请求已拒绝（Referer 不匹配）"},
                 )
-        resp: Response = await call_next(request)
+        # 2) Session on everything but the public routes.
+        if (method, path) in PUBLIC_ROUTES or path.startswith(PUBLIC_PREFIXES):
+            request.state.session = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+            resp: Response = await call_next(request)
+            return resp
+        sess = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+        if sess is None:
+            if path.startswith("/api/"):
+                return JSONResponse(status_code=401, content={"detail": "请先登录"})
+            return RedirectResponse(url="/", status_code=303)
+        # 3) CSRF token of this very session on every write.
+        if method in UNSAFE_METHODS and not sess.csrf_ok(request.headers.get(CSRF_HEADER_NAME)):
+            return JSONResponse(status_code=403, content={"detail": "缺少或错误的 CSRF 令牌，请刷新页面"})
+        request.state.session = sess
+        resp = await call_next(request)
         return resp
 
     def require_session(rp_session: str | None) -> UserSession:
@@ -186,7 +215,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def home_page(request: Request, rp_session: str | None = Cookie(default=None)) -> HTMLResponse:
         sess = services.auth.get_session(rp_session)
-        orders = services.orders.list_orders(limit=50)
+        # Without a session the page is only the login form: no order data at all.
+        orders = services.orders.list_orders(limit=50) if sess else []
         can_approve = bool(sess and services.auth.can_approve(sess.role))
         can_manage_credentials = bool(sess and services.auth.can_manage_credentials(sess.role))
         summary = {
@@ -264,22 +294,36 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         return HTMLResponse(content=html)
 
     @app.post("/api/login")
-    def api_login(body: LoginRequest, response: Response) -> dict[str, Any]:
-        result = services.auth.authenticate(username=body.username, password=body.password)
+    def api_login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        source = request.client.host if request.client else ""
+        try:
+            result = services.auth.authenticate(
+                username=body.username, password=body.password, source=source
+            )
+        except LoginLockedError as exc:
+            raise HTTPException(status_code=429, detail=LOGIN_LOCKED_DETAIL) from exc
         if result is None:
-            raise HTTPException(status_code=401, detail="用户名或密码错误")
-        token, sess = result
+            raise HTTPException(status_code=401, detail=LOGIN_FAILED_DETAIL)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
-            value=token,
+            value=result.session_token,
             httponly=True,
-            samesite="lax",
+            samesite="strict",
         )
-        return {"username": sess.username, "role": sess.role}
+        response.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=result.csrf_token,
+            httponly=False,
+            samesite="strict",
+        )
+        sess = result.session
+        return {"username": sess.username, "role": sess.role, "csrf_token": result.csrf_token}
 
     @app.post("/api/logout")
-    def api_logout(response: Response) -> dict[str, str]:
+    def api_logout(response: Response, rp_session: str | None = Cookie(default=None)) -> dict[str, str]:
+        services.auth.logout(rp_session)
         response.delete_cookie(key=SESSION_COOKIE_NAME)
+        response.delete_cookie(key=CSRF_COOKIE_NAME)
         return {"status": "logged_out"}
 
     @app.get("/api/me")
