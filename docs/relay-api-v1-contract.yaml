@@ -107,3 +107,10 @@ paths:
       responses:
         "200": { description: Job status }
         "404": { description: Job not found }
+  /api/v1/status:
+    get:
+      summary: "Relay build version and API contract version, for a compatibility check before ingest (scope: read; API 1.1)"
+      responses:
+        "200": { description: "version, api_version, active_downloads, max_streams (no scopes are reported)" }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }

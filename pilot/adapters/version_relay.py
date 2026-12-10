@@ -47,6 +47,10 @@ class RelayChecksumError(VersionRelayError):
     """Raised on HTTP 422 (HASH_MISMATCH) from VersionRelay."""
 
 
+class RelayNotFoundError(VersionRelayError):
+    """Raised on HTTP 404 (session_not_found after a relay restart, job or version unknown)."""
+
+
 class RelayConcurrencyError(VersionRelayError):
     """Raised on HTTP 429 (CONCURRENCY_LIMIT) from VersionRelay."""
 
@@ -69,7 +73,11 @@ def _raise_for_relay_error(resp: httpx.Response) -> None:
     if sc == 401:
         raise RelayAuthError(f"中转站认证失败：{msg}", status_code=sc, code=code or "UNAUTHORIZED")
     if sc == 403:
+        if code == "scope_denied":
+            msg = f"{msg}（中转站令牌缺少所需权限范围：入库需 ingest，封版需 seal，发布需 seal+publish）"
         raise RelayForbiddenError(f"中转站权限不足：{msg}", status_code=sc, code=code or "FORBIDDEN")
+    if sc == 404:
+        raise RelayNotFoundError(f"中转站找不到对象：{msg}", status_code=sc, code=code or "NOT_FOUND")
     if sc == 409:
         raise RelayConflictError(f"中转站状态冲突：{msg}", status_code=sc, code=code or "CONFLICT")
     if sc == 422:
@@ -171,14 +179,18 @@ class VersionRelayClient:
         self,
         *,
         target_path: str,
-        idempotency_key: str,
         files: list[dict[str, Any]],
+        idempotency_key: str = "",
+        client_ref: str = "",
+        attempt_no: int = 0,
     ) -> dict[str, Any]:
-        payload = {
-            "target_path": target_path,
-            "idempotency_key": idempotency_key,
-            "files": files,
-        }
+        """API 1.1: client_ref + target_path + attempt_no is the idempotency key (not token-bound)."""
+        payload: dict[str, Any] = {"target_path": target_path, "files": files}
+        if client_ref:
+            payload["client_ref"] = client_ref
+            payload["attempt_no"] = max(1, int(attempt_no))
+        elif idempotency_key:
+            payload["idempotency_key"] = idempotency_key
         return self._json(self._http().post("/api/v1/ingest", json=payload, headers=self._headers()))
 
     def upload_file_chunk(
@@ -270,14 +282,31 @@ class VersionRelayClient:
             self._http().post(f"/api/v1/ingest/{session_id}/complete", headers=self._headers())
         )
 
-    def seal(self, *, path: str, publish: bool = False) -> dict[str, Any]:
-        return self._json(
-            self._http().post(
-                "/api/v1/seal",
-                json={"path": path, "publish": publish},
-                headers=self._headers(),
-            )
-        )
+    def seal(
+        self,
+        *,
+        path: str,
+        publish: bool = False,
+        folders: list[str] | None = None,
+        client_ref: str = "",
+        attempt_no: int = 0,
+    ) -> dict[str, Any]:
+        """Seal a 3-level type layer (or 4-level version); publish=true needs seal+publish scopes.
+
+        ``folders`` is only meaningful with a 3-level layer path and publish=true: the version
+        folders this publish pushes (the whole layer is sealed either way).
+        """
+        payload: dict[str, Any] = {"path": path, "publish": publish}
+        if folders:
+            payload["folders"] = list(folders)
+        if client_ref:
+            payload["client_ref"] = client_ref
+            payload["attempt_no"] = max(1, int(attempt_no))
+        return self._json(self._http().post("/api/v1/seal", json=payload, headers=self._headers()))
+
+    def get_relay_status(self) -> dict[str, Any]:
+        """GET /api/v1/status: version, api_version, active_downloads, max_streams (no scopes)."""
+        return self._json(self._http().get("/api/v1/status", headers=self._headers()))
 
     def get_version_status(self, path: str) -> dict[str, Any]:
         clean = path.strip("/")
