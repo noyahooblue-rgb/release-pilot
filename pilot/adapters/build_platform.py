@@ -195,6 +195,8 @@ class BuildPlatformClient:
 
     def get_build_log(self, build_id: str) -> str:
         resp = self._request("GET", f"/build/{build_id}/log")
+        if resp.status_code in (401, 403):
+            raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"获取构建日志失败（HTTP {resp.status_code}）")
         return resp.text
@@ -213,6 +215,8 @@ class BuildPlatformClient:
         digest = hashlib.sha256()
         try:
             with self._http().stream("GET", f"{base}/build/{build_id}/artifact", headers=headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
                 if resp.status_code >= 400:
                     raise BuildPlatformError(f"下载构建产物失败（HTTP {resp.status_code}）")
                 header_sha = resp.headers.get("X-Artifact-Sha256", "").strip()

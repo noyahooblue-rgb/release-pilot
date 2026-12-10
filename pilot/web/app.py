@@ -220,7 +220,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                     content={"detail": "跨站请求已拒绝（Referer 不匹配）"},
                 )
         # 2) Session on everything but the public routes.
-        if (method, path) in PUBLIC_ROUTES or path.startswith(PUBLIC_PREFIXES):
+        if (method, path) in PUBLIC_ROUTES or (
+            method in ("GET", "HEAD") and path.startswith(PUBLIC_PREFIXES)
+        ):
             request.state.session = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
             resp: Response = await call_next(request)
             return resp

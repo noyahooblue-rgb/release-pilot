@@ -95,6 +95,7 @@ class VersionRelayClient:
         max_concurrent_sessions: int = 2,
         credentials: CredentialProvider | None = None,
         system: str = "version_relay",
+        session_semaphore: threading.BoundedSemaphore | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._token = token
@@ -105,7 +106,7 @@ class VersionRelayClient:
         self._timeout_sec = timeout_sec
         # R8 hard cap: never exceed 2 concurrent ingest sessions.
         self.max_concurrent_sessions = max(1, min(int(max_concurrent_sessions), 2))
-        self._semaphore = threading.BoundedSemaphore(self.max_concurrent_sessions)
+        self._semaphore = session_semaphore or threading.BoundedSemaphore(self.max_concurrent_sessions)
         self._lock = threading.Lock()
         self._http_client: httpx.Client | None = None
         self.active_sessions = 0
