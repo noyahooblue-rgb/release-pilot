@@ -136,6 +136,24 @@ def sha256_stream(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def windows_unsafe_segment(seg: str) -> bool:
+    """True for a path segment Windows cannot store as named.
+
+    Reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9), with or without an extension
+    and in any case ("nul.txt", "Com1.log"), open the device instead of a file. A trailing dot
+    or space is silently dropped by Windows, so "a." and "a" would become the same file.
+    """
+    if seg.endswith((".", " ")):
+        return True
+    stem = seg.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED
+
+
 def _member_rel(raw_name: str) -> str:
     """Normalised relative path of a zip member, the same on every platform.
 
@@ -150,6 +168,8 @@ def _member_rel(raw_name: str) -> str:
     parts = [p for p in name.split("/") if p not in ("", ".")]
     if not parts or any(p == ".." or ":" in p for p in parts):
         raise PathTraversalError(f"unsafe zip member rejected: {raw_name}")
+    if any(windows_unsafe_segment(p) for p in parts):
+        raise PathTraversalError(f"zip member name not storable on Windows: {raw_name}")
     return "/".join(parts)
 
 
@@ -274,7 +294,7 @@ def run_package_step(
         bad = [
             n
             for n, v in (("项目", relay_project.strip()), ("批次", batch_name), ("版本", order.version_name))
-            if not _SEGMENT_RE.fullmatch(v) or v.strip(".") == ""
+            if not _SEGMENT_RE.fullmatch(v) or v.strip(".") == "" or windows_unsafe_segment(v)
         ]
         if not batch_name or bad:
             return store.fail_to_needs_action(
