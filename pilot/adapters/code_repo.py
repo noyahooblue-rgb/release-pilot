@@ -7,6 +7,7 @@ HTTP methods are ever called against the code repository.
 from __future__ import annotations
 
 import base64
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -54,6 +55,23 @@ class CodeRepoClient:
         self._max_retries = max(0, max_retries)
         self._sleep = sleep_fn
         self.rate_limit_waits: list[int] = []
+        # RP-O4: one keep-alive client shared by all calls (and by the material-check threads).
+        self._client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
+
+    def _http(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(
+                    trust_env=False, base_url=self._base_url, timeout=self._timeout_sec
+                )
+            return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            client, self._client = self._client, None
+        if client is not None:
+            client.close()
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"token {self._token}"}
@@ -61,29 +79,29 @@ class CodeRepoClient:
     def _get(self, path: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
         attempts = 0
         last_retry_after = 0
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            while True:
-                attempts += 1
-                resp = client.get(path, headers=self._headers(), params=params)
-                if resp.status_code == 401:
-                    raise RepoAuthError("代码库只读令牌无效或已过期（HTTP 401）")
-                if resp.status_code == 429:
-                    raw_ra = resp.headers.get("Retry-After", "1")
-                    try:
-                        wait_sec = max(0, int(raw_ra))
-                    except ValueError:
-                        wait_sec = 1
-                    last_retry_after = wait_sec
-                    if attempts > self._max_retries:
-                        raise RepoRateLimitError(
-                            f"代码库接口触发限流（HTTP 429），已重试 {self._max_retries} 次仍失败",
-                            attempts=attempts,
-                            last_retry_after_sec=last_retry_after,
-                        )
-                    self.rate_limit_waits.append(wait_sec)
-                    self._sleep(float(wait_sec))
-                    continue
-                return resp
+        client = self._http()
+        while True:
+            attempts += 1
+            resp = client.get(path, headers=self._headers(), params=params)
+            if resp.status_code == 401:
+                raise RepoAuthError("代码库只读令牌无效或已过期（HTTP 401）")
+            if resp.status_code == 429:
+                raw_ra = resp.headers.get("Retry-After", "1")
+                try:
+                    wait_sec = max(0, int(raw_ra))
+                except ValueError:
+                    wait_sec = 1
+                last_retry_after = wait_sec
+                if attempts > self._max_retries:
+                    raise RepoRateLimitError(
+                        f"代码库接口触发限流（HTTP 429），已重试 {self._max_retries} 次仍失败",
+                        attempts=attempts,
+                        last_retry_after_sec=last_retry_after,
+                    )
+                self.rate_limit_waits.append(wait_sec)
+                self._sleep(float(wait_sec))
+                continue
+            return resp
 
     def check_token_scope(self) -> tuple[list[str], dict[str, Any] | None]:
         """Query /api/v1/user and return (scopes, non_blocking_warning_or_none)."""
