@@ -313,8 +313,7 @@ def test_rb2b_vault_eight_writers_many_rounds_lose_nothing(tmp_path: Path) -> No
 
 def test_rb2b_set_credential_refuses_a_secret_on_argv(tmp_path: Path) -> None:
     data = tmp_path / "data"
-    with pytest.raises(SystemExit) as err:
-        main(
+    code = main(
             [
                 "set-credential",
                 "--data-dir",
@@ -325,7 +324,7 @@ def test_rb2b_set_credential_refuses_a_secret_on_argv(tmp_path: Path) -> None:
                 "FAKE-ARGV-SECRET",
             ]
         )
-    assert err.value.code == 2
+    assert code == 2
     assert not (data / "credentials" / "vault.enc.json").exists()
 
 

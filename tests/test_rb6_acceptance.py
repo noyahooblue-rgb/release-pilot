@@ -168,16 +168,15 @@ def test_rb6_3_symlink_component_rejected_falls_back(relay_url: str, tmp_path: P
     except OSError:
         pytest.skip("symlink creation not permitted on this host")
     relay = CountingRelay(base_url=relay_url, token=RELAY_FULL)
-    done = run_ingest_and_seal(
-        store, oid, relay, work_root=work, actor=ACTOR, audit=audit, handoff_dir=handoff_dir
-    )
-    assert done.stage == Stage.PENDING_APPROVAL
-    evidence = done.plan["ingest"]["handoff"]
-    assert evidence["claimed"] == len(FILES) - 1
-    assert {"file": "01_app/app.jar", "code": "handoff_rejected"} in evidence["fallbacks"]
-    assert relay.put_calls == 1  # only the rejected file went over HTTP
-    assert _version_files(relay, "DEMO-ABC-V3.0") == _expected_sha(FILES)
-    assert _leftover_files(elsewhere) == []  # fallback removed our copy
+    # #467 P2-5: a link segment is refused outright (needs-action), no HTTP fallback,
+    # and nothing is written through the link into the other directory.
+    with pytest.raises(HandoffPathError):
+        run_ingest_and_seal(
+            store, oid, relay, work_root=work, actor=ACTOR, audit=audit, handoff_dir=handoff_dir
+        )
+    assert _leftover_files(elsewhere) == []
+    assert relay.put_calls == 0
+    assert relay.claim_calls == 0
 
 
 def test_rb6_3_symlink_to_external_file_never_touched(relay_url: str, tmp_path: Path) -> None:
@@ -196,16 +195,14 @@ def test_rb6_3_symlink_to_external_file_never_touched(relay_url: str, tmp_path: 
     except OSError:
         pytest.skip("symlink creation not permitted on this host")
     relay = CountingRelay(base_url=relay_url, token=RELAY_FULL)
-    # The resolved destination leaves the handoff root: refused before any copy,
-    # so the external file is neither written through nor claimed.
-    with pytest.raises(HandoffPathError):
-        run_ingest_and_seal(
-            store, oid, relay, work_root=work, actor=ACTOR, audit=audit, handoff_dir=handoff_dir
-        )
+    # #467: a pre-planted file symlink is unlinked (never written through); the
+    # external sentinel stays byte-identical and the real file is claimed.
+    done = run_ingest_and_seal(
+        store, oid, relay, work_root=work, actor=ACTOR, audit=audit, handoff_dir=handoff_dir
+    )
     assert sentinel.read_bytes() == b"SENTINEL-DO-NOT-TOUCH"
-    assert relay.claim_calls == 0
-    assert relay.put_calls == 0
-    assert store.get_order(oid).stage == Stage.INGEST
+    assert done.stage == Stage.PENDING_APPROVAL
+    assert _version_files(relay, "DEMO-ABC-V3.1") == _expected_sha(FILES)
 
 
 def test_rb6_3_destination_escape_refused(tmp_path: Path) -> None:
