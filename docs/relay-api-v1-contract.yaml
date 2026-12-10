@@ -1,12 +1,29 @@
 openapi: 3.0.3
 info:
-  title: VersionRelay Open API v1 (ReleasePilot Contract Snapshot)
-  version: "0.9.1"
+  title: VersionRelay Open API v1.1 (ReleasePilot Contract Snapshot)
+  version: "1.1"
   description: |
-    Contract snapshot aligned with VersionRelay 0.9 docs/api-v1.yaml plus D1 semantics:
-    POST /api/v1/seal on an already-sealed version with publish=true idempotently starts
-    or reuses the publish pipeline (202); publish=false returns current status (200).
+    Contract snapshot for ReleasePilot against VersionRelay Open API v1.1 (backward-compatible
+    with 1.0/0.9 endpoints when GET /api/v1/status returns 404).
+    Key semantics:
+    - Cross-token idempotency (API 1.1): POST /api/v1/ingest accepts client_ref + attempt_no
+      scoped to (client_ref, target_path) independent of the bearer token; same attempt_no
+      replays the open session (200), a higher attempt_no supersedes the previous session,
+      and a lower attempt_no is rejected with 409 attempt_superseded.
+    - Same-machine handoff (API 1.1): POST /api/v1/ingest/{id}/claim moves a staged regular
+      file from the configured handoff root into the session; 409 handoff_disabled or
+      422/404 file-level handoff rejections fall back to HTTP chunked PUT.
+    - Type-layer sealing & selective publish (D1 + API 1.1): POST /api/v1/seal seals a 3-level
+      type layer (project/batch/type-layer) once with publish=false (200, idempotent
+      already_sealed=true) and triggers or reuses publish with publish=true (202, requires
+      both seal and publish scopes; optional folders[] selects sub-versions under the 3-level
+      layer). Before publish=true, ReleasePilot re-checks GET /api/v1/versions/{layer} to
+      verify manifest_sha256 has not changed since sealing.
+    - Capability probe (API 1.1): GET /api/v1/status reports relay version and api_version
+      for compatibility checks prior to ingest (without disclosing token scopes).
 servers:
+  - url: http://192.0.2.10:8080
+    description: Fictional RFC 5737 documentation example endpoint
   - url: /
 security:
   - BearerToken: []
@@ -30,6 +47,7 @@ components:
       properties:
         rel:
           type: string
+          example: 01_app/demo-app.jar
         size:
           type: integer
           format: int64
@@ -43,83 +61,171 @@ components:
       properties:
         target_path:
           type: string
+          description: 4-level version path (project/batch/type-layer/sub-version)
           example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-ABC-V1.2.3-20260101
         idempotency_key:
           type: string
+          description: Legacy token-bound idempotency key (used only when API 1.1 /status is absent)
+        client_ref:
+          type: string
+          description: API 1.1 client correlation reference (e.g. ReleasePilot order ID), not bound to token
+          example: DEMO-ORDER-0001
+        attempt_no:
+          type: integer
+          minimum: 1
+          description: API 1.1 monotonically increasing attempt number (>= 1 when client_ref is provided)
+          example: 1
         files:
           type: array
           items:
             $ref: '#/components/schemas/IngestFileSpec'
+    ClaimRequest:
+      type: object
+      required: [file, handoff_rel]
+      properties:
+        file:
+          type: string
+          description: Manifest relative path declared in the ingest session
+          example: 01_app/demo-app.jar
+        handoff_rel:
+          type: string
+          description: Relative path under the relay handoff root (no traversal, symlinks, reparse points, or nlink > 1)
+          example: DEMO-ORDER-0001/1/01_app/demo-app.jar
     SealRequest:
       type: object
       required: [path]
       properties:
         path:
           type: string
-          example: DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-ABC-V1.2.3-20260101
+          description: 3-level type layer path (recommended in API 1.1) or 4-level version path
+          example: DEMO-PROJ/DEMO-BATCH/正式版本
         publish:
           type: boolean
           default: false
+          description: false seals only (scope seal); true triggers/reuses publish (scopes seal + publish)
+        folders:
+          type: array
+          description: Optional sub-version folder names under a 3-level type layer to publish when publish=true
+          items:
+            type: string
+            example: DEMO-ABC-V1.2.3-20260101
+        client_ref:
+          type: string
+          description: Optional API 1.1 client correlation reference
+        attempt_no:
+          type: integer
+          minimum: 0
+          description: Optional API 1.1 attempt number
+    StatusResponse:
+      type: object
+      required: [version, api_version, active_downloads, max_streams]
+      properties:
+        version:
+          type: string
+          example: demo-1.1.0
+        api_version:
+          type: string
+          example: "1.1"
+        active_downloads:
+          type: integer
+        max_streams:
+          type: integer
 paths:
   /api/v1/ingest:
     post:
-      summary: "Create an ingest session (scope: ingest)"
+      summary: "Create or replay an ingest session using client_ref/attempt_no or legacy idempotency_key (scope: ingest)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IngestCreateRequest'
       responses:
         "201": { description: Session created }
-        "200": { description: Idempotent replay of existing session }
+        "200": { description: Idempotent replay of existing session for same client_ref+attempt_no or idempotency_key }
+        "400": { description: "invalid_attempt_no (attempt_no < 1 with client_ref) or malformed request" }
         "401": { description: Unauthorized }
-        "403": { description: Forbidden }
-        "409": { description: Conflict }
-        "429": { description: Per-token concurrent ingest limit exceeded }
+        "403": { description: Forbidden (scope_denied; requires ingest scope) }
+        "409": { description: "Conflict (attempt_superseded, ALREADY_SEALED, CONTENT_CONFLICT)" }
+        "429": { description: Per-token concurrent ingest limit exceeded (CONCURRENCY_LIMIT) }
   /api/v1/ingest/{id}/files/{file...}:
     put:
-      summary: "Stream-upload one file in an ingest session with optional resume (scope: ingest)"
+      summary: "Stream-upload one file in an ingest session with resumable offset (scope: ingest)"
       responses:
-        "200": { description: Chunk/file written }
+        "200": { description: "Chunk/file written (returns received_bytes, received, expected)" }
+        "400": { description: BAD_OFFSET }
         "401": { description: Unauthorized }
         "403": { description: Forbidden }
-        "404": { description: Session or manifest file not found }
+        "404": { description: "session_not_found or file_not_in_manifest" }
+        "409": { description: session_superseded }
   /api/v1/ingest/{id}/complete:
     post:
-      summary: "Verify all uploaded file SHA-256 hashes and commit into target version (scope: ingest)"
+      summary: "Verify all uploaded/claimed file SHA-256 hashes and commit into target version (scope: ingest)"
       responses:
-        "200": { description: Ingested }
-        "409": { description: Target layer sealed before commit }
+        "200": { description: "Ingested (returns session_id, status, target_path, manifest_sha256, file_count, total_bytes)" }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+        "404": { description: session_not_found }
+        "409": { description: "session_superseded or ALREADY_SEALED before commit" }
         "422": { description: SHA-256 or size mismatch }
   /api/v1/seal:
     post:
-      summary: "Seal a version/layer and optionally trigger publish (D1 idempotent semantics)"
+      summary: "Seal a 3-level type layer (or version) and optionally trigger selective publish via folders[] (D1 + API 1.1)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SealRequest'
       responses:
-        "200": { description: Sealed or current status returned (publish=false) }
-        "202": { description: Publish pipeline started or reused (publish=true) }
+        "200": { description: "Sealed or idempotent re-seal status returned (publish=false; includes already_sealed, manifest_sha256, file_count)" }
+        "202": { description: "Publish pipeline started or reused (publish=true; requires seal + publish scopes)" }
+        "400": { description: "invalid_folders (folders used on non-3-level path) or folder_not_found" }
         "401": { description: Unauthorized }
-        "403": { description: Forbidden }
+        "403": { description: "Forbidden (scope_denied; publish=true requires both seal and publish scopes)" }
+        "404": { description: Version or type layer not found }
   /api/v1/versions/{rest...}:
     get:
-      summary: "Query version/layer status and manifest SHA-256 (scope: read)"
+      summary: "Query 3-level type layer or 4-level version status and manifest_sha256 for pre-publish digest recheck (scope: read)"
       responses:
-        "200": { description: Version status }
+        "200": { description: "Version/layer status (path, status, publish_state, sealed, manifest_sha256, file_count, job_id)" }
         "401": { description: Unauthorized }
         "403": { description: Forbidden }
+        "404": { description: Version or type layer not found }
   /api/v1/jobs/{id}:
     get:
-      summary: "Poll seal/publish job status by job_id (scope: read)"
+      summary: "Poll seal/publish job status by job_id (scope: read; API 1.1 uses status field)"
       responses:
-        "200": { description: Job status }
+        "200": { description: "Job status (job_id, status/state, reason_code, reason_message)" }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
         "404": { description: Job not found }
   /api/v1/status:
     get:
-      summary: "Relay build version and API contract version, for a compatibility check before ingest (scope: read; API 1.1)"
+      summary: "Relay build version and API contract version for compatibility check before ingest (scope: read; API 1.1)"
       responses:
-        "200": { description: "version, api_version, active_downloads, max_streams (no scopes are reported)" }
+        "200":
+          description: "version, api_version, active_downloads, max_streams (token scopes are never reported)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
         "401": { description: Unauthorized }
         "403": { description: Forbidden }
   /api/v1/ingest/{id}/claim:
     post:
-      summary: "Same-machine handoff: the relay moves a file from its handoff root into the session (scope: ingest; API 1.1)"
+      summary: "Same-machine handoff: relay validates and moves a regular file from its handoff root into the session (scope: ingest; API 1.1)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimRequest'
       responses:
-        "200": { description: Claimed }
+        "200": { description: "Claimed (file, claimed=true, received, expected)" }
         "400": { description: invalid_file }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
         "404": { description: "session_not_found, file_not_in_manifest or handoff_not_found" }
-        "409": { description: "handoff_disabled (client uses PUT), session_closed or session_superseded" }
-        "422": { description: "handoff_rejected or size_mismatch" }
+        "409": { description: "handoff_disabled (client falls back to HTTP PUT), session_closed or session_superseded" }
+        "422": { description: "handoff_rejected (link/reparse/nlink!=1) or size_mismatch (client falls back to HTTP PUT)" }
