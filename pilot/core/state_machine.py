@@ -493,12 +493,51 @@ class OrderStore:
 
     # ---- RB3: approval and execution lease ---------------------------------------------
 
-    def approve(self, order_id: str, *, approver: str, confirm_version_name: str) -> Order:
+    TWO_PERSON_KEY = "approval.two_person_required"
+
+    def two_person_required(self) -> bool:
+        """Two-person approval switch; ON unless a system administrator turned it off."""
+        with self._db.read() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (self.TWO_PERSON_KEY,)).fetchone()
+        return row is None or str(row["value"]) != "0"
+
+    def set_two_person_required(self, enabled: bool, *, actor: str, reason: str = "") -> bool:
+        """Change the switch (the caller has checked the admin role); audited in the same transaction."""
+        now = utc_now_iso()
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (self.TWO_PERSON_KEY,)).fetchone()
+            before = row is None or str(row["value"]) != "0"
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_by, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                "updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                (self.TWO_PERSON_KEY, "1" if enabled else "0", actor, now),
+            )
+            self._audit.record(
+                "settings_change",
+                actor=actor,
+                action="two_person_approval_on" if enabled else "two_person_approval_off",
+                status_code=200,
+                detail={"before": before, "after": enabled, "reason": self._clean_text(reason)},
+                conn=conn,
+            )
+        return enabled
+
+    def approve(
+        self,
+        order_id: str,
+        *,
+        approver: str,
+        confirm_version_name: str,
+        reason: str = "",
+    ) -> Order:
         """PENDING_APPROVAL -> PUBLISHING in ONE transaction (compare-and-set).
 
         Refuses: another stage (a second click while PUBLISHING, or a NEEDS_ACTION order);
-        a mismatched confirmation name; and the person who opened the order (two-person rule).
-        The approver is written into plan.approval in the same transaction.
+        a mismatched confirmation name; and, while the two-person switch is on, the person who
+        opened the order. With the switch off the opener may approve, but only with a reason;
+        the reason and "self_approved" go into plan.approval and the audit record.
+        The switch is read inside the same transaction as the stage change.
         """
         now = utc_now_iso()
         with self._db.transaction() as conn:
@@ -512,11 +551,26 @@ class OrderStore:
                 )
             if confirm_version_name.strip() != cur.version_name:
                 raise ValueError("确认版本号与当前发版单不一致")
-            if approver == cur.created_by:
-                raise SelfApprovalError("放行人不能是开单人（双人放行）")
+            self_approved = approver == cur.created_by
+            clean_reason = self._clean_text(reason.strip())
+            if self_approved:
+                sw = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (self.TWO_PERSON_KEY,)
+                ).fetchone()
+                if sw is None or str(sw["value"]) != "0":
+                    raise SelfApprovalError("放行人不能是开单人（双人放行已开启）")
+                if not clean_reason:
+                    raise ValueError("双人放行已关闭：开单人自己放行必须填写原因")
+                if len(clean_reason) > 500:
+                    raise ValueError("原因不能超过 500 字")
             plan = dict(cur.plan)
-            plan["approval"] = {"approved_by": approver, "approved_at": now}
-            ev = {"approved_by": approver}
+            plan["approval"] = {
+                "approved_by": approver,
+                "approved_at": now,
+                "self_approved": self_approved,
+                **({"reason": clean_reason} if self_approved else {}),
+            }
+            ev = {"approved_by": approver, "self_approved": self_approved}
             conn.execute(
                 "UPDATE orders SET stage = ?, checkpoint = 'APPROVED', external_ref = '', "
                 "failed_stage = '', reason_code = '', reason_message = '', evidence_json = ?, "
@@ -551,7 +605,12 @@ class OrderStore:
                 target_system="version_relay",
                 action="approve",
                 status_code=200,
-                detail={"version_name": cur.version_name, "created_by": cur.created_by},
+                detail={
+                    "version_name": cur.version_name,
+                    "created_by": cur.created_by,
+                    "self_approved": self_approved,
+                    **({"reason": clean_reason} if self_approved else {}),
+                },
                 conn=conn,
             )
         return self.get_order(order_id)

@@ -93,6 +93,12 @@ class CreateOrderRequest(BaseModel):
 
 class ApproveOrderRequest(BaseModel):
     confirm_version_name: str
+    reason: str = ""
+
+
+class ApprovalSettingRequest(BaseModel):
+    two_person_required: bool
+    reason: str = ""
 
 
 class ManualActionRequest(BaseModel):
@@ -270,6 +276,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             can_manage_credentials=can_manage_credentials,
             stage_labels=STAGE_LABELS,
             stage_badge_class=_stage_badge_class,
+            two_person_required=services.orders.two_person_required(),
         )
         return HTMLResponse(content=html)
 
@@ -323,6 +330,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             system_labels=SYSTEM_LABELS,
             creds_by_sys=creds_by_sys,
             audit_events=audit_events,
+            two_person_required=services.orders.two_person_required(),
+            is_admin=bool(sess and sess.role == "admin"),
         )
         return HTMLResponse(content=html)
 
@@ -465,6 +474,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                 order_id,
                 approver=sess.username,
                 confirm_version_name=body.confirm_version_name,
+                reason=body.reason,
             )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
@@ -484,6 +494,32 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         services.executor.submit(order_id, actor=sess.username)
         return asdict(updated)
+
+    @app.get("/api/settings/approval")
+    def api_get_approval_setting(rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:
+        require_session(rp_session)
+        return {"two_person_required": services.orders.two_person_required()}
+
+    @app.post("/api/settings/approval")
+    def api_set_approval_setting(
+        body: ApprovalSettingRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Two-person approval switch: system administrators only, every change audited."""
+        sess = require_session(rp_session)
+        if sess.role != "admin":
+            services.audit.record(
+                "settings_change",
+                actor=sess.username,
+                action="two_person_approval_denied",
+                status_code=403,
+                detail={"role": sess.role},
+            )
+            raise HTTPException(status_code=403, detail="仅系统管理员可切换双人放行")
+        enabled = services.orders.set_two_person_required(
+            body.two_person_required, actor=sess.username, reason=body.reason
+        )
+        return {"two_person_required": enabled}
 
     @app.get("/api/settings/credentials")
     def api_list_credentials(rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:
