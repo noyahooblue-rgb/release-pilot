@@ -47,5 +47,13 @@ jobs:
       - name: Safety & hygiene gate (R1/R2/R4/R9)
         run: python tools/gate.py
 
+      # Step-level verdict for the RB4/RB6 acceptance tests on both OSes. The one
+      # known-red test (fake relay folders bug, see its docstring) is excluded here
+      # only; the full suite below still runs it and stays red until the fake is fixed.
+      - name: RB4/RB6 acceptance tests
+        run: >-
+          pytest tests/test_rb4_acceptance.py tests/test_rb6_acceptance.py -v
+          --deselect tests/test_rb4_acceptance.py::test_rb4_publish_four_level_happy_path
+
       - name: Run unit tests (pytest)
         run: pytest -v
