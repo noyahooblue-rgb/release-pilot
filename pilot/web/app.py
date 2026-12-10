@@ -156,6 +156,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     services = PilotServices(cfg)
     app = FastAPI(title="ReleasePilot", version="0.1.0")
     app.state.services = services
+    app.router.on_shutdown.append(services.db.close)
 
     templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
     static_dir = WEB_DIR / "static"

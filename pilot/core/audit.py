@@ -88,7 +88,8 @@ class AuditLogger:
         if conn is not None:
             conn.execute(sql, params)
             return
-        with self._db.transaction() as tx:
+        # A standalone audit line is not state: NORMAL sync is enough.
+        with self._db.transaction(durable=False) as tx:
             tx.execute(sql, params)
 
     def query(
