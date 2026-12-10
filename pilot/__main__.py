@@ -44,6 +44,13 @@ def set_credential_command(argv: list[str]) -> int:
     The secret is read from standard input, never from the command line (which other local
     users can see in the process list) and never echoed.
     """
+    # Refuse a secret on the command line before argparse sees it: argparse would echo the
+    # unrecognised value back in its error message.
+    for arg in argv:
+        name = arg.split("=", 1)[0].lower()
+        if name in ("--secret", "--password", "--token", "--passwd"):
+            print(f"不接受在命令行传入 {name}：凭据只从标准输入读取（命令行参数他人可见）", file=sys.stderr)
+            return 2
     parser = argparse.ArgumentParser(prog="python -m pilot set-credential", description="录入凭据")
     parser.add_argument("--data-dir", default=".pilot-data", help="数据目录路径")
     parser.add_argument("--system", required=True, choices=sorted(ALLOWED_CREDENTIAL_SYSTEMS))

@@ -51,6 +51,13 @@ class PipelineRunner:
         self._audit = audit
         self._lock = threading.Lock()
         self._relay: VersionRelayClient | None = None
+        self._relay_endpoint = ""
+        self._step_local = threading.local()
+        self._retired_relays: list[VersionRelayClient] = []
+        # R8: one ingest-session cap for the whole process, kept across client rebuilds.
+        self._relay_semaphore = threading.BoundedSemaphore(
+            max(1, min(int(self._cfg.max_relay_ingest_concurrency), 2))
+        )
         self._build: BuildPlatformClient | None = None
 
     # ---- clients --------------------------------------------------------------------
@@ -68,18 +75,35 @@ class PipelineRunner:
             return self._build
 
     def relay_client(self) -> VersionRelayClient:
+        """Process-wide relay client; rebuilt when the address on the settings page changes.
+
+        The token is read per request by the client itself. The address is fixed per client
+        (its connection pool is bound to it), so a changed address gets a new client. The R8
+        session semaphore is shared across rebuilds; a replaced client is closed at shutdown,
+        not while another step may still be using it.
+        """
+        endpoint = self._endpoint("version_relay")
         with self._lock:
-            if self._relay is None:
+            if self._relay is None or self._relay_endpoint != endpoint:
+                if self._relay is not None:
+                    self._retired_relays.append(self._relay)
                 self._relay = VersionRelayClient(
-                    base_url=self._endpoint("version_relay"),
+                    base_url=endpoint,
                     credentials=self._creds,
                     max_concurrent_sessions=self._cfg.max_relay_ingest_concurrency,
+                    session_semaphore=self._relay_semaphore,
                 )
+                self._relay_endpoint = endpoint
             return self._relay
 
     def code_repo_client(self) -> CodeRepoClient:
+        """A fresh client (fresh token) per step; run() closes it when the step ends."""
         cred = self._creds.get("code_repo")
-        return CodeRepoClient(base_url=self._endpoint("code_repo"), token=cred.secret)
+        client = CodeRepoClient(base_url=self._endpoint("code_repo"), token=cred.secret)
+        opened = getattr(self._step_local, "opened", None)
+        if opened is not None:
+            opened.append(client)
+        return client
 
     def asset_client(self) -> AssetPlatformClient:
         cred = self._creds.get("asset_platform")
@@ -95,7 +119,10 @@ class PipelineRunner:
     def close(self) -> None:
         with self._lock:
             relay, build = self._relay, self._build
+            retired, self._retired_relays = self._retired_relays, []
             self._relay = self._build = None
+        for old in retired:
+            old.close()
         if relay is not None:
             relay.close()
         if build is not None:
@@ -104,6 +131,8 @@ class PipelineRunner:
     # ---- StepRunner -----------------------------------------------------------------
 
     def run(self, order: Order, actor: str) -> Order:
+        opened: list[CodeRepoClient] = []
+        self._step_local.opened = opened
         try:
             return self._run(order, actor)
         except CredentialUnavailableError as exc:
@@ -114,6 +143,10 @@ class PipelineRunner:
                 actor="system",
                 evidence={"stage": order.stage.value, "system": exc.system},
             )
+        finally:
+            self._step_local.opened = None
+            for client in opened:
+                client.close()
 
     def _run(self, order: Order, actor: str) -> Order:
         cfg = self._cfg
@@ -134,6 +167,12 @@ class PipelineRunner:
                 self._store, order.id, self.code_repo_client(), actor=actor, audit=self._audit
             )
         if stage == Stage.BUILD:
+            # The code repository only helps the failure analysis name the change; missing
+            # repository credentials must not hide the build platform's own credential state.
+            try:
+                build_repo: CodeRepoClient | None = self.code_repo_client()
+            except CredentialUnavailableError:
+                build_repo = None
             return run_build_step(
                 self._store,
                 order.id,
@@ -144,7 +183,7 @@ class PipelineRunner:
                 artifacts_dir=work / "artifacts",
                 redactor=self._redactor,
                 actor=actor,
-                code_repo=self.code_repo_client(),
+                code_repo=build_repo,
                 llm_config=LLMAnalysisConfig(
                     enabled=cfg.llm_enabled,
                     base_url=cfg.llm_endpoint,
