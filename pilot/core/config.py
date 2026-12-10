@@ -35,6 +35,9 @@ class PilotConfig:
     llm_max_log_chars: int = 8000
     # RB3 executor: bounded worker pool; each order runs at most one step at a time.
     executor_workers: int = 4
+    # RB4: first level of the relay target path (project/batch/type layer/sub-version).
+    # Empty keeps the legacy 2-level path of the offline demo; the real relay needs it set.
+    relay_project: str = ""
     executor_lease_sec: int = 300
 
     @property
@@ -80,6 +83,7 @@ class PilotConfig:
             llm_enabled=bool(raw.get("llm_enabled", False)),
             llm_endpoint=str(raw.get("llm_endpoint", "")),
             llm_max_log_chars=int(raw.get("llm_max_log_chars", 8000)),
+            relay_project=str(raw.get("relay_project", "")).strip(),
             executor_workers=min(16, max(1, int(raw.get("executor_workers", 4)))),
             executor_lease_sec=max(30, int(raw.get("executor_lease_sec", 300))),
         )

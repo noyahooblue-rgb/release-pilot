@@ -164,6 +164,7 @@ class PipelineRunner:
                 work_root=work / "packages",
                 code_repo=self.code_repo_client(),
                 actor=actor,
+                relay_project=cfg.relay_project,
             )
         if stage == Stage.INGEST:
             return run_ingest_and_seal(

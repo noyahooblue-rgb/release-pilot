@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from pilot.adapters.version_relay import (
     DEFAULT_CHUNK_SIZE,
@@ -13,6 +14,7 @@ from pilot.adapters.version_relay import (
     RelayConcurrencyError,
     RelayConflictError,
     RelayForbiddenError,
+    RelayNotFoundError,
     VersionRelayClient,
     VersionRelayError,
 )
@@ -30,6 +32,7 @@ def run_ingest_and_seal(
     actor: str = "system",
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     audit: AuditLogger | None = None,
+    transfer: FileTransfer | None = None,
 ) -> Order:
     """Ingest packaged files into VersionRelay and seal with publish=False ONLY -> PENDING_APPROVAL."""
     order = store.get_order(order_id)
@@ -51,62 +54,76 @@ def run_ingest_and_seal(
         )
 
     pkg_dir = (work_root / order_rel_dir).resolve()
+    layer_path = str(pkg.get("layer_path", "")).strip() or target_path
+    folder = str(pkg.get("folder", "")).strip()
+    attempt_no = max(1, int(order.plan.get("relay_attempt_no", 1) or 1))
+    client_ref = order.id
     idempotency_key = f"{order.id}:{local_manifest_sha[:16]}"
 
     try:
+        # API 1.1 compatibility (GET /api/v1/status). An older relay without it answers 404:
+        # then the legacy token-bound idempotency key is used instead of client_ref/attempt_no.
+        legacy = False
+        try:
+            st = relay_client.get_relay_status()
+            major = str(st.get("api_version", "")).split(".", 1)[0]
+            if major != "1":
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code="RELAY_INCOMPATIBLE",
+                    reason_message=f"中转站接口版本 {st.get('api_version', '')} 与本平台（1.x）不兼容",
+                    actor=actor,
+                    evidence={"relay_version": str(st.get("version", ""))},
+                )
+        except RelayNotFoundError:
+            legacy = True
+
         with relay_client.ingest_slot():
-            created = relay_client.create_ingest(
-                target_path=target_path,
-                idempotency_key=idempotency_key,
-                files=files_spec,
-            )
-            session_id = str(created["session_id"])
-            store.update_checkpoint(
-                order_id,
-                checkpoint="INGEST_SESSION_OPENED",
-                actor=actor,
-                external_ref=session_id,
-                evidence={"session_id": session_id, "target_path": target_path},
-            )
+            session_id = ""
+            for round_no in range(2):
+                try:
+                    session_id = _ingest_once(
+                        store,
+                        order_id,
+                        relay_client,
+                        actor=actor,
+                        target_path=target_path,
+                        files_spec=files_spec,
+                        pkg_dir=pkg_dir,
+                        chunk_size=chunk_size,
+                        client_ref="" if legacy else client_ref,
+                        attempt_no=attempt_no,
+                        idempotency_key=idempotency_key if legacy else "",
+                        transfer=transfer,
+                    )
+                    break
+                except RelayNotFoundError as exc:
+                    # Sessions do not survive a relay restart: rebuild once with attempt_no + 1.
+                    if legacy or round_no == 1 or exc.code != "session_not_found":
+                        raise
+                    attempt_no += 1
+                    plan = dict(store.get_order(order_id).plan)
+                    plan["relay_attempt_no"] = attempt_no
+                    store.update_plan(order_id, plan=plan, actor=actor)
 
-            for fspec in files_spec:
-                rel = str(fspec["rel"])
-                relay_client.upload_file_resumable(
-                    session_id=session_id,
-                    rel_path=rel,
-                    file_path=pkg_dir / rel,
-                    start_offset=0,
-                    chunk_size=chunk_size,
-                )
-
-            completed = relay_client.complete_ingest(session_id)
-            remote_sha = str(completed.get("manifest_sha256", "")).strip()
-            if remote_sha != local_manifest_sha:
+            # Hard rule: INGEST never calls publish=True. The whole type layer is sealed once.
+            sealed = relay_client.seal(
+                path=layer_path,
+                publish=False,
+                client_ref="" if legacy else client_ref,
+                attempt_no=attempt_no,
+            )
+            seal_status = str(sealed.get("status", "")).lower()
+            if not (seal_status == "sealed" or sealed.get("sealed") is True):
                 return store.fail_to_needs_action(
                     order_id,
-                    reason_code="MANIFEST_MISMATCH",
-                    reason_message="中转站入库清单 SHA-256 与本地组包清单不一致，已暂停等待人工核对",
+                    reason_code="SEAL_NOT_CONFIRMED",
+                    reason_message=f"中转站封版未确认（状态 {seal_status or '未知'}），已暂停等待人工核对",
                     actor=actor,
-                    evidence={
-                        "local_manifest_sha256": local_manifest_sha,
-                        "remote_manifest_sha256": remote_sha,
-                    },
+                    evidence={"layer_path": layer_path, "seal_status": seal_status},
                 )
-
-            # Hard rule: INGEST stage NEVER calls publish=True. Always seal(publish=False).
-            sealed = relay_client.seal(path=target_path, publish=False)
-            seal_sha = str(sealed.get("manifest_sha256", "")).strip()
-            if not sealed.get("sealed") or seal_sha != local_manifest_sha:
-                return store.fail_to_needs_action(
-                    order_id,
-                    reason_code="SEAL_MANIFEST_MISMATCH",
-                    reason_message="封版返回清单摘要与本地不一致，已暂停等待人工核对",
-                    actor=actor,
-                    evidence={
-                        "local_manifest_sha256": local_manifest_sha,
-                        "seal_manifest_sha256": seal_sha,
-                    },
-                )
+            layer_sha = str(sealed.get("manifest_sha256", "")).strip()
+            layer_files = int(sealed.get("file_count", 0) or 0)
 
     except RelayAuthError as exc:
         return store.fail_to_needs_action(
@@ -167,18 +184,27 @@ def run_ingest_and_seal(
             status_code=200,
             detail={
                 "target_path": target_path,
+                "layer_path": layer_path,
                 "session_id": session_id,
-                "manifest_sha256": local_manifest_sha,
+                "attempt_no": attempt_no,
+                "local_manifest_sha256": local_manifest_sha,
+                "layer_manifest_sha256": layer_sha,
                 "publish": False,
             },
         )
 
-    updated_plan = dict(order.plan)
+    updated_plan = dict(store.get_order(order_id).plan)
     updated_plan["ingest"] = {
         "session_id": session_id,
-        "idempotency_key": idempotency_key,
+        "client_ref": "" if legacy else client_ref,
+        "attempt_no": attempt_no,
+        "idempotency_key": idempotency_key if legacy else "",
         "target_path": target_path,
+        "layer_path": layer_path,
+        "folder": folder,
         "manifest_sha256": local_manifest_sha,
+        "layer_manifest_sha256": layer_sha,
+        "layer_file_count": layer_files,
         "sealed": True,
     }
     store.update_plan(order_id, plan=updated_plan, actor=actor)
@@ -189,10 +215,66 @@ def run_ingest_and_seal(
         checkpoint="SEALED_AWAITING_APPROVAL",
         evidence={
             "target_path": target_path,
-            "manifest_sha256": local_manifest_sha,
+            "layer_path": layer_path,
+            "layer_manifest_sha256": layer_sha,
             "sealed": True,
         },
     )
+
+
+#: How one file reaches the relay session: (session_id, rel, local path) -> None.
+FileTransfer = Callable[[str, str, Path], None]
+
+
+def _ingest_once(
+    store: OrderStore,
+    order_id: str,
+    relay_client: VersionRelayClient,
+    *,
+    actor: str,
+    target_path: str,
+    files_spec: list[dict[str, Any]],
+    pkg_dir: Path,
+    chunk_size: int,
+    client_ref: str,
+    attempt_no: int,
+    idempotency_key: str,
+    transfer: FileTransfer | None,
+) -> str:
+    """Open (or replay) the session, send every file, complete. Returns the session id.
+
+    The relay re-hashes every file on complete (422 on any mismatch), so the local manifest
+    is not compared against a relay value here.
+    """
+    created = relay_client.create_ingest(
+        target_path=target_path,
+        files=files_spec,
+        idempotency_key=idempotency_key,
+        client_ref=client_ref,
+        attempt_no=attempt_no,
+    )
+    session_id = str(created["session_id"])
+    store.update_checkpoint(
+        order_id,
+        checkpoint="INGEST_SESSION_OPENED",
+        actor=actor,
+        external_ref=session_id,
+        evidence={"session_id": session_id, "target_path": target_path, "attempt_no": attempt_no},
+    )
+    for fspec in files_spec:
+        rel = str(fspec["rel"])
+        if transfer is not None:
+            transfer(session_id, rel, pkg_dir / rel)
+        else:
+            relay_client.upload_file_resumable(
+                session_id=session_id,
+                rel_path=rel,
+                file_path=pkg_dir / rel,
+                start_offset=0,
+                chunk_size=chunk_size,
+            )
+    relay_client.complete_ingest(session_id)
+    return session_id
 
 
 def approve_and_publish(
@@ -254,6 +336,10 @@ def approve_and_publish(
     )
 
 
+#: Job statuses that mean "still going": keep polling.
+_PUBLISH_RUNNING = frozenset({"sealing", "publishing", "queued", "running", "pending"})
+
+
 def run_publish_step(
     store: OrderStore,
     order_id: str,
@@ -283,10 +369,39 @@ def run_publish_step(
             actor=actor,
             evidence={"stage": Stage.PUBLISHING.value},
         )
+    ingest = order.plan.get("ingest", {})
+    layer_path = str(ingest.get("layer_path", "")).strip() or target_path
+    folder = str(ingest.get("folder", "")).strip()
+    recorded_layer_sha = str(ingest.get("layer_manifest_sha256", "")).strip()
+    client_ref = str(ingest.get("client_ref", "")).strip()
+    attempt_no = int(ingest.get("attempt_no", 1) or 1)
     job_id = order.external_ref.strip()
     if not job_id:
         try:
-            pub_resp = relay_client.seal(path=target_path, publish=True)
+            # The layer digest recorded at seal time must still hold: anything sealed into the
+            # layer since then (another sub-version, a re-seal) needs a person to look first.
+            if recorded_layer_sha:
+                ver = relay_client.get_version_status(layer_path)
+                now_sha = str(ver.get("manifest_sha256", "")).strip()
+                if now_sha != recorded_layer_sha:
+                    return store.fail_to_needs_action(
+                        order_id,
+                        reason_code="LAYER_MANIFEST_CHANGED",
+                        reason_message="封版后类型层清单摘要已变化，放行已暂停，请核对后重新封版",
+                        actor=actor,
+                        evidence={
+                            "layer_path": layer_path,
+                            "recorded_manifest_sha256": recorded_layer_sha,
+                            "current_manifest_sha256": now_sha,
+                        },
+                    )
+            pub_resp = relay_client.seal(
+                path=layer_path,
+                publish=True,
+                folders=[folder] if folder and layer_path != target_path else None,
+                client_ref=client_ref,
+                attempt_no=attempt_no,
+            )
         except RelayAuthError as exc:
             return store.fail_to_needs_action(
                 order_id,
@@ -342,7 +457,19 @@ def run_publish_step(
                 evidence={"job_id": job_id},
             )
 
-        state = str(job.get("state", "")).lower()
+        # API: the job field is "status" (older fakes said "state").
+        state = str(job.get("status", job.get("state", ""))).lower()
+        if state in _PUBLISH_RUNNING:
+            pass
+        elif state != "published" and state != "needs_action":
+            # failed / blocked / sealed-after-publish / anything unknown: a person decides.
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="PUBLISH_" + (state.upper() or "UNKNOWN_STATUS"),
+                reason_message=f"发布任务 {job_id} 状态为 {state or '未知'}，需人工核对中转站",
+                actor=actor,
+                evidence={"job_id": job_id, "target_path": target_path, "job": job},
+            )
         if state == "published":
             return store.transition(
                 order_id,
