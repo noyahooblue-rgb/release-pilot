@@ -10,6 +10,8 @@ from pathlib import Path
 import uvicorn
 
 from pilot.core.config import PilotConfig
+from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore, current_account
+from pilot.core.sanitize import SecretRedactor
 from pilot.web.app import create_app
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -36,7 +38,44 @@ def validate_bind_host(host: str, *, allow_lan: bool = False) -> str:
     return host
 
 
+def set_credential_command(argv: list[str]) -> int:
+    """Store one credential as the account running this command (run it as the service account).
+
+    The secret is read from standard input, never from the command line (which other local
+    users can see in the process list) and never echoed.
+    """
+    parser = argparse.ArgumentParser(prog="python -m pilot set-credential", description="录入凭据")
+    parser.add_argument("--data-dir", default=".pilot-data", help="数据目录路径")
+    parser.add_argument("--system", required=True, choices=sorted(ALLOWED_CREDENTIAL_SYSTEMS))
+    parser.add_argument("--username", default="")
+    parser.add_argument("--endpoint", default="")
+    args = parser.parse_args(argv)
+    if sys.stdin.isatty():
+        import getpass
+
+        secret = getpass.getpass("凭据（不回显）：")
+    else:
+        secret = sys.stdin.readline().rstrip("\r\n")
+    if not secret.strip():
+        print("凭据为空，未保存", file=sys.stderr)
+        return 2
+    cfg = PilotConfig(data_dir=Path(args.data_dir))
+    store = CredentialStore(cfg.credentials_dir, SecretRedactor())
+    meta = store.set_credential(
+        args.system,
+        secret=secret,
+        actor=f"cli:{current_account()}",
+        username=args.username,
+        endpoint=args.endpoint,
+    )
+    print(f"已保存 {meta.system} 凭据（账户 {meta.account}）。服务必须以同一账户运行。")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["set-credential"]:
+        return set_credential_command(argv[1:])
     parser = argparse.ArgumentParser(description="ReleasePilot 发版工作台")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=8088, help="监听端口（默认 8088）")
