@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -39,6 +42,15 @@ class SealRequest(BaseModel):
     folders: list[str] = []
     client_ref: str = ""
     attempt_no: int = 0
+
+
+class ClaimRequest(BaseModel):
+    file: str
+    handoff_rel: str
+
+
+class HandoffConfig(BaseModel):
+    handoff_dir: str = ""
 
 
 class RelayFaultUpdate(BaseModel):
@@ -95,6 +107,7 @@ class RelayState:
     versions: dict[str, VersionRecord] = field(default_factory=dict)
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     audit_log: list[dict[str, Any]] = field(default_factory=list)
+    handoff_dir: str = ""  # "" = handoff disabled (409 handoff_disabled)
 
 
 def _compute_manifest_sha256(files: dict[str, str]) -> str:
@@ -170,6 +183,7 @@ def create_version_relay_app() -> FastAPI:
         state.sessions.clear()
         state.idempotency_map.clear()
         state.client_refs.clear()
+        state.handoff_dir = ""
         state.versions.clear()
         state.jobs.clear()
         state.audit_log.clear()
@@ -289,6 +303,58 @@ def create_version_relay_app() -> FastAPI:
             "received": len(buf),
             "expected": sess.specs[clean_rel].size,
         }
+
+    @app.post("/__control/handoff")
+    def set_handoff(body: HandoffConfig) -> dict[str, str]:
+        state.handoff_dir = body.handoff_dir
+        return {"handoff_dir": state.handoff_dir}
+
+    @app.post("/api/v1/ingest/{session_id}/claim")
+    def claim_file(
+        session_id: str,
+        body: ClaimRequest,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        """Same checks as the relay: inside the root, no links on the way, regular, nlink == 1."""
+        _auth(authorization, "ingest")
+        if not state.handoff_dir:
+            return _err(409, "handoff_disabled", "同机交接未开启")
+        sess = state.sessions.get(session_id)
+        if sess is None:
+            return _err(404, "session_not_found", "session not found")
+        if sess.superseded:
+            return _err(409, "session_superseded", "session superseded")
+        if sess.completed:
+            return _err(409, "session_closed", "session closed")
+        rel = body.file.strip("/")
+        if rel not in sess.specs:
+            return _err(404, "file_not_in_manifest", "file not declared")
+        parts = [p for p in body.handoff_rel.replace("\\", "/").split("/") if p]
+        if not parts or any(p in (".", "..") or ":" in p for p in parts):
+            return _err(400, "invalid_file", "bad handoff_rel")
+        cur = Path(state.handoff_dir)
+        for i, part in enumerate(parts):
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                return _err(404, "handoff_not_found", "handoff file not found")
+            # Links, and on Windows junctions / other reparse points (0x400).
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+                return _err(422, "handoff_rejected", "link on the handoff path")
+            last = i == len(parts) - 1
+            if not last and not stat.S_ISDIR(st.st_mode):
+                return _err(422, "handoff_rejected", "not a directory")
+            if last and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+                return _err(422, "handoff_rejected", "not a regular single-link file")
+        if os.lstat(cur).st_size != sess.specs[rel].size:
+            return _err(422, "size_mismatch", "size differs from the declared size")
+        sess.buffers[rel] = bytearray(cur.read_bytes())
+        os.chmod(cur, stat.S_IREAD | stat.S_IWRITE)
+        cur.unlink()  # the relay renames it away: nothing stays at handoff_rel
+        state.audit_log.append({"endpoint": "POST /api/v1/ingest/claim", "file": rel})
+        size = len(sess.buffers[rel])
+        return JSONResponse(status_code=200, content={"file": rel, "claimed": True, "received": size, "expected": size})
 
     @app.post("/api/v1/ingest/{session_id}/complete")
     def complete_ingest(

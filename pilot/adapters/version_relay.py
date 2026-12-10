@@ -304,6 +304,19 @@ class VersionRelayClient:
             payload["attempt_no"] = max(1, int(attempt_no))
         return self._json(self._http().post("/api/v1/seal", json=payload, headers=self._headers()))
 
+    def claim_ingest_file(self, *, session_id: str, file_rel: str, handoff_rel: str) -> dict[str, Any]:
+        """API 1.1 same-machine handoff: the relay renames handoff_rel into the session.
+
+        409 handoff_disabled means the fast path is off; callers fall back to PUT.
+        """
+        return self._json(
+            self._http().post(
+                f"/api/v1/ingest/{session_id}/claim",
+                json={"file": file_rel.strip("/"), "handoff_rel": handoff_rel},
+                headers=self._headers(),
+            )
+        )
+
     def get_relay_status(self) -> dict[str, Any]:
         """GET /api/v1/status: version, api_version, active_downloads, max_streams (no scopes)."""
         return self._json(self._http().get("/api/v1/status", headers=self._headers()))
