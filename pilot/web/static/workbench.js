@@ -76,15 +76,47 @@
     btn.addEventListener("click", async () => {
       const orderId = btn.dataset.orderId;
       const action = btn.dataset.action;
+      const confirmText = btn.dataset.confirmText || "";
+      if (confirmText && !window.confirm(confirmText)) return;
       const toast = document.getElementById("rp-detail-toast");
       try {
-        await postJson("/api/orders/" + encodeURIComponent(orderId) + "/action", { action });
+        await postJson("/api/orders/" + encodeURIComponent(orderId) + "/action", {
+          action,
+          confirm: confirmText !== "",
+        });
         window.location.reload();
       } catch (err) {
         showToast(toast, err.message, true);
       }
     });
   });
+
+  document.querySelectorAll(".rp-start-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const toast = document.getElementById("rp-detail-toast");
+      btn.disabled = true;
+      try {
+        await postJson("/api/orders/" + encodeURIComponent(btn.dataset.orderId) + "/start", {});
+        window.location.reload();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(toast, err.message, true);
+      }
+    });
+  });
+
+  // Running stages refresh themselves so the page follows the executor.
+  const running = document.querySelector("[data-rp-running='1']");
+  if (running) {
+    window.setTimeout(() => window.location.reload(), 5000);
+  }
+
+  const confirmInput = document.getElementById("rp-confirm-version");
+  if (confirmInput) {
+    // The version name is typed by hand, not pasted: the point is that the approver reads it.
+    confirmInput.addEventListener("paste", (e) => e.preventDefault());
+    confirmInput.addEventListener("drop", (e) => e.preventDefault());
+  }
 
   document.querySelectorAll(".rp-approve-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -97,9 +129,16 @@
       }
       if (!confirmVal) return;
       const toast = document.getElementById("rp-detail-toast") || document.getElementById("rp-create-toast");
+      const reasonEl = document.getElementById("rp-approve-reason");
+      const reason = reasonEl ? reasonEl.value.trim() : "";
+      if (reasonEl && !reason) {
+        showToast(toast, "自己放行必须填写原因", true);
+        return;
+      }
       try {
         await postJson("/api/orders/" + encodeURIComponent(orderId) + "/approve", {
           confirm_version_name: confirmVal,
+          reason: reason,
         });
         window.location.reload();
       } catch (err) {
@@ -107,6 +146,25 @@
       }
     });
   });
+
+  const twoPersonForm = document.getElementById("rp-two-person-form");
+  if (twoPersonForm) {
+    twoPersonForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const toast = document.getElementById("rp-two-person-toast");
+      const enabled = twoPersonForm.dataset.next === "on";
+      const reasonEl = document.getElementById("rp-two-person-reason");
+      try {
+        await postJson("/api/settings/approval", {
+          two_person_required: enabled,
+          reason: reasonEl ? reasonEl.value.trim() : "",
+        });
+        window.location.reload();
+      } catch (err) {
+        showToast(toast, err.message, true);
+      }
+    });
+  }
 
   document.querySelectorAll(".rp-cred-form").forEach((form) => {
     form.addEventListener("submit", async (e) => {

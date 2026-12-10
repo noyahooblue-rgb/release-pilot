@@ -203,45 +203,89 @@ def approve_and_publish(
     user: UserSession,
     confirm_version_name: str,
     audit: AuditLogger,
+    reason: str = "",
     poll_interval_sec: float = 0.05,
     timeout_sec: float = 30.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> Order:
-    """Approver-only 2nd-confirmed release: calls seal(publish=True) and polls publish job."""
+    """Approve, then publish in-process (library / e2e entry point).
+
+    Approval goes through :meth:`OrderStore.approve`, the same single transaction as the
+    /approve route: name confirmation, the two-person switch (opener vs approver, reason when
+    the switch is off), the plan.approval record, and the PENDING_APPROVAL -> PUBLISHING
+    compare-and-set. An order that is already PUBLISHING is refused (InvalidTransitionError),
+    so a second call can never send a second publish; resuming a PUBLISHING order is the
+    executor's job.
+    """
     # RBAC gate: operator is rejected BEFORE any state change or relay call.
     if not AuthManager.can_approve(user.role):
         raise PermissionError("仅审批人或管理员可执行放行操作")
 
     order = store.get_order(order_id)
-    if confirm_version_name.strip() != order.version_name:
-        raise ValueError("二次确认版本号不匹配，放行已拒绝")
-    if order.stage not in {Stage.PENDING_APPROVAL, Stage.PUBLISHING}:
-        raise ValueError(f"expected order in PENDING_APPROVAL or PUBLISHING, got {order.stage.value}")
-
-    ingest_info = order.plan.get("ingest", {})
-    target_path = str(ingest_info.get("target_path", "")).strip()
-    if not target_path:
+    target_path = str(order.plan.get("ingest", {}).get("target_path", "")).strip()
+    if order.stage == Stage.PENDING_APPROVAL and not target_path:
         raise ValueError("发版单缺少已封版目标路径，无法放行")
 
-    if order.stage == Stage.PENDING_APPROVAL:
-        audit.record(
-            "manual_action",
-            actor=user.username,
-            order_id=order_id,
-            target_system="version_relay",
-            action="approve_and_publish",
-            status_code=200,
-            detail={"version_name": order.version_name, "target_path": target_path},
-        )
-        order = store.transition(
-            order_id,
-            Stage.PUBLISHING,
-            actor=user.username,
-            checkpoint="APPROVAL_CONFIRMED",
-            evidence={"approved_by": user.username, "target_path": target_path},
-        )
+    # Raises ValueError (name mismatch / missing reason), SelfApprovalError (PermissionError),
+    # or InvalidTransitionError (not PENDING_APPROVAL, including a repeated call).
+    store.approve(
+        order_id,
+        approver=user.username,
+        confirm_version_name=confirm_version_name,
+        reason=reason,
+    )
+    audit.record(
+        "manual_action",
+        actor=user.username,
+        order_id=order_id,
+        target_system="version_relay",
+        action="approve_and_publish",
+        status_code=200,
+        detail={"version_name": order.version_name, "target_path": target_path},
+    )
 
+    return run_publish_step(
+        store,
+        order_id,
+        relay_client,
+        actor=user.username,
+        poll_interval_sec=poll_interval_sec,
+        timeout_sec=timeout_sec,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+
+
+def run_publish_step(
+    store: OrderStore,
+    order_id: str,
+    relay_client: VersionRelayClient,
+    *,
+    actor: str,
+    poll_interval_sec: float = 0.05,
+    timeout_sec: float = 30.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> Order:
+    """PUBLISHING stage body (RB3): run by the executor after a person approved.
+
+    It never decides approval itself: the order must already be in PUBLISHING, which only the
+    /approve route (role + name confirmation + second person) or approve_and_publish reaches.
+    A persisted job id is polled, never re-requested.
+    """
+    order = store.get_order(order_id)
+    if order.stage != Stage.PUBLISHING:
+        raise ValueError(f"expected order in PUBLISHING, got {order.stage.value}")
+    target_path = str(order.plan.get("ingest", {}).get("target_path", "")).strip()
+    if not target_path:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="MISSING_SEALED_PATH",
+            reason_message="发版单缺少已封版目标路径，无法发布",
+            actor=actor,
+            evidence={"stage": Stage.PUBLISHING.value},
+        )
     job_id = order.external_ref.strip()
     if not job_id:
         try:
@@ -251,7 +295,7 @@ def approve_and_publish(
                 order_id,
                 reason_code="RELAY_AUTH_FAILED",
                 reason_message=str(exc),
-                actor=user.username,
+                actor=actor,
                 evidence={"status_code": 401, "code": exc.code},
             )
         except RelayForbiddenError as exc:
@@ -259,7 +303,7 @@ def approve_and_publish(
                 order_id,
                 reason_code="RELAY_FORBIDDEN",
                 reason_message=str(exc),
-                actor=user.username,
+                actor=actor,
                 evidence={"status_code": 403, "code": exc.code},
             )
         except VersionRelayError as exc:
@@ -267,7 +311,7 @@ def approve_and_publish(
                 order_id,
                 reason_code=exc.code or "PUBLISH_TRIGGER_FAILED",
                 reason_message=str(exc),
-                actor=user.username,
+                actor=actor,
                 evidence={"status_code": exc.status_code, "code": exc.code},
             )
 
@@ -277,13 +321,13 @@ def approve_and_publish(
                 order_id,
                 reason_code="PUBLISH_TRIGGER_FAILED",
                 reason_message="中转站未返回发布任务号",
-                actor=user.username,
+                actor=actor,
                 evidence={"target_path": target_path},
             )
         order = store.update_checkpoint(
             order_id,
             checkpoint="PUBLISH_TRIGGERED",
-            actor=user.username,
+            actor=actor,
             external_ref=job_id,
             evidence={"job_id": job_id, "target_path": target_path},
         )
@@ -297,7 +341,7 @@ def approve_and_publish(
                 order_id,
                 reason_code="PUBLISH_POLL_FAILED",
                 reason_message=str(exc),
-                actor=user.username,
+                actor=actor,
                 evidence={"job_id": job_id},
             )
 
@@ -306,13 +350,13 @@ def approve_and_publish(
             return store.transition(
                 order_id,
                 Stage.PUBLISHED,
-                actor=user.username,
+                actor=actor,
                 checkpoint="PUBLISHED",
                 external_ref=job_id,
                 evidence={
                     "job_id": job_id,
                     "target_path": target_path,
-                    "approved_by": user.username,
+                    "approved_by": str(order.plan.get("approval", {}).get("approved_by", actor)),
                 },
             )
         if state == "needs_action":
@@ -320,7 +364,7 @@ def approve_and_publish(
                 order_id,
                 reason_code=str(job.get("reason_code", "PUBLISH_NEEDS_ACTION")),
                 reason_message=str(job.get("reason_message", "远端发布前检失败，需人工处理")),
-                actor=user.username,
+                actor=actor,
                 evidence={"job_id": job_id, "target_path": target_path, "job": job},
             )
         if monotonic_fn() >= deadline:
@@ -328,7 +372,7 @@ def approve_and_publish(
                 order_id,
                 reason_code="PUBLISH_TIMEOUT",
                 reason_message=f"发布任务 {job_id} 轮询超时，请核对中转站状态",
-                actor=user.username,
+                actor=actor,
                 evidence={"job_id": job_id, "last_state": state},
             )
         sleep_fn(poll_interval_sec)

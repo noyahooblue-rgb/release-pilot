@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
+
+from pilot.core.credential_provider import (
+    CredentialProvider,
+    CredentialUnavailableError,
+    auth_headers,
+)
 
 
 class BuildPlatformError(RuntimeError):
@@ -21,6 +29,13 @@ class BuildDisabledError(BuildPlatformError):
 
 class BuildChecksumError(BuildPlatformError):
     """Raised when downloaded artifact SHA-256 does not match upstream metadata."""
+
+
+class BuildCredentialError(BuildPlatformError):
+    """Credential missing, undecryptable by this account, or refused by the build platform."""
+
+
+DOWNLOAD_CHUNK = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -81,12 +96,65 @@ def normalize_joblist(items: list[str] | str) -> str:
     return "\n".join(cleaned)
 
 
-class BuildPlatformClient:
-    """Client for triggering, polling, fetching logs, and downloading verified artifacts."""
+BUILD_PLATFORM_SYSTEM = "build_platform"
 
-    def __init__(self, *, base_url: str, timeout_sec: float = 15.0) -> None:
+
+class BuildPlatformClient:
+    """Client for triggering, polling, fetching logs, and downloading verified artifacts.
+
+    RB3: credentials come from a CredentialProvider, asked right before every request (never
+    stored on the client, never logged). One keep-alive httpx.Client is shared by all calls.
+    ``base_url`` may be omitted when the credential carries the endpoint.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        timeout_sec: float = 15.0,
+        credentials: CredentialProvider | None = None,
+        system: str = BUILD_PLATFORM_SYSTEM,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_sec = timeout_sec
+        self._credentials = credentials
+        self._system = system
+        self._client: httpx.Client | None = None
+        self._lock = threading.Lock()
+
+    def _resolve(self) -> tuple[str, dict[str, str]]:
+        headers: dict[str, str] = {}
+        base = self._base_url
+        if self._credentials is not None:
+            try:
+                cred = self._credentials.get(self._system)
+            except CredentialUnavailableError as exc:
+                raise BuildCredentialError(str(exc)) from exc
+            headers = auth_headers(cred)
+            if not base:
+                base = cred.endpoint.rstrip("/")
+        if not base:
+            raise BuildPlatformError("构建平台地址未配置（凭据里的 endpoint 为空）")
+        return base, headers
+
+    def _http(self) -> httpx.Client:
+        with self._lock:
+            if self._client is None:
+                self._client = httpx.Client(trust_env=False, timeout=self._timeout_sec)
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        base, headers = self._resolve()
+        try:
+            return self._http().request(method, base + path, headers=headers, **kwargs)
+        except httpx.HTTPError as exc:
+            raise BuildPlatformError(f"构建平台请求失败：{type(exc).__name__}") from exc
 
     def trigger_build(
         self,
@@ -106,8 +174,9 @@ class BuildPlatformClient:
             label_config.field_type: build_type.strip(),
             label_config.field_joblist: joblist_text,
         }
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.post("/build/trigger", data=form_data)
+        resp = self._request("POST", "/build/trigger", data=form_data)
+        if resp.status_code in (401, 403):
+            raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
         if resp.status_code == 409:
             raise BuildDisabledError("构建平台当前禁止执行构建（执行按钮不可用）")
         if resp.status_code >= 400:
@@ -116,16 +185,18 @@ class BuildPlatformClient:
         return result
 
     def get_build_status(self, build_id: str) -> dict[str, Any]:
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.get(f"/build/{build_id}")
+        resp = self._request("GET", f"/build/{build_id}")
+        if resp.status_code in (401, 403):
+            raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"查询构建状态失败（HTTP {resp.status_code}）")
         result: dict[str, Any] = resp.json()
         return result
 
     def get_build_log(self, build_id: str) -> str:
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.get(f"/build/{build_id}/log")
+        resp = self._request("GET", f"/build/{build_id}/log")
+        if resp.status_code in (401, 403):
+            raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"获取构建日志失败（HTTP {resp.status_code}）")
         return resp.text
@@ -137,17 +208,36 @@ class BuildPlatformClient:
         dest_path: Path,
         expected_sha256: str | None = None,
     ) -> str:
-        with httpx.Client(trust_env=False, base_url=self._base_url, timeout=self._timeout_sec) as client:
-            resp = client.get(f"/build/{build_id}/artifact")
-        if resp.status_code >= 400:
-            raise BuildPlatformError(f"下载构建产物失败（HTTP {resp.status_code}）")
-        raw = resp.content
-        actual_sha = hashlib.sha256(raw).hexdigest()
-        header_sha = resp.headers.get("X-Artifact-Sha256", "").strip()
-        if expected_sha256 and actual_sha != expected_sha256.strip():
-            raise BuildChecksumError("下载产物 SHA-256 与构建状态声明不一致")
-        if header_sha and actual_sha != header_sha:
-            raise BuildChecksumError("下载产物 SHA-256 与响应头不一致")
+        """Stream the artifact to a temp file, hashing as it goes; rename only when verified."""
+        base, headers = self._resolve()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(raw)
+        tmp = dest_path.with_name(dest_path.name + ".part")
+        digest = hashlib.sha256()
+        try:
+            with self._http().stream("GET", f"{base}/build/{build_id}/artifact", headers=headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
+                if resp.status_code >= 400:
+                    raise BuildPlatformError(f"下载构建产物失败（HTTP {resp.status_code}）")
+                header_sha = resp.headers.get("X-Artifact-Sha256", "").strip()
+                with tmp.open("wb") as fh:
+                    for chunk in resp.iter_bytes(DOWNLOAD_CHUNK):
+                        digest.update(chunk)
+                        fh.write(chunk)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+        except httpx.HTTPError as exc:
+            tmp.unlink(missing_ok=True)
+            raise BuildPlatformError(f"下载构建产物失败：{type(exc).__name__}") from exc
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        actual_sha = digest.hexdigest()
+        if (expected_sha256 and actual_sha != expected_sha256.strip()) or (
+            header_sha and actual_sha != header_sha
+        ):
+            tmp.unlink(missing_ok=True)
+            which = "构建状态声明" if expected_sha256 and actual_sha != expected_sha256.strip() else "响应头"
+            raise BuildChecksumError(f"下载产物 SHA-256 与{which}不一致")
+        os.replace(tmp, dest_path)
         return actual_sha

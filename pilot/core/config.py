@@ -33,6 +33,9 @@ class PilotConfig:
     llm_enabled: bool = False
     llm_endpoint: str = ""
     llm_max_log_chars: int = 8000
+    # RB3 executor: bounded worker pool; each order runs at most one step at a time.
+    executor_workers: int = 4
+    executor_lease_sec: int = 300
 
     @property
     def db_path(self) -> Path:
@@ -45,6 +48,14 @@ class PilotConfig:
     @property
     def work_dir(self) -> Path:
         return self.data_dir / "work"
+
+    def site_file(self, name: str, demo_default: Path) -> Path:
+        """A site YAML (selectors, build labels, package template): site_config_dir first."""
+        if self.site_config_dir is not None:
+            candidate = self.site_config_dir / name
+            if candidate.is_file():
+                return candidate
+        return demo_default
 
     def timeout_for(self, stage_name: str) -> int:
         return int(self.step_timeouts.get(stage_name, 600))
@@ -69,4 +80,6 @@ class PilotConfig:
             llm_enabled=bool(raw.get("llm_enabled", False)),
             llm_endpoint=str(raw.get("llm_endpoint", "")),
             llm_max_log_chars=int(raw.get("llm_max_log_chars", 8000)),
+            executor_workers=min(16, max(1, int(raw.get("executor_workers", 4)))),
+            executor_lease_sec=max(30, int(raw.get("executor_lease_sec", 300))),
         )

@@ -9,6 +9,13 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     version_name TEXT NOT NULL,
@@ -139,6 +146,12 @@ class Database:
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sessions)")}
             if "csrf_hash" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN csrf_hash TEXT NOT NULL DEFAULT ''")
+            # RB3: execution lease (one running step per order, across processes and restarts).
+            ocols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(orders)")}
+            if "lease_owner" not in ocols:
+                conn.execute("ALTER TABLE orders ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''")
+            if "lease_until" not in ocols:
+                conn.execute("ALTER TABLE orders ADD COLUMN lease_until TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 
