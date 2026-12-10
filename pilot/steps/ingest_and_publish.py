@@ -285,44 +285,47 @@ def approve_and_publish(
     user: UserSession,
     confirm_version_name: str,
     audit: AuditLogger,
+    reason: str = "",
     poll_interval_sec: float = 0.05,
     timeout_sec: float = 30.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> Order:
-    """Approver-only 2nd-confirmed release: calls seal(publish=True) and polls publish job."""
+    """Approve, then publish in-process (library / e2e entry point).
+
+    Approval goes through :meth:`OrderStore.approve`, the same single transaction as the
+    /approve route: name confirmation, the two-person switch (opener vs approver, reason when
+    the switch is off), the plan.approval record, and the PENDING_APPROVAL -> PUBLISHING
+    compare-and-set. An order that is already PUBLISHING is refused (InvalidTransitionError),
+    so a second call can never send a second publish; resuming a PUBLISHING order is the
+    executor's job.
+    """
     # RBAC gate: operator is rejected BEFORE any state change or relay call.
     if not AuthManager.can_approve(user.role):
         raise PermissionError("仅审批人或管理员可执行放行操作")
 
     order = store.get_order(order_id)
-    if confirm_version_name.strip() != order.version_name:
-        raise ValueError("二次确认版本号不匹配，放行已拒绝")
-    if order.stage not in {Stage.PENDING_APPROVAL, Stage.PUBLISHING}:
-        raise ValueError(f"expected order in PENDING_APPROVAL or PUBLISHING, got {order.stage.value}")
-
-    ingest_info = order.plan.get("ingest", {})
-    target_path = str(ingest_info.get("target_path", "")).strip()
-    if not target_path:
+    target_path = str(order.plan.get("ingest", {}).get("target_path", "")).strip()
+    if order.stage == Stage.PENDING_APPROVAL and not target_path:
         raise ValueError("发版单缺少已封版目标路径，无法放行")
 
-    if order.stage == Stage.PENDING_APPROVAL:
-        audit.record(
-            "manual_action",
-            actor=user.username,
-            order_id=order_id,
-            target_system="version_relay",
-            action="approve_and_publish",
-            status_code=200,
-            detail={"version_name": order.version_name, "target_path": target_path},
-        )
-        order = store.transition(
-            order_id,
-            Stage.PUBLISHING,
-            actor=user.username,
-            checkpoint="APPROVAL_CONFIRMED",
-            evidence={"approved_by": user.username, "target_path": target_path},
-        )
+    # Raises ValueError (name mismatch / missing reason), SelfApprovalError (PermissionError),
+    # or InvalidTransitionError (not PENDING_APPROVAL, including a repeated call).
+    store.approve(
+        order_id,
+        approver=user.username,
+        confirm_version_name=confirm_version_name,
+        reason=reason,
+    )
+    audit.record(
+        "manual_action",
+        actor=user.username,
+        order_id=order_id,
+        target_system="version_relay",
+        action="approve_and_publish",
+        status_code=200,
+        detail={"version_name": order.version_name, "target_path": target_path},
+    )
 
     return run_publish_step(
         store,
