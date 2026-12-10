@@ -29,6 +29,7 @@ from pilot.adapters.version_relay import (
     RelayNotFoundError,
     VersionRelayClient,
 )
+from pilot.steps.package_release import windows_unsafe_segment
 
 _COPY_CHUNK = 4 * 1024 * 1024
 _FALLBACK_404 = frozenset({"handoff_not_found"})
@@ -57,7 +58,7 @@ class HandoffSender:
         """
         handoff_rel = f"{client_ref}/{int(attempt_no)}/{rel.strip('/')}"
         parts = [p for p in handoff_rel.replace("\\", "/").split("/") if p]
-        if not parts or any(p in (".", "..") or ":" in p for p in parts):
+        if not parts or any(p in (".", "..") or ":" in p or windows_unsafe_segment(p) for p in parts):
             raise HandoffPathError(f"交接路径不合法：{handoff_rel}")
         root = self.root.resolve()
         dest = root.joinpath(*parts)
