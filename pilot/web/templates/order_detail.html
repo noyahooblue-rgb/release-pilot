@@ -76,11 +76,22 @@
     {% if can_approve and order.stage.value == "PENDING_APPROVAL" %}
       <section class="card" id="rp-approval-card">
         <h3>审批放行（二次确认）</h3>
+        {% set self_approval = (not two_person_required) and session and session.username == order.created_by %}
         <div class="alert alert-warn">
-          请核对版本内容与校验和（开单人 {{ order.created_by }} 不能自己放行）。输入完整版本号 <strong>{{ order.version_name }}</strong> 后点击“放行发布”。
+          {% if two_person_required %}
+            请核对版本内容与校验和（双人放行已开启：开单人 {{ order.created_by }} 不能自己放行）。
+          {% elif self_approval %}
+            双人放行已由管理员关闭：你是开单人，自己放行须手输版本号并填写原因，两者都会写入审计。
+          {% else %}
+            请核对版本内容与校验和（双人放行已关闭）。
+          {% endif %}
+          输入完整版本号 <strong>{{ order.version_name }}</strong> 后点击“放行发布”。
         </div>
         <div class="form-inline">
-          <input id="rp-confirm-version" class="input" type="text" placeholder="输入完整版本号二次确认">
+          <input id="rp-confirm-version" class="input" type="text" placeholder="手输完整版本号二次确认" autocomplete="off">
+          {% if self_approval %}
+            <input id="rp-approve-reason" class="input" type="text" maxlength="500" placeholder="自己放行的原因（必填）">
+          {% endif %}
           <button class="btn rp-approve-btn" data-order-id="{{ order.id }}" data-version-name="{{ order.version_name }}" type="button">放行发布</button>
         </div>
       </section>
