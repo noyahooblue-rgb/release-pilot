@@ -105,7 +105,7 @@ def test_fake_code_repo_fault_injections() -> None:
 def test_fake_build_platform_fault_injections() -> None:
     client = TestClient(create_build_app())
     base_form = {
-        "label_version": "DEMO-G-APP_V01.1Y_B44.10",
+        "label_version": "DEMO-ABC-V1.2.3-20260101",
         "label_batch": "B44",
         "label_region": "DEMO-R1",
         "label_type": "正式版本",
@@ -174,7 +174,7 @@ def test_fake_version_relay_contract_and_d1_semantics() -> None:
     client = TestClient(app)
     hdr = {"Authorization": "Bearer demo-relay-full-token"}
     ro_hdr = {"Authorization": "Bearer demo-relay-read-only"}
-    target = "DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-G-APP_V01.1Y_B44.10"
+    target = "DEMO-PROJ/DEMO-BATCH/正式版本/DEMO-ABC-V1.2.3-20260101"
     payload = b"DEMO-JAR-BYTES-0123456789"
     sha = hashlib.sha256(payload).hexdigest()
 
