@@ -27,7 +27,7 @@ def test_session_tokens_carry_the_fixed_prefix_and_are_not_registered(tmp_path: 
     for _ in range(25):
         result = auth.authenticate(username="dev-a", password="demo-pass-123")
         assert result is not None
-        tokens.append(result[0])
+        tokens.append(result.session_token)
     assert all(t.startswith(SESSION_TOKEN_PREFIX) for t in tokens)
     assert redactor.secret_count == base  # 25 logins registered nothing
     for t in tokens:

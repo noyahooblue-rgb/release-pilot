@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from pilot.adapters.code_repo import (
@@ -22,6 +23,7 @@ def run_check_materials(
     actor: str = "system",
     audit: AuditLogger | None = None,
     sql_dir: str = "sql",
+    max_workers: int = 4,
 ) -> Order:
     """Execute CHECK_MATERIALS stage and transition to BUILD or NEEDS_ACTION."""
     order = store.get_order(order_id)
@@ -56,59 +58,13 @@ def run_check_materials(
                     detail=scope_warning,
                 )
 
-        for entry in entries:
-            module = str(entry["module"])
-            repo = str(entry["repo"])
-            branch = str(entry["branch"])
-            commit = str(entry["commit"])
-            manual_path = str(entry["manual_path"])
-            sql_flag = bool(entry.get("sql_flag", False))
-
-            if not client.repo_exists(repo):
-                issues.append({"module": module, "repo": repo, "code": "REPO_NOT_FOUND"})
-                continue
-
-            if not client.branch_exists(repo, branch):
-                issues.append(
-                    {"module": module, "repo": repo, "branch": branch, "code": "BRANCH_NOT_FOUND"}
-                )
-
-            commit_info = client.get_commit(repo, commit)
-            if commit_info is None:
-                issues.append(
-                    {"module": module, "repo": repo, "commit": commit, "code": "COMMIT_NOT_FOUND"}
-                )
-            elif str(commit_info.get("branch", "")) and str(commit_info.get("branch", "")) != branch:
-                issues.append(
-                    {
-                        "module": module,
-                        "repo": repo,
-                        "expected_branch": branch,
-                        "actual_branch": str(commit_info.get("branch", "")),
-                        "commit": commit,
-                        "code": "COMMIT_BRANCH_MISMATCH",
-                    }
-                )
-
-            if not client.file_exists(repo, manual_path):
-                issues.append(
-                    {
-                        "module": module,
-                        "repo": repo,
-                        "manual_path": manual_path,
-                        "code": "MANUAL_NOT_FOUND",
-                    }
-                )
-
-            if sql_flag and not client.dir_non_empty(repo, sql_dir):
-                issues.append(
-                    {
-                        "module": module,
-                        "repo": repo,
-                        "sql_dir": sql_dir,
-                        "code": "SQL_DIR_EMPTY_OR_MISSING",
-                    }
-                )
+        # RP-O4: entries are checked concurrently (read-only GETs over one keep-alive client);
+        # issues are reported in plan order, and the first error in plan order wins.
+        workers = max(1, min(max_workers, len(entries)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rp-material") as pool:
+            futures = [pool.submit(_check_entry, client, entry, sql_dir) for entry in entries]
+            for fut in futures:
+                issues.extend(fut.result())
 
     except RepoAuthError as exc:
         return store.fail_to_needs_action(
@@ -170,3 +126,61 @@ def run_check_materials(
             "warnings": warnings,
         },
     )
+
+
+def _check_entry(client: CodeRepoClient, entry: dict[str, Any], sql_dir: str) -> list[dict[str, Any]]:
+    """All read-only checks of one plan entry; returns its issues (empty = fine)."""
+    issues: list[dict[str, Any]] = []
+    module = str(entry["module"])
+    repo = str(entry["repo"])
+    branch = str(entry["branch"])
+    commit = str(entry["commit"])
+    manual_path = str(entry["manual_path"])
+    sql_flag = bool(entry.get("sql_flag", False))
+
+    if not client.repo_exists(repo):
+        issues.append({"module": module, "repo": repo, "code": "REPO_NOT_FOUND"})
+        return issues
+
+    if not client.branch_exists(repo, branch):
+        issues.append(
+            {"module": module, "repo": repo, "branch": branch, "code": "BRANCH_NOT_FOUND"}
+        )
+
+    commit_info = client.get_commit(repo, commit)
+    if commit_info is None:
+        issues.append(
+            {"module": module, "repo": repo, "commit": commit, "code": "COMMIT_NOT_FOUND"}
+        )
+    elif str(commit_info.get("branch", "")) and str(commit_info.get("branch", "")) != branch:
+        issues.append(
+            {
+                "module": module,
+                "repo": repo,
+                "expected_branch": branch,
+                "actual_branch": str(commit_info.get("branch", "")),
+                "commit": commit,
+                "code": "COMMIT_BRANCH_MISMATCH",
+            }
+        )
+
+    if not client.file_exists(repo, manual_path):
+        issues.append(
+            {
+                "module": module,
+                "repo": repo,
+                "manual_path": manual_path,
+                "code": "MANUAL_NOT_FOUND",
+            }
+        )
+
+    if sql_flag and not client.dir_non_empty(repo, sql_dir):
+        issues.append(
+            {
+                "module": module,
+                "repo": repo,
+                "sql_dir": sql_dir,
+                "code": "SQL_DIR_EMPTY_OR_MISSING",
+            }
+        )
+    return issues

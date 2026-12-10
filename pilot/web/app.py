@@ -9,26 +9,42 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from pilot.core.audit import AuditLogger
-from pilot.core.auth import AuthManager, UserSession
+from pilot.core.auth import LOGIN_LOCK_MINUTES, AuthManager, LoginLockedError, UserSession
 from pilot.core.config import PilotConfig
+from pilot.core.credential_provider import VaultCredentialProvider
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
+from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
+from pilot.core.pipeline import PipelineRunner
 from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
 from pilot.core.state_machine import (
     DuplicateActiveOrderError,
     InvalidTransitionError,
     OrderNotFoundError,
     OrderStore,
+    SelfApprovalError,
     Stage,
 )
 
 SESSION_COOKIE_NAME = "rp_session"
+#: Readable by the page's own script (not HttpOnly); sent back in CSRF_HEADER_NAME on every write.
+CSRF_COOKIE_NAME = "rp_csrf"
+CSRF_HEADER_NAME = "X-CSRF-Token"
+
+#: The only routes reachable without a session. Everything else, including routes added later,
+#: needs one: the check sits in front of the router, not in each handler.
+PUBLIC_ROUTES = frozenset({("GET", "/health"), ("HEAD", "/health"), ("GET", "/"), ("POST", "/api/login")})
+PUBLIC_PREFIXES = ("/static/",)
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+LOGIN_FAILED_DETAIL = "用户名或密码错误"
+LOGIN_LOCKED_DETAIL = f"登录失败次数过多，请 {LOGIN_LOCK_MINUTES} 分钟后再试"
 WEB_DIR = Path(__file__).resolve().parent
 
 STAGE_LABELS: dict[str, str] = {
@@ -77,10 +93,17 @@ class CreateOrderRequest(BaseModel):
 
 class ApproveOrderRequest(BaseModel):
     confirm_version_name: str
+    reason: str = ""
+
+
+class ApprovalSettingRequest(BaseModel):
+    two_person_required: bool
+    reason: str = ""
 
 
 class ManualActionRequest(BaseModel):
     action: str
+    confirm: bool = False
 
 
 class SetCredentialRequest(BaseModel):
@@ -108,10 +131,36 @@ class PilotServices:
         )
         self.orders = OrderStore(self.db, self.config, self.redactor, self.audit)
         self.initial_admin_password = self.auth.ensure_initial_admin()
+        # RB3: steps run in the executor; adapters get credentials only via the provider.
+        self.credential_provider = VaultCredentialProvider(self.credentials)
+        self.pipeline = PipelineRunner(
+            config=self.config,
+            store=self.orders,
+            credentials=self.credential_provider,
+            redactor=self.redactor,
+            audit=self.audit,
+        )
+        self.executor = StepExecutor(
+            self.orders,
+            self.pipeline,
+            workers=self.config.executor_workers,
+            lease_sec=self.config.executor_lease_sec,
+        )
 
         # Attach R4 redacting filter to root pilot logger.
         pilot_logger = logging.getLogger("pilot")
         pilot_logger.addFilter(RedactingLogFilter(self.redactor))
+
+    def start_background(self) -> None:
+        """Startup recovery: void this host's stale leases, re-check interrupted orders, queue them."""
+        self.orders.clear_all_leases(owner_prefix=host_owner_prefix())
+        self.orders.resume_incomplete_orders(self.pipeline)
+        self.executor.submit_runnable()
+
+    def shutdown(self) -> None:
+        self.executor.shutdown(wait=False)
+        self.pipeline.close()
+        self.db.close()
 
 
 def _is_same_origin(header_url: str, request: Request) -> bool:
@@ -144,6 +193,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     services = PilotServices(cfg)
     app = FastAPI(title="ReleasePilot", version="0.1.0")
     app.state.services = services
+    app.router.on_shutdown.append(services.shutdown)
+    services.start_background()
 
     templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
     static_dir = WEB_DIR / "static"
@@ -151,8 +202,11 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     @app.middleware("http")
-    async def same_origin_write_guard(request: Request, call_next: Any) -> Response:
-        if request.method.upper() in {"POST", "PUT", "PATCH"}:
+    async def access_guard(request: Request, call_next: Any) -> Response:
+        method = request.method.upper()
+        path = request.url.path
+        # 1) Same-origin check on writes (second line behind the CSRF token).
+        if method in UNSAFE_METHODS:
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
             if origin and not _is_same_origin(origin, request):
@@ -165,7 +219,23 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                     status_code=403,
                     content={"detail": "跨站请求已拒绝（Referer 不匹配）"},
                 )
-        resp: Response = await call_next(request)
+        # 2) Session on everything but the public routes.
+        if (method, path) in PUBLIC_ROUTES or (
+            method in ("GET", "HEAD") and path.startswith(PUBLIC_PREFIXES)
+        ):
+            request.state.session = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+            resp: Response = await call_next(request)
+            return resp
+        sess = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+        if sess is None:
+            if path.startswith("/api/"):
+                return JSONResponse(status_code=401, content={"detail": "请先登录"})
+            return RedirectResponse(url="/", status_code=303)
+        # 3) CSRF token of this very session on every write.
+        if method in UNSAFE_METHODS and not sess.csrf_ok(request.headers.get(CSRF_HEADER_NAME)):
+            return JSONResponse(status_code=403, content={"detail": "缺少或错误的 CSRF 令牌，请刷新页面"})
+        request.state.session = sess
+        resp = await call_next(request)
         return resp
 
     def require_session(rp_session: str | None) -> UserSession:
@@ -186,7 +256,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def home_page(request: Request, rp_session: str | None = Cookie(default=None)) -> HTMLResponse:
         sess = services.auth.get_session(rp_session)
-        orders = services.orders.list_orders(limit=50)
+        # Without a session the page is only the login form: no order data at all.
+        orders = services.orders.list_orders(limit=50) if sess else []
         can_approve = bool(sess and services.auth.can_approve(sess.role))
         can_manage_credentials = bool(sess and services.auth.can_manage_credentials(sess.role))
         summary = {
@@ -207,6 +278,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             can_manage_credentials=can_manage_credentials,
             stage_labels=STAGE_LABELS,
             stage_badge_class=_stage_badge_class,
+            two_person_required=services.orders.two_person_required(),
         )
         return HTMLResponse(content=html)
 
@@ -260,26 +332,42 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             system_labels=SYSTEM_LABELS,
             creds_by_sys=creds_by_sys,
             audit_events=audit_events,
+            two_person_required=services.orders.two_person_required(),
+            is_admin=bool(sess and sess.role == "admin"),
         )
         return HTMLResponse(content=html)
 
     @app.post("/api/login")
-    def api_login(body: LoginRequest, response: Response) -> dict[str, Any]:
-        result = services.auth.authenticate(username=body.username, password=body.password)
+    def api_login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        source = request.client.host if request.client else ""
+        try:
+            result = services.auth.authenticate(
+                username=body.username, password=body.password, source=source
+            )
+        except LoginLockedError as exc:
+            raise HTTPException(status_code=429, detail=LOGIN_LOCKED_DETAIL) from exc
         if result is None:
-            raise HTTPException(status_code=401, detail="用户名或密码错误")
-        token, sess = result
+            raise HTTPException(status_code=401, detail=LOGIN_FAILED_DETAIL)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
-            value=token,
+            value=result.session_token,
             httponly=True,
-            samesite="lax",
+            samesite="strict",
         )
-        return {"username": sess.username, "role": sess.role}
+        response.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=result.csrf_token,
+            httponly=False,
+            samesite="strict",
+        )
+        sess = result.session
+        return {"username": sess.username, "role": sess.role, "csrf_token": result.csrf_token}
 
     @app.post("/api/logout")
-    def api_logout(response: Response) -> dict[str, str]:
+    def api_logout(response: Response, rp_session: str | None = Cookie(default=None)) -> dict[str, str]:
+        services.auth.logout(rp_session)
         response.delete_cookie(key=SESSION_COOKIE_NAME)
+        response.delete_cookie(key=CSRF_COOKIE_NAME)
         return {"status": "logged_out"}
 
     @app.get("/api/me")
@@ -338,12 +426,32 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         try:
             order = services.orders.manual_action(
-                order_id, action=body.action, actor=sess.username
+                order_id, action=body.action, actor=sess.username, confirm=body.confirm
             )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
         except (InvalidTransitionError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if order.stage in RUNNABLE_STAGES:
+            services.executor.submit(order_id, actor=sess.username)
+        return asdict(order)
+
+    @app.post("/api/orders/{order_id}/start", status_code=202)
+    def api_start_order(
+        order_id: str,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """DRAFT -> COLLECT_PLAN, then the executor runs the steps up to PENDING_APPROVAL."""
+        sess = require_session(rp_session)
+        try:
+            order = services.orders.transition(
+                order_id, Stage.COLLECT_PLAN, actor=sess.username, checkpoint="STARTED"
+            )
+        except OrderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="发版单不存在") from exc
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail="只有草稿状态的发版单可以开始执行") from exc
+        services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
 
     @app.post("/api/orders/{order_id}/approve")
@@ -364,22 +472,56 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             )
             raise HTTPException(status_code=403, detail="当前角色无放行权限")
         try:
-            cur = services.orders.get_order(order_id)
+            updated = services.orders.approve(
+                order_id,
+                approver=sess.username,
+                confirm_version_name=body.confirm_version_name,
+                reason=body.reason,
+            )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
-        if body.confirm_version_name.strip() != cur.version_name:
-            raise HTTPException(status_code=400, detail="确认版本号与当前发版单不一致")
-        try:
-            updated = services.orders.transition(
-                order_id,
-                Stage.PUBLISHING,
+        except SelfApprovalError as exc:
+            services.audit.record(
+                "manual_action",
                 actor=sess.username,
-                checkpoint="APPROVED",
-                evidence={"approved_by": sess.username},
+                order_id=order_id,
+                action="approve_denied",
+                status_code=403,
+                detail={"reason": "self_approval"},
             )
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except InvalidTransitionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        services.executor.submit(order_id, actor=sess.username)
         return asdict(updated)
+
+    @app.get("/api/settings/approval")
+    def api_get_approval_setting(rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:
+        require_session(rp_session)
+        return {"two_person_required": services.orders.two_person_required()}
+
+    @app.post("/api/settings/approval")
+    def api_set_approval_setting(
+        body: ApprovalSettingRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Two-person approval switch: system administrators only, every change audited."""
+        sess = require_session(rp_session)
+        if sess.role != "admin":
+            services.audit.record(
+                "settings_change",
+                actor=sess.username,
+                action="two_person_approval_denied",
+                status_code=403,
+                detail={"role": sess.role},
+            )
+            raise HTTPException(status_code=403, detail="仅系统管理员可切换双人放行")
+        enabled = services.orders.set_two_person_required(
+            body.two_person_required, actor=sess.username, reason=body.reason
+        )
+        return {"two_person_required": enabled}
 
     @app.get("/api/settings/credentials")
     def api_list_credentials(rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:

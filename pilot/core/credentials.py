@@ -6,15 +6,26 @@
 - Allowed systems are strictly limited to the 4 spec systems (R1: zero artifact-repo creds).
 - Never echoes secret values via public metadata methods, and registers all stored secrets
   with SecretRedactor so they can never leak into logs, audit, HTML, or error text.
+- Each entry records the account that wrote it. DPAPI ties the blob to that account, so the
+  service must run under the same dedicated account that ran ``python -m pilot set-credential``;
+  a mismatch is reported by name instead of as an opaque decryption failure.
+- Writes take an exclusive lock file, go to a unique temporary file, are fsynced and renamed
+  over the vault: a crash leaves either the old or the new vault, never half of one.
 """
 
 from __future__ import annotations
 
 import base64
 import ctypes
+import getpass
 import json
 import os
 import sys
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -32,6 +43,23 @@ ALLOWED_CREDENTIAL_SYSTEMS = frozenset(
         "version_relay",
     }
 )
+
+
+#: Application entropy for DPAPI: another program running as the same account cannot decrypt
+#: these blobs with a plain CryptUnprotectData call.
+DPAPI_ENTROPY = b"release-pilot/credential-vault/v1"
+CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+class CredentialAccountMismatchError(RuntimeError):
+    """The entry was written by another account; DPAPI would refuse to decrypt it."""
+
+
+def current_account() -> str:
+    """DOMAIN\\user on Windows, the login name elsewhere."""
+    user = getpass.getuser()
+    domain = os.environ.get("USERDOMAIN", "") if os.name == "nt" else ""
+    return f"{domain}\\{user}" if domain else user
 
 
 @dataclass(frozen=True)
@@ -53,6 +81,7 @@ class CredentialMeta:
     endpoint: str
     username_hint: str
     updated_at: str
+    account: str = ""
 
 
 class CryptoBackend(Protocol):
@@ -66,14 +95,27 @@ class FernetFileBackend:
     def __init__(self, key_path: Path) -> None:
         self._key_path = key_path
         self._key_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._key_path.exists():
-            key = self._key_path.read_bytes().strip()
-        else:
-            key = Fernet.generate_key()
-            self._key_path.write_bytes(key)
-            if os.name != "nt":
-                os.chmod(self._key_path, 0o600)
-        self._fernet = Fernet(key)
+        self._fernet = Fernet(self._load_or_create_key())
+
+    def _load_or_create_key(self) -> bytes:
+        # O_EXCL: exactly one creator wins; the file is private from its first byte (no window
+        # between write and chmod). Losers wait for the winner's content.
+        try:
+            fd = os.open(self._key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            for _ in range(200):
+                key = self._key_path.read_bytes().strip()
+                if key:
+                    return key
+                time.sleep(0.01)
+            raise RuntimeError("credential master key file is empty") from None
+        key = Fernet.generate_key()
+        try:
+            os.write(fd, key)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return key
 
     def encrypt(self, plaintext: bytes) -> bytes:
         return self._fernet.encrypt(plaintext)
@@ -88,19 +130,23 @@ class WindowsDPAPIBackend:
     def encrypt(self, plaintext: bytes) -> bytes:
         if sys.platform != "win32":  # pragma: no cover
             raise RuntimeError("DPAPI is only available on Windows")
-        return _dpapi_protect(plaintext)
+        return _dpapi_protect(plaintext, entropy=DPAPI_ENTROPY)
 
     def decrypt(self, ciphertext: bytes) -> bytes:
         if sys.platform != "win32":  # pragma: no cover
             raise RuntimeError("DPAPI is only available on Windows")
-        return _dpapi_unprotect(ciphertext)
+        try:
+            return _dpapi_unprotect(ciphertext, entropy=DPAPI_ENTROPY)
+        except OSError:
+            # Written before RB2b without entropy; re-encrypted with it on the next write.
+            return _dpapi_unprotect(ciphertext, entropy=None)
 
 
 class _DataBlob(ctypes.Structure):
     _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _dpapi_protect(data: bytes) -> bytes:  # pragma: no cover - exercised on Windows CI
+def _dpapi_protect(data: bytes, *, entropy: bytes | None) -> bytes:  # pragma: no cover - Windows CI
     if sys.platform != "win32":
         raise RuntimeError("DPAPI requires Windows")
     windll = ctypes.windll
@@ -110,8 +156,16 @@ def _dpapi_protect(data: bytes) -> bytes:  # pragma: no cover - exercised on Win
     buf = ctypes.create_string_buffer(data, len(data))
     blob_in = _DataBlob(len(data), buf)
     blob_out = _DataBlob()
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy)) if entropy else None
+    blob_ent = _DataBlob(len(entropy), ent_buf) if entropy else None
     if not crypt32.CryptProtectData(
-        ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ctypes.byref(blob_in),
+        None,
+        ctypes.byref(blob_ent) if blob_ent is not None else None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
     ):
         raise OSError("DPAPI CryptProtectData failed")
     try:
@@ -120,7 +174,7 @@ def _dpapi_protect(data: bytes) -> bytes:  # pragma: no cover - exercised on Win
         kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
-def _dpapi_unprotect(data: bytes) -> bytes:  # pragma: no cover - exercised on Windows CI
+def _dpapi_unprotect(data: bytes, *, entropy: bytes | None) -> bytes:  # pragma: no cover - Windows CI
     if sys.platform != "win32":
         raise RuntimeError("DPAPI requires Windows")
     windll = ctypes.windll
@@ -130,8 +184,16 @@ def _dpapi_unprotect(data: bytes) -> bytes:  # pragma: no cover - exercised on W
     buf = ctypes.create_string_buffer(data, len(data))
     blob_in = _DataBlob(len(data), buf)
     blob_out = _DataBlob()
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy)) if entropy else None
+    blob_ent = _DataBlob(len(entropy), ent_buf) if entropy else None
     if not crypt32.CryptUnprotectData(
-        ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ctypes.byref(blob_in),
+        None,
+        ctypes.byref(blob_ent) if blob_ent is not None else None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
     ):
         raise OSError("DPAPI CryptUnprotectData failed")
     try:
@@ -168,6 +230,8 @@ class CredentialStore:
         self._dir = store_dir
         self._dir.mkdir(parents=True, exist_ok=True)
         self._vault_path = self._dir / "vault.enc.json"
+        self._lock_path = self._dir / "vault.lock"
+        self._thread_lock = threading.Lock()
         self._redactor = redactor
         self._audit = audit
         self._backend = backend or default_crypto_backend(self._dir)
@@ -185,16 +249,63 @@ class CredentialStore:
                 out[k] = {str(ek): str(ev) for ek, ev in v.items()}
         return out
 
+    @contextmanager
+    def _vault_lock(self) -> Iterator[None]:
+        """Exclusive across threads (lock) and processes (OS file lock) for read-modify-write."""
+        with self._thread_lock, self._lock_path.open("a+b") as fh:
+            if sys.platform == "win32":  # pragma: no cover - Windows CI
+                import msvcrt
+
+                fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def _write_vault(self, data: dict[str, dict[str, str]]) -> None:
-        tmp = self._vault_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        """Unique temp file -> fsync -> rename over the vault (call under _vault_lock)."""
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix="vault.", suffix=".tmp", dir=self._dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.name != "nt":
+                os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, self._vault_path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_name)
+            raise
         if os.name != "nt":
-            os.chmod(tmp, 0o600)
-        tmp.replace(self._vault_path)
+            dir_fd = os.open(self._dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
 
     def _register_existing_secrets(self) -> None:
         for system in ALLOWED_CREDENTIAL_SYSTEMS:
-            cred = self.get_secret(system)
+            try:
+                cred = self.get_secret(system)
+            except CredentialAccountMismatchError:
+                continue  # reported when the adapter actually needs it
             if cred is not None:
                 self._redactor.register_secret(cred.secret)
 
@@ -219,15 +330,18 @@ class CredentialStore:
         ).encode("utf-8")
         token_b64 = base64.b64encode(self._backend.encrypt(payload)).decode("ascii")
         now = utc_now_iso()
+        account = current_account()
 
-        vault = self._read_vault()
-        vault[system] = {
-            "ciphertext": token_b64,
-            "endpoint": endpoint.strip(),
-            "username_hint": _mask_username(username),
-            "updated_at": now,
-        }
-        self._write_vault(vault)
+        with self._vault_lock():
+            vault = self._read_vault()
+            vault[system] = {
+                "ciphertext": token_b64,
+                "endpoint": endpoint.strip(),
+                "username_hint": _mask_username(username),
+                "updated_at": now,
+                "account": account,
+            }
+            self._write_vault(vault)
 
         if self._audit is not None:
             self._audit.record(
@@ -236,7 +350,7 @@ class CredentialStore:
                 target_system=system,
                 action="set_credential",
                 status_code=200,
-                detail={"system": system, "endpoint": endpoint.strip()},
+                detail={"system": system, "endpoint": endpoint.strip(), "account": account},
             )
 
         return CredentialMeta(
@@ -245,6 +359,7 @@ class CredentialStore:
             endpoint=endpoint.strip(),
             username_hint=_mask_username(username),
             updated_at=now,
+            account=account,
         )
 
     def get_secret(self, system: str) -> CredentialPayload | None:
@@ -255,6 +370,13 @@ class CredentialStore:
         entry = vault.get(system)
         if not entry or "ciphertext" not in entry:
             return None
+        owner = entry.get("account", "")
+        me = current_account()
+        if owner and owner.lower() != me.lower():
+            raise CredentialAccountMismatchError(
+                f"{system} 的凭据由账户 {owner} 录入，当前进程账户是 {me}，无法解密。"
+                f"请以服务账户身份运行 python -m pilot set-credential 重新录入。"
+            )
         raw = self._backend.decrypt(base64.b64decode(entry["ciphertext"]))
         decoded = json.loads(raw.decode("utf-8"))
         secret = str(decoded.get("secret", ""))
@@ -279,6 +401,7 @@ class CredentialStore:
                         endpoint=entry.get("endpoint", ""),
                         username_hint=entry.get("username_hint", ""),
                         updated_at=entry.get("updated_at", ""),
+                        account=entry.get("account", ""),
                     )
                 )
             else:

@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 SESSION_TOKEN_PREFIX = "rps_"
+CSRF_TOKEN_PREFIX = "rpc_"
 REDACTED_SECRET = "[REDACTED]"
 REDACTED_PATH = "[服务端路径]"
 
@@ -30,7 +31,9 @@ _UNIX_OS_PATH_RE = re.compile(
 
 #: Session tokens start with this fixed prefix, so one pattern recognises all of them and none
 #: has to be registered (a registry that grows with every login gets slower with every login).
-_SESSION_TOKEN_RE = re.compile(re.escape(SESSION_TOKEN_PREFIX) + r"[A-Za-z0-9_-]{20,}")
+_SESSION_TOKEN_RE = re.compile(
+    "(?:" + re.escape(SESSION_TOKEN_PREFIX) + "|" + re.escape(CSRF_TOKEN_PREFIX) + r")[A-Za-z0-9_-]{20,}"
+)
 
 
 class SecretRedactor:

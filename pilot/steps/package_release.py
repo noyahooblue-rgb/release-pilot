@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import zipfile
 from dataclasses import dataclass
@@ -14,6 +15,9 @@ import yaml
 
 from pilot.adapters.code_repo import CodeRepoClient, CodeRepoError
 from pilot.core.state_machine import Order, OrderStore, Stage
+
+#: One relay path segment: no separators, no dot-segments, no control characters.
+_SEGMENT_RE = re.compile(r"[^/\\\x00-\x1f:*?\"<>|]{1,128}")
 
 
 class PathTraversalError(ValueError):
@@ -232,6 +236,8 @@ def run_package_step(
     work_root: Path,
     code_repo: CodeRepoClient,
     actor: str = "system",
+    relay_project: str = "",
+    batch: str = "",
 ) -> Order:
     """Package verified build artifact + read-only manuals into 3-directory layout with manifest SHA-256."""
     order = store.get_order(order_id)
@@ -260,6 +266,33 @@ def run_package_step(
         )
 
     bucket, matched_prefix = template.resolve_bucket(order.version_name)
+    # RB4 (overall design: project / batch / type layer / sub-version). The project comes from
+    # site config, the batch from the order, the type layer from the template. Without a
+    # project configured the legacy 2-level path is kept (offline demo only).
+    if relay_project.strip():
+        batch_name = (batch or str(order.plan.get("batch", ""))).strip()
+        bad = [
+            n
+            for n, v in (("项目", relay_project.strip()), ("批次", batch_name), ("版本", order.version_name))
+            if not _SEGMENT_RE.fullmatch(v) or v.strip(".") == ""
+        ]
+        if not batch_name or bad:
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="INVALID_TARGET_PATH",
+                reason_message=(
+                    "发版单缺少批次，无法确定中转站目标路径（项目/批次/类型层/版本）"
+                    if not batch_name
+                    else f"中转站目标路径的{'、'.join(bad)}含非法字符"
+                ),
+                actor=actor,
+                evidence={"stage": Stage.PACKAGE.value},
+            )
+        layer_path = f"{relay_project.strip()}/{batch_name}/{bucket}"
+        target_path = f"{layer_path}/{order.version_name}"
+    else:
+        target_path = f"{bucket}/{order.version_name}"
+        layer_path = target_path
     warnings: list[dict[str, Any]] = []
     if not matched_prefix:
         warnings.append(
@@ -347,7 +380,7 @@ def run_package_step(
         "order_id": order.id,
         "version_name": order.version_name,
         "bucket": bucket,
-        "target_path": f"{bucket}/{order.version_name}",
+        "target_path": target_path,
         "manifest_sha256": manifest_sha256,
         "files": files_spec,
         "warnings": warnings,
@@ -361,7 +394,9 @@ def run_package_step(
     updated_plan["package"] = {
         "order_rel_dir": order_rel_dir,
         "bucket": bucket,
-        "target_path": f"{bucket}/{order.version_name}",
+        "target_path": target_path,
+        "layer_path": layer_path,
+        "folder": order.version_name,
         "file_count": len(files_spec),
         "files": files_spec,
         "manifest_sha256": manifest_sha256,
@@ -375,7 +410,7 @@ def run_package_step(
         checkpoint="PACKAGE_READY",
         evidence={
             "bucket": bucket,
-            "target_path": f"{bucket}/{order.version_name}",
+            "target_path": target_path,
             "file_count": len(files_spec),
             "manifest_sha256": manifest_sha256,
             "warnings": warnings,

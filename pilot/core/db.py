@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     version_name TEXT NOT NULL,
@@ -59,7 +67,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     role TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
+    csrf_hash TEXT NOT NULL DEFAULT '',
     FOREIGN KEY(username) REFERENCES users(username)
+);
+
+CREATE TABLE IF NOT EXISTS login_failures (
+    username TEXT NOT NULL,
+    source TEXT NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failed_at TEXT NOT NULL,
+    locked_until TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (username, source)
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -82,46 +100,90 @@ CREATE INDEX IF NOT EXISTS idx_audit_event_type ON audit_events(event_type);
 
 
 class Database:
-    """SQLite WAL connection factory with transactional context manager."""
+    """SQLite WAL store with one persistent connection per thread.
+
+    Opening a connection costs more than most queries it runs, so each thread keeps its own
+    (sqlite3 connections must not be shared between threads). Durability is chosen per
+    transaction: state transitions and anything carrying an ``external_ref`` commit with
+    ``synchronous=FULL`` (a power cut must not lose the build id and re-trigger a build);
+    reads and standalone audit lines use ``NORMAL``.
+    """
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._all_lock = threading.Lock()
+        self._all: list[sqlite3.Connection] = []
         self._init_schema()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        """A new, unshared connection (schema setup, tools). Prefer read()/transaction()."""
+        conn = sqlite3.connect(
+            str(self.db_path), timeout=10.0, isolation_level=None, check_same_thread=False
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _thread_conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self.connect()
+            self._local.conn = conn
+            with self._all_lock:
+                self._all.append(conn)
         return conn
 
     def _init_schema(self) -> None:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            # Databases created before RB2a have a sessions table without the CSRF column.
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sessions)")}
+            if "csrf_hash" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN csrf_hash TEXT NOT NULL DEFAULT ''")
+            # RB3: execution lease (one running step per order, across processes and restarts).
+            ocols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(orders)")}
+            if "lease_owner" not in ocols:
+                conn.execute("ALTER TABLE orders ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''")
+            if "lease_until" not in ocols:
+                conn.execute("ALTER TABLE orders ADD COLUMN lease_until TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self.connect()
+    def transaction(self, durable: bool = True) -> Iterator[sqlite3.Connection]:
+        conn = self._thread_conn()
+        if conn.in_transaction:
+            # With one connection per thread a nested BEGIN cannot work; before RB2b it opened a
+            # second connection and waited on its own lock until busy_timeout.
+            raise RuntimeError("nested transaction on the same thread; pass conn= instead")
+        conn.execute("PRAGMA synchronous=FULL;" if durable else "PRAGMA synchronous=NORMAL;")
         try:
             conn.execute("BEGIN IMMEDIATE;")
             yield conn
             conn.execute("COMMIT;")
-        except Exception:
+        except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK;")
             raise
         finally:
-            conn.close()
+            if durable:
+                conn.execute("PRAGMA synchronous=NORMAL;")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
-        conn = self.connect()
-        try:
-            yield conn
-        finally:
-            conn.close()
+        yield self._thread_conn()
+
+    def close(self) -> None:
+        """Close every connection this object opened (shutdown, tests)."""
+        with self._all_lock:
+            conns, self._all = self._all, []
+        for conn in conns:
+            with suppress(sqlite3.Error):
+                conn.close()
+        self._local = threading.local()
