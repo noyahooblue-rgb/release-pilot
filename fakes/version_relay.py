@@ -349,7 +349,9 @@ def create_version_relay_app() -> FastAPI:
         if ver is None:
             return _err(404, "NOT_FOUND", "版本不存在")
         if body.folders:
-            if target in state.versions:
+            # Judged by depth, as on the real relay: the layer record that _layer_record()
+            # keeps in state.versions must not make every 3-level path look like a version.
+            if target.count("/") != 2:
                 return _err(400, "invalid_folders", "folders 只能配 3 级类型层路径")
             missing = [f for f in body.folders if f"{target}/{f}" not in state.versions]
             if missing:

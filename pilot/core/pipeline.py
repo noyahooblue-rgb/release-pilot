@@ -52,6 +52,7 @@ class PipelineRunner:
         self._lock = threading.Lock()
         self._relay: VersionRelayClient | None = None
         self._relay_endpoint = ""
+        self._step_local = threading.local()
         self._retired_relays: list[VersionRelayClient] = []
         # R8: one ingest-session cap for the whole process, kept across client rebuilds.
         self._relay_semaphore = threading.BoundedSemaphore(
@@ -96,8 +97,13 @@ class PipelineRunner:
             return self._relay
 
     def code_repo_client(self) -> CodeRepoClient:
+        """A fresh client (fresh token) per step; run() closes it when the step ends."""
         cred = self._creds.get("code_repo")
-        return CodeRepoClient(base_url=self._endpoint("code_repo"), token=cred.secret)
+        client = CodeRepoClient(base_url=self._endpoint("code_repo"), token=cred.secret)
+        opened = getattr(self._step_local, "opened", None)
+        if opened is not None:
+            opened.append(client)
+        return client
 
     def asset_client(self) -> AssetPlatformClient:
         cred = self._creds.get("asset_platform")
@@ -125,6 +131,8 @@ class PipelineRunner:
     # ---- StepRunner -----------------------------------------------------------------
 
     def run(self, order: Order, actor: str) -> Order:
+        opened: list[CodeRepoClient] = []
+        self._step_local.opened = opened
         try:
             return self._run(order, actor)
         except CredentialUnavailableError as exc:
@@ -135,6 +143,10 @@ class PipelineRunner:
                 actor="system",
                 evidence={"stage": order.stage.value, "system": exc.system},
             )
+        finally:
+            self._step_local.opened = None
+            for client in opened:
+                client.close()
 
     def _run(self, order: Order, actor: str) -> Order:
         cfg = self._cfg

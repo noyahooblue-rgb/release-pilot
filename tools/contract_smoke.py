@@ -16,6 +16,7 @@ artifact repository). Every check prints one JSON line; the exit code is the fai
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -252,14 +253,21 @@ def tier_stage1(r: Relay, tag: str, handoff_dir: Path | None) -> None:
             v2 = f"{layer}/DEMO-ABC-V1.2.6-{tag}"
             spec = _specs({"a.txt": b"abc"})
             sid = r.post("/api/v1/ingest", {"target_path": v2, "client_ref": ref + "-L", "attempt_no": 1, "files": spec}).json()["session_id"]
-            target = handoff_dir / "outside.txt"
-            target.write_bytes(b"abc")
+            target = handoff_dir / f"{ref}-outside.txt"
             link = handoff_dir / f"{ref}-L" / "a.txt"
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(target)
-            resp = r.post(f"/api/v1/ingest/{sid}/claim", {"file": "a.txt", "handoff_rel": f"{ref}-L/a.txt"})
-            _expect(resp.status_code == 422, f"symlink claim -> {resp.status_code}")
-            return {"code": resp.json().get("code")}
+            try:
+                target.write_bytes(b"abc")
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                resp = r.post(f"/api/v1/ingest/{sid}/claim", {"file": "a.txt", "handoff_rel": f"{ref}-L/a.txt"})
+                _expect(resp.status_code == 422, f"symlink claim -> {resp.status_code}")
+                return {"code": resp.json().get("code")}
+            finally:
+                # Leave nothing behind in the relay's handoff directory.
+                link.unlink(missing_ok=True)
+                target.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    link.parent.rmdir()
 
         _check("ingest.claim_rejects_symlink", claim_rejects_symlink)
 
