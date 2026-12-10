@@ -330,7 +330,7 @@ def create_version_relay_app() -> FastAPI:
         if rel not in sess.specs:
             return _err(404, "file_not_in_manifest", "file not declared")
         parts = [p for p in body.handoff_rel.replace("\\", "/").split("/") if p]
-        if not parts or any(p in (".", "..") for p in parts):
+        if not parts or any(p in (".", "..") or ":" in p for p in parts):
             return _err(400, "invalid_file", "bad handoff_rel")
         cur = Path(state.handoff_dir)
         for i, part in enumerate(parts):
@@ -339,7 +339,8 @@ def create_version_relay_app() -> FastAPI:
                 st = os.lstat(cur)
             except FileNotFoundError:
                 return _err(404, "handoff_not_found", "handoff file not found")
-            if stat.S_ISLNK(st.st_mode):
+            # Links, and on Windows junctions / other reparse points (0x400).
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
                 return _err(422, "handoff_rejected", "link on the handoff path")
             last = i == len(parts) - 1
             if not last and not stat.S_ISDIR(st.st_mode):

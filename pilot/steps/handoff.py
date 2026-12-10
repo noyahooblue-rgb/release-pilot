@@ -50,12 +50,19 @@ class HandoffSender:
         return {"claimed": self.claimed, "disabled": self.disabled, "fallbacks": self.fallbacks[:20]}
 
     def destination(self, client_ref: str, attempt_no: int, rel: str) -> tuple[Path, str]:
+        """Lexical path under the root; no segment may be a link or reparse point.
+
+        Not resolve(): a link inside the root that points elsewhere in the root would pass a
+        resolved containment check and let a write (or the cleanup) land on another order's file.
+        """
         handoff_rel = f"{client_ref}/{int(attempt_no)}/{rel.strip('/')}"
+        parts = [p for p in handoff_rel.replace("\\", "/").split("/") if p]
+        if not parts or any(p in (".", "..") or ":" in p for p in parts):
+            raise HandoffPathError(f"交接路径不合法：{handoff_rel}")
         root = self.root.resolve()
-        dest = (root / handoff_rel).resolve()
-        if root not in dest.parents:
-            raise HandoffPathError(f"交接路径越界：{handoff_rel}")
-        return dest, handoff_rel
+        dest = root.joinpath(*parts)
+        _reject_links(root, parts[:-1])
+        return dest, "/".join(parts)
 
     def send(
         self,
@@ -72,7 +79,27 @@ class HandoffSender:
             return False
         dest, handoff_rel = self.destination(client_ref, attempt_no, rel)
         try:
+            return self._send(relay, session_id=session_id, rel=rel, source=source, dest=dest, handoff_rel=handoff_rel)
+        finally:
+            _prune_empty_dirs(self.root.resolve(), dest.parent)
+
+    def _send(
+        self,
+        relay: VersionRelayClient,
+        *,
+        session_id: str,
+        rel: str,
+        source: Path,
+        dest: Path,
+        handoff_rel: str,
+    ) -> bool:
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # Re-check after mkdir: a link could have been put in place in between.
+            _reject_links(self.root.resolve(), handoff_rel.split("/")[:-1])
             _copy_durable_readonly(source, dest)
+        except HandoffPathError:
+            raise
         except OSError as exc:
             self._fallback(rel, "local_copy_failed", type(exc).__name__)
             _remove(dest)
@@ -127,6 +154,37 @@ def _copy_durable_readonly(source: Path, dest: Path) -> None:
         _remove(dest)
         raise
     os.chmod(dest, stat.S_IREAD)
+
+
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT (junctions, symlinks on NTFS)
+
+
+def _is_link(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def _reject_links(root: Path, dir_parts: list[str]) -> None:
+    """Every existing directory segment below root must be a real directory, not a link."""
+    cur = root
+    for part in dir_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return  # not created yet: nothing below it exists either
+        if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise HandoffPathError(f"交接路径含链接或非目录：{part}")
+
+
+def _prune_empty_dirs(root: Path, start: Path) -> None:
+    """Remove now-empty <client_ref>/<attempt_no>/... directories, never the root itself."""
+    cur = start
+    while cur != root and root in cur.parents:
+        try:
+            cur.rmdir()
+        except OSError:
+            return  # not empty (other files of this attempt) or already gone
+        cur = cur.parent
 
 
 def _remove(path: Path) -> None:
