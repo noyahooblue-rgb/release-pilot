@@ -1,11 +1,17 @@
 (function () {
   "use strict";
 
+  // CSRF token handed out at login (cookie readable by this page only); every write sends it back.
+  function csrfToken() {
+    const m = document.cookie.match(/(?:^|;\s*)rp_csrf=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+
   async function postJson(url, payload) {
     const resp = await fetch(url, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
       body: JSON.stringify(payload || {}),
     });
     const data = await resp.json().catch(() => ({}));

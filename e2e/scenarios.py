@@ -150,7 +150,7 @@ def run_happy_path_to_done(
     ctx.auth.create_user(username=approver, password="ApproverPassword123!", role="approver")
     res = ctx.auth.authenticate(username=approver, password="ApproverPassword123!")
     assert res is not None
-    _, approver_sess = res
+    approver_sess = res.session
 
     order = approve_and_publish(
         ctx.store,

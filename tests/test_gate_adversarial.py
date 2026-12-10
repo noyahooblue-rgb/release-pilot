@@ -120,4 +120,5 @@ def test_ci_runs_on_main_and_kiro_branches() -> None:
     branches = triggers["push"]["branches"]
     assert "main" in branches
     assert "kiro/**" in branches
+    assert "claude/**" in branches
     assert wf["permissions"] == {"contents": "read"}
