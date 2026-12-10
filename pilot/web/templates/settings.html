@@ -27,6 +27,24 @@
 
   <main class="container">
     <section class="card">
+      <h2>双人放行</h2>
+      <p>
+        当前：<span class="badge {% if two_person_required %}badge-ok{% else %}badge-warn{% endif %}">
+          {{ "已开启（开单人不能自己放行）" if two_person_required else "已关闭（开单人可自己放行，须手输版本号并填原因）" }}
+        </span>
+      </p>
+      {% if is_admin %}
+        <div id="rp-two-person-toast" class="toast"></div>
+        <form id="rp-two-person-form" class="form-inline" data-next="{{ 'off' if two_person_required else 'on' }}">
+          <input id="rp-two-person-reason" class="input" type="text" maxlength="500" placeholder="切换原因（写入审计）">
+          <button class="btn btn-sm" type="submit">{{ "关闭双人放行" if two_person_required else "开启双人放行" }}</button>
+        </form>
+      {% else %}
+        <div class="alert alert-warn">仅系统管理员（admin）可切换双人放行，每次切换都记审计。</div>
+      {% endif %}
+    </section>
+
+    <section class="card">
       <h2>外部系统凭据配置（R4 加密存储，绝不回显明文）</h2>
       {% if can_manage_credentials %}
         <div id="rp-cred-toast" class="toast"></div>
