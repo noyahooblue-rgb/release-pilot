@@ -114,3 +114,12 @@ paths:
         "200": { description: "version, api_version, active_downloads, max_streams (no scopes are reported)" }
         "401": { description: Unauthorized }
         "403": { description: Forbidden }
+  /api/v1/ingest/{id}/claim:
+    post:
+      summary: "Same-machine handoff: the relay moves a file from its handoff root into the session (scope: ingest; API 1.1)"
+      responses:
+        "200": { description: Claimed }
+        "400": { description: invalid_file }
+        "404": { description: "session_not_found, file_not_in_manifest or handoff_not_found" }
+        "409": { description: "handoff_disabled (client uses PUT), session_closed or session_superseded" }
+        "422": { description: "handoff_rejected or size_mismatch" }
