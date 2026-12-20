@@ -1,0 +1,7 @@
+# 决定合并规则的文件归仓库所有者本人（7k96q8pq）
+/.github/ @noyahooblue-rgb
+/AGENTS.md @noyahooblue-rgb
+/REVIEW.md @noyahooblue-rgb
+/.github/CODEOWNERS @noyahooblue-rgb
+/pyproject.toml @noyahooblue-rgb
+/tools/gate.py @noyahooblue-rgb
