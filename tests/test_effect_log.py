@@ -335,6 +335,7 @@ def test_a_second_copy_stops_before_touching_the_running_one(tmp_path: Path) -> 
     root = Path(__file__).resolve().parents[1]
     done = subprocess.run(second, cwd=root, capture_output=True, timeout=60, check=False)
     assert done.returncode == 3
+    assert (tmp_path / "instance.lock").read_bytes() == b""  # readable while held
     assert store.get_order(oid).stage == Stage.BUILD
     assert not store.try_lease(oid, owner="other", seconds=300)  # still held by the first
     app.state.services.shutdown()

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import IO
 
 LOCK_NAME = "instance.lock"
+LOCKED_BYTE = 1 << 30
 
 
 class DataDirBusyError(RuntimeError):
@@ -29,7 +30,9 @@ def _lock(handle: IO[bytes]) -> None:
     if sys.platform == "win32":
         import msvcrt
 
-        handle.seek(0)
+        # Windows refuses reads of a locked byte. This one lies past the end of the empty file, so
+        # backups and scans of the data directory can still read it.
+        handle.seek(LOCKED_BYTE)
         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     else:
         import fcntl
