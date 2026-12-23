@@ -82,7 +82,7 @@ def tasks_before(tasks: tuple[HumanTask, ...], step: str) -> set[str]:
 def result_fillers(plan: dict[str, Any]) -> set[str]:
     """People whose own word is part of what is being released: they may not approve it."""
     build, ingest = plan.get("build", {}), plan.get("ingest", {})
-    fillers = {str(build.get("filled_by", ""))}
+    fillers = {str(build.get("filled_by", "")), str(build.get("artifact_by", ""))}
     if not ingest.get("verified", True):
         fillers.add(str(ingest.get("filled_by", "")))
     return fillers - {""}

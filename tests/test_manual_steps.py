@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 import time
 import zipfile
 from collections.abc import Callable
@@ -33,10 +34,10 @@ TASKS = (
 )
 
 
-def a_zip() -> bytes:
+def a_zip(content: bytes = b"demo") -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("lib/demo.jar", b"demo")
+        zf.writestr("lib/demo.jar", content)
     return buf.getvalue()
 
 
@@ -165,8 +166,24 @@ def test_a_formal_version_never_goes_on_unverified(tmp_path: Path) -> None:
 
 
 class FakeRelay:
-    def __init__(self, answer: dict[str, Any] | Exception) -> None:
-        self.answer = answer
+    def __init__(self, answer: dict[str, Any] | Exception, api: str = "") -> None:
+        self.answer, self.api = answer, api
+        self.sealed: list[dict[str, Any]] = []
+
+    def get_relay_status(self) -> dict[str, Any]:
+        if not self.api:
+            raise RelayNotFoundError("x", status_code=404)
+        return {"api_version": self.api}
+
+    def seal(self, **call: Any) -> dict[str, Any]:
+        self.sealed.append(call)
+        return {"job_id": "j1"}
+
+    def get_job_status(self, _job_id: str) -> dict[str, Any]:
+        return {"status": "published"}
+
+    def close(self) -> None:
+        pass
 
     def get_version_status(self, _path: str) -> dict[str, Any]:
         if isinstance(self.answer, Exception):
@@ -211,6 +228,147 @@ def test_no_answer_is_not_taken_for_a_match(answer: Any, outcome: str | None) ->
         return
     with pytest.raises(ValueError, match=outcome):
         relay_has_version(_relay(answer), "a/b/c/d", "0")
+
+
+def test_a_version_the_relay_does_not_have_is_not_an_unreadable_one() -> None:
+    # The real relay answers 200 without "folder" (checked against version-relay main 6029d3f).
+    relay = FakeRelay({"status": "ingested", "manifest_sha256": ""}, api="1.1")
+    with pytest.raises(ValueError, match="还没有这个版本"):
+        relay_has_version(lambda: relay, "a/b/c/d", "0")  # type: ignore[arg-type,return-value]
+
+
+def test_published_by_hand_needs_the_relay_to_say_uploaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, formal=True)
+    oid = site.to_ingest()
+    folder = {
+        "digest": version_digest(site.services.orders.get_order(oid).plan["package"]["files"]),
+        "status_key": "not_uploaded",
+    }
+    monkeypatch.setattr(site.services.pipeline.manual, "_relay", _relay({"folder": folder}))
+    assert site.fill(site.opener, oid, "INGEST").status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    early = site.fill(site.opener, oid, "PUBLISHING", confirmed=True)
+    assert early.status_code == 400 and "还没有推送完成" in early.json()["detail"]
+    folder["status_key"] = "uploaded"
+    assert site.fill(site.opener, oid, "PUBLISHING", confirmed=True).json()["stage"] == "PUBLISHED"
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_the_program_pushes_nothing_that_was_never_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same: bool
+) -> None:
+    site = Site(tmp_path, manual_steps=frozenset(MANUAL_STEPS) - {"PUBLISHING"})
+    oid = site.to_ingest()
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+    digest = version_digest(site.services.orders.get_order(oid).plan["package"]["files"])
+    relay = FakeRelay({"folder": {"digest": digest if same else "0" * 64}}, api="1.1")
+    monkeypatch.setattr(site.services.pipeline, "relay_client", lambda: relay)
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHED" if same else "PUBLISHING", "" if same else "VERSION_NOT_VERIFIED")
+    assert len(relay.sealed) == (1 if same else 0)
+
+
+def test_a_result_checked_against_old_content_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, formal=True)
+    oid = site.to_ingest()
+    store = site.services.orders
+    digest = version_digest(store.get_order(oid).plan["package"]["files"])
+    asked, go_on = threading.Event(), threading.Event()
+
+    class SlowRelay(FakeRelay):
+        def get_version_status(self, _path: str) -> dict[str, Any]:
+            asked.set()
+            assert go_on.wait(10)
+            return self.answer  # type: ignore[return-value]
+
+    slow = SlowRelay({"folder": {"digest": digest}})
+    monkeypatch.setattr(site.services.pipeline.manual, "_relay", lambda: slow)
+    answers: list[httpx.Response] = []
+    submit = threading.Thread(target=lambda: answers.append(site.fill(site.opener, oid, "INGEST")))
+    submit.start()
+    assert asked.wait(10)
+    # Meanwhile somebody goes back and packs another artifact.
+    for _ in range(2):
+        store.manual_action(oid, action="rollback", actor="x", confirm=True)
+        store.fail_to_needs_action(oid, reason_code="MANUAL_STEP", reason_message="x")
+    site.upload(site.filler, oid, "new.zip", a_zip(b"new"))
+    assert site.fill(site.filler, oid, "BUILD", build_id="DEMO-10", file="new.zip").status_code == 200
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    go_on.set()
+    submit.join(10)
+    assert answers[0].status_code == 409
+    assert store.get_order(oid).failed_stage == "INGEST"
+
+
+def test_nobody_replaces_a_file_of_somebody_else(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    assert site.upload(site.opener, oid, "out.zip", a_zip()).status_code == 201
+    assert site.upload(site.opener, oid, "out.zip", a_zip()).status_code == 201
+    for name in ("out.zip", "OUT.zip"):
+        refused = site.upload(site.approver, oid, name, a_zip(b"other"))
+        assert refused.status_code == 400 and "opener 已经传过" in refused.json()["detail"]
+    # Whoever uploaded the artifact counts as handing it in, whoever presses the button.
+    assert site.upload(site.approver, oid, "other.zip", a_zip(b"other")).status_code == 201
+    assert site.fill(site.opener, oid, "BUILD", build_id="DEMO-9", file="other.zip").status_code == 200
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    site.wait(oid, "PENDING_APPROVAL", "")
+    refused = site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    assert refused.status_code == 403
+    assert not (site.services.pipeline.manual.inbox(oid).dir / "other.zip").exists()
+
+
+def test_a_manual_changed_after_the_check_stops_the_packaging(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    assert site.upload(site.opener, oid, "demo-pay_pay.md", b"changed").status_code == 201
+    site.upload(site.opener, oid, "out.zip", a_zip())
+    assert site.fill(site.opener, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 200
+    site.wait(oid, "PACKAGE", "MANUAL_CHANGED")
+
+
+def test_a_module_name_never_leads_out_of_the_package(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    store = site.services.orders
+    plan = store.get_order(oid).plan
+    # As collected by the program: no person typed it.
+    store.update_plan(oid, plan={**plan, "entries": [{**plan["entries"][0], "module": "../../../escaped"}]})
+    site.upload(site.opener, oid, "out.zip", a_zip())
+    assert site.fill(site.opener, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 200
+    site.wait(oid, "PACKAGE", "INVALID_MODULE_NAME")
+    assert not list(tmp_path.rglob("*escaped*"))
+
+
+def test_an_upload_stops_before_the_disk_is_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = Site(tmp_path)
+    oid = site.open_order()
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    monkeypatch.setattr("pilot.web.app.KEEP_FREE_BYTES", 1 << 62)
+    assert site.upload(site.opener, oid, "out.zip", a_zip()).status_code == 413
+    assert not list(site.services.pipeline.manual.inbox(oid).dir.iterdir())
+
+
+def test_uploads_cut_off_by_a_stop_are_removed_at_the_next_start(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_build()
+    inbox = site.services.pipeline.manual.inbox(oid).dir
+    (inbox / ".dead.part").write_bytes(b"x")
+    site.services.shutdown()
+    again = create_app(site.services.config).state.services
+    assert sorted(p.name for p in inbox.iterdir()) == ["demo-pay_pay.md", "变更手册.md"]
+    again.shutdown()
 
 
 def test_version_digest_equals_the_relays_own() -> None:
@@ -316,6 +474,8 @@ def test_going_back_asks_again_for_the_tasks_after_that_point(tmp_path: Path) ->
         ("a|b|c", "第 1 行要有 6 列"),
         ("m|r|b|not-a-commit|docs/a.md|是", "提交号不对"),
         ("m|r|b|1234567|docs/a.md|也许", "只能填是或否"),
+        ("../x|r|b|1234567|a.md|是", "不支持的字符"),
+        ("m|r|b|1234567|docs/..|是", "不支持的字符"),
         ("m|r|b|1234567|a.md|是\nm|r|b|7654321|a.md|是", "出现多次"),
     ],
 )

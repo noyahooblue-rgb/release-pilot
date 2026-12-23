@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
-import os
 import re
 import shutil
 import uuid
@@ -22,6 +22,7 @@ from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, 
 from pilot.steps.collect_plan import merge_and_check_entries
 from pilot.steps.package_release import (
     PackageTemplate,
+    has_safe_names,
     is_safe_segment,
     sha256_stream,
 )
@@ -38,7 +39,7 @@ RelayFactory = Callable[[], VersionRelayClient]
 
 
 class Inbox:
-    """Files a person gave to one order: uploaded on the page or copied into the directory."""
+    """Files that people uploaded for one order; ``plan["files"]`` says who gave which."""
 
     def __init__(self, root: Path, order_id: str) -> None:
         self.dir = root / order_id
@@ -48,14 +49,9 @@ class Inbox:
             raise ValueError("文件名含不支持的字符，请改名后再传")
         return self.dir / name
 
-    def files(self) -> list[dict[str, Any]]:
-        if not self.dir.is_dir():
-            return []
-        return [
-            {"name": p.name, "size": p.stat().st_size}
-            for p in sorted(self.dir.iterdir())
-            if p.is_file() and not p.is_symlink() and not p.name.startswith(".") and p.suffix != ".part"
-        ]
+    def files(self, plan: dict[str, Any]) -> list[dict[str, Any]]:
+        known = sorted(plan.get("files", {}).items())
+        return [{"name": name, "size": f["size"]} for name, f in known if (self.dir / name).is_file()]
 
     def start(self, name: str) -> tuple[Path, Path]:
         """(temporary path to write, final path); a half-written file never gets the final name."""
@@ -63,11 +59,13 @@ class Inbox:
         self.dir.mkdir(parents=True, exist_ok=True)
         return self.dir / f".{uuid.uuid4().hex}.part", final
 
-    def existing(self, name: str) -> Path:
+    def existing(self, name: str, plan: dict[str, Any]) -> tuple[Path, str]:
+        """(path, who uploaded it)."""
         path = self.path(name)
-        if not path.is_file() or path.is_symlink():
+        info = plan.get("files", {}).get(name)
+        if info is None or not path.is_file() or path.is_symlink():
             raise ValueError(f"没有收到文件 {name}，请先上传")
-        return path
+        return path, str(info["by"])
 
     def manual(self, entry: dict[str, Any], entries: list[dict[str, Any]]) -> Path | None:
         """The change manual of one module: "<module>_<file name>", or the bare name if unique."""
@@ -103,6 +101,8 @@ def parse_entries(text: str) -> list[dict[str, Any]]:
         sql = cells[5].lower()
         if sql not in _YES | _NO:
             raise ValueError(f"第 {no} 行的“含 SQL”只能填是或否")
+        if not has_safe_names({"module": cells[0], "manual_path": cells[4]}):
+            raise ValueError(f"第 {no} 行的模块名或手册文件名含不支持的字符")
         rows.append(
             RawOrderEntry(
                 order_no="人工回填",
@@ -143,6 +143,9 @@ def relay_has_version(relay: RelayFactory, target_path: str, expected: str) -> t
         return False, {}
     folder = answer.get("folder")
     if not isinstance(folder, dict):
+        # A relay with API 1.x answers 200 without "folder" for a version that it does not have.
+        if _tells_folders(relay):
+            raise ValueError(f"中转站里还没有这个版本：{target_path}（没启用 JFrog 的中转站也查不到）")
         return False, {}
     digest = str(folder.get("digest", ""))
     if not digest:
@@ -150,6 +153,13 @@ def relay_has_version(relay: RelayFactory, target_path: str, expected: str) -> t
     if digest != expected:
         raise ValueError("中转站里的文件和组包清单不一致，请核对是否漏传、多传或传错了包")
     return True, answer
+
+
+def _tells_folders(relay: RelayFactory) -> bool:
+    try:
+        return str(relay().get_relay_status().get("api_version", "")).startswith("1.")
+    except (CredentialUnavailableError, VersionRelayError, httpx.HTTPError, ValueError):
+        return False
 
 
 class ManualResults:
@@ -173,6 +183,11 @@ class ManualResults:
     def inbox(self, order_id: str) -> Inbox:
         return Inbox(self._inbox_root, order_id)
 
+    def drop_partials(self) -> None:
+        """Remove uploads cut off by a stop of the service; only called while nothing runs."""
+        for partial in self._inbox_root.glob("*/.*.part"):
+            partial.unlink(missing_ok=True)
+
     def submit(self, order_id: str, *, step: str, actor: str, data: dict[str, Any]) -> Order:
         order = self._store.get_order(order_id)
         handlers = {
@@ -194,10 +209,10 @@ class ManualResults:
     def _collect(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
         entries = parse_entries(str(data.get("entries", "")))
         return self._store.complete_by_hand(
-            order.id,
+            order,
             Stage.COLLECT_PLAN,
             actor=actor,
-            plan={"entries": entries, "source_orders": [], "entries_by": actor},
+            plan={"entries": entries, "source_orders": []},
             evidence={"entry_count": len(entries)},
         )
 
@@ -206,26 +221,34 @@ class ManualResults:
             raise ValueError("请逐个模块核对后勾选确认")
         entries = order.plan.get("entries", [])
         inbox = self.inbox(order.id)
-        missing = [
-            f"{e['module']}_{Path(str(e['manual_path'])).name}"
-            for e in entries
-            if inbox.manual(e, entries) is None
-        ]
+        manuals: dict[str, str] = {}
+        missing = []
+        for e in entries:
+            path = inbox.manual(e, entries)
+            if path is None:
+                missing.append(f"{e['module']}_{Path(str(e['manual_path'])).name}")
+            else:
+                manuals[str(e["module"])] = sha256_stream(path)[1]
         if missing:
             raise ValueError(f"还缺变更手册，请上传：{'、'.join(missing)}")
         return self._store.complete_by_hand(
-            order.id,
+            order,
             Stage.CHECK_MATERIALS,
             actor=actor,
             plan={
-                "material_check": {"checked_count": len(entries), "filled_by": actor, "warnings": []}
+                "material_check": {
+                    "checked_count": len(entries),
+                    "filled_by": actor,
+                    "manuals": manuals,  # packaging takes these very files
+                    "warnings": [],
+                }
             },
             evidence={"checked_count": len(entries)},
         )
 
     def _build(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
         build_id = str(data.get("build_id", "")).strip()
-        source = self.inbox(order.id).existing(str(data.get("file", "")).strip())
+        source, uploader = self.inbox(order.id).existing(str(data.get("file", "")).strip(), order.plan)
         if not zipfile.is_zipfile(source):
             raise ValueError("构建产物必须是完整的 zip 文件")
         self._artifacts.mkdir(parents=True, exist_ok=True)
@@ -235,8 +258,8 @@ class ManualResults:
         try:
             shutil.copyfile(source, artifact)
             size, sha = sha256_stream(artifact)
-            return self._store.complete_by_hand(
-                order.id,
+            done = self._store.complete_by_hand(
+                order,
                 Stage.BUILD,
                 actor=actor,
                 build_id=build_id,
@@ -247,6 +270,7 @@ class ManualResults:
                         "artifact_sha256": sha,
                         "modules": [str(e["module"]) for e in order.plan.get("entries", [])],
                         "filled_by": actor,
+                        "artifact_by": uploader,
                     }
                 },
                 evidence={"build_id": build_id, "artifact_size": size, "artifact_sha256": sha},
@@ -254,6 +278,9 @@ class ManualResults:
         except BaseException:
             artifact.unlink(missing_ok=True)
             raise
+        with contextlib.suppress(OSError):  # the platform's own copy is the one that counts
+            source.unlink()
+        return done
 
     def _checked_in_relay(self, order: Order, data: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         package = order.plan.get("package", {})
@@ -271,7 +298,7 @@ class ManualResults:
         package = order.plan.get("package", {})
         checked, answer = self._checked_in_relay(order, data)
         return self._store.complete_by_hand(
-            order.id,
+            order,
             Stage.INGEST,
             actor=actor,
             plan={
@@ -296,15 +323,13 @@ class ManualResults:
             raise InvalidTransitionError("这张单还没有放行，不能标为已发布")
         if data.get("confirmed") is not True:
             raise ValueError("请先在中转站确认已推送完成，再勾选确认")
-        checked, _answer = self._checked_in_relay(order, data)
+        checked, answer = self._checked_in_relay(order, data)
+        if checked and answer["folder"].get("status_key") != "uploaded":
+            raise ValueError("中转站显示这个版本还没有推送完成，请推送完再来确认")
         return self._store.complete_by_hand(
-            order.id,
+            order,
             Stage.PUBLISHING,
             actor=actor,
             plan={"publish": {"filled_by": actor, "verified": checked}},
             evidence={"target_path": order.plan["package"]["target_path"], "verified": checked},
         )
-
-
-def finish_upload(partial: Path, final: Path) -> None:
-    os.replace(partial, final)

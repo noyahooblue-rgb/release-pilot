@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -565,7 +566,7 @@ class OrderStore:
 
     def complete_by_hand(
         self,
-        order_id: str,
+        seen: Order,
         step: Stage,
         *,
         actor: str,
@@ -573,11 +574,18 @@ class OrderStore:
         evidence: dict[str, Any],
         build_id: str = "",
     ) -> Order:
-        """Store a checked result from a person and move on, in one transaction."""
+        """Store a checked result from a person and move on, in one transaction.
+
+        ``seen`` is the order that the result was checked against. Checking takes time (a big file,
+        another system), and a result must not land on content that changed meanwhile.
+        """
+        order_id = seen.id
         with self._db.transaction() as conn:
             cur = self._order_in_tx(conn, order_id)
             if cur.stage != Stage.NEEDS_ACTION or cur.failed_stage != step.value:
                 raise InvalidTransitionError("发版单已经不在这一步，请刷新页面")
+            if cur != seen:
+                raise InvalidTransitionError("核对期间发版单有变化，请刷新页面后重新提交")
             if step == Stage.PUBLISHING and not cur.plan.get("approval", {}).get("approved_by"):
                 raise InvalidTransitionError("这张单还没有放行，不能标为已发布")
             if step == Stage.BUILD:
@@ -602,6 +610,39 @@ class OrderStore:
                 evidence={**evidence, "filled_by": actor},
             )
         return self.get_order(order_id)
+
+    def check_file_name(self, order: Order, name: str, *, actor: str) -> None:
+        """Whether ``actor`` may hand over a file of this name now.
+
+        Nobody can replace a file that somebody else handed over: who gave a file to the order
+        decides who may approve it.
+        """
+        if order.stage != Stage.NEEDS_ACTION:
+            raise InvalidTransitionError("只有等待人工处理的发版单可以上传文件")
+        for known, info in order.plan.get("files", {}).items():
+            # Windows keeps "A.zip" and "a.zip" in one file.
+            if known.casefold() == name.casefold() and (known != name or info["by"] != actor):
+                raise ValueError(f"{info['by']} 已经传过 {known}，请改个文件名再传")
+
+    def record_file(
+        self, order_id: str, name: str, *, actor: str, size: int, place: Callable[[], None]
+    ) -> None:
+        """Register a handed-over file; ``place`` gives it its final name inside the transaction."""
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            self.check_file_name(cur, name, actor=actor)
+            files = {**cur.plan.get("files", {}), name: {"by": actor, "size": size}}
+            self._save_plan_in_tx(conn, order_id, {**cur.plan, "files": files})
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="hand_over_file",
+                status_code=201,
+                detail={"file": name, "size": size},
+                conn=conn,
+            )
+            place()
 
     def finish_task(self, order_id: str, task_id: str, *, actor: str, result: str) -> Order:
         """Record a human task; the order goes on once the last one before its step is done."""
@@ -854,7 +895,7 @@ class OrderStore:
                 ).fetchone()
                 if sw is None or str(sw["value"]) != "0":
                     raise SelfApprovalError(
-                        "放行人不能是回填构建产物或入库结果的人（双人放行已开启）"
+                        "放行人不能是上传、回填构建产物或回填入库结果的人（双人放行已开启）"
                         if filled
                         else "放行人不能是开单人（双人放行已开启）"
                     )

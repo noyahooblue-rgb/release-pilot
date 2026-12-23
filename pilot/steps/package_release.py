@@ -170,6 +170,11 @@ def is_safe_segment(name: str) -> bool:
     return bool(_SEGMENT_RE.fullmatch(name)) and name.strip(".") != "" and not windows_unsafe_segment(name)
 
 
+def has_safe_names(entry: dict[str, Any]) -> bool:
+    """Whether a module and its manual may give their names to files of the package."""
+    return is_safe_segment(str(entry["module"])) and is_safe_segment(Path(str(entry["manual_path"])).name)
+
+
 def _member_rel(raw_name: str) -> str:
     """Normalised relative path of a zip member, the same on every platform.
 
@@ -368,6 +373,16 @@ def run_package_step(
         )
 
     entries = order.plan.get("entries", [])
+    odd = [str(e["module"]) for e in entries if not has_safe_names(e)]
+    if odd:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="INVALID_MODULE_NAME",
+            reason_message=f"模块名或手册文件名含不支持的字符：{'、'.join(odd)}，请改正模块清单",
+            actor=actor,
+            evidence={"modules": odd},
+        )
+    checked_manuals = order.plan.get("material_check", {}).get("manuals", {})
     try:
         for entry in entries:
             module = str(entry["module"])
@@ -378,6 +393,14 @@ def run_package_step(
             manual_text = code_repo.get_file_text(repo, manual_path) if code_repo is not None else None
             if handed_over is not None:
                 shutil.copyfile(handed_over, doc_dir / manual_name)
+                if sha256_stream(doc_dir / manual_name)[1] != checked_manuals.get(module):
+                    return store.fail_to_needs_action(
+                        order_id,
+                        reason_code="MANUAL_CHANGED",
+                        reason_message=f"模块 {module} 的变更手册在核对之后换过，请退回“核对材料”重新核对",
+                        actor=actor,
+                        evidence={"module": module, "file": handed_over.name},
+                    )
             elif manual_text is not None:
                 (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
             else:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -47,10 +49,12 @@ from pilot.core.state_machine import (
 )
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 from pilot.steps.guide import build_guide, guide_text
-from pilot.steps.manual_results import COLUMNS, finish_upload
+from pilot.steps.manual_results import COLUMNS
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
 MAX_UPLOAD_BYTES = 16 * 1024**3
+#: Uploads stop here, so that the database and running steps can still write.
+KEEP_FREE_BYTES = 2 * 1024**3
 
 SESSION_COOKIE_NAME = "rp_session"
 #: Readable by the page's own script (not HttpOnly); sent back in CSRF_HEADER_NAME on every write.
@@ -128,7 +132,7 @@ JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 
 #: Written by a step or an approval, never by whoever opens an order.
 STEP_RESULT_KEYS = frozenset(
-    {"approval", "tasks", "material_check", "build", "package", "ingest", "publish"}
+    {"approval", "tasks", "files", "material_check", "build", "package", "ingest", "publish"}
 )
 
 
@@ -241,6 +245,7 @@ class PilotServices:
     def start_background(self) -> None:
         """Startup recovery: void this host's stale leases, re-check interrupted orders, queue them."""
         self.judge.forget_old_inputs()
+        self.pipeline.manual.drop_partials()
         self.orders.clear_all_leases(owner_prefix=host_owner_prefix())
         self.orders.resume_incomplete_orders(self.pipeline)
         self.executor.submit_runnable()
@@ -432,7 +437,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
             else None,
             entry_columns=COLUMNS,
-            inbox_files=services.pipeline.manual.inbox(order_id).files(),
+            inbox_files=services.pipeline.manual.inbox(order_id).files(order.plan),
             fillers=sorted(result_fillers(order.plan)),
             two_person_required=services.orders.two_person_required(),
             skippable=order.failed_stage in cfg.skippable_stages,
@@ -641,34 +646,35 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         request: Request,
         rp_session: str | None = Cookie(default=None),
     ) -> dict[str, Any]:
-        """Receive one file (raw body) for a step done by hand; replaces a file of the same name."""
+        """Receive one file (raw body) for a step done by hand; replaces the sender's own file of that name."""
         sess = require_session(rp_session)
         with order_errors():
             order = services.orders.get_order(order_id)
-            if order.stage != Stage.NEEDS_ACTION:
-                raise InvalidTransitionError("只有等待人工处理的发版单可以上传文件")
+            services.orders.check_file_name(order, name, actor=sess.username)
             partial, final = services.pipeline.manual.inbox(order_id).start(name)
+        limit = min(MAX_UPLOAD_BYTES, shutil.disk_usage(partial.parent).free - KEEP_FREE_BYTES)
         size = 0
         try:
             with partial.open("wb") as fh:
                 async for chunk in request.stream():
                     size += len(chunk)
-                    if size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(status_code=413, detail="文件太大")
+                    if size > limit:
+                        raise HTTPException(status_code=413, detail="文件太大，或服务器磁盘快满了")
                     await run_in_threadpool(fh.write, chunk)
-            finish_upload(partial, final)
+            with order_errors():
+                services.orders.record_file(
+                    order_id,
+                    name,
+                    actor=sess.username,
+                    size=size,
+                    place=lambda: os.replace(partial, final),
+                )
+        except PermissionError as exc:  # Windows: a step is reading the old file
+            raise HTTPException(status_code=409, detail="同名文件正在使用，请稍后再传") from exc
         except ClientDisconnect as exc:
             raise HTTPException(status_code=400, detail="上传中断，请重传") from exc
         finally:
             partial.unlink(missing_ok=True)
-        services.audit.record(
-            "manual_action",
-            actor=sess.username,
-            order_id=order_id,
-            action="hand_over_file",
-            status_code=201,
-            detail={"file": name, "size": size},
-        )
         return {"name": name, "size": size}
 
     @app.get("/api/orders/{order_id}/guide")
