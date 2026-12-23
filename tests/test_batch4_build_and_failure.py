@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import socket
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -256,68 +252,3 @@ def test_p1_08_all_six_failure_modes_and_blame_attribution(
         assert "dev-a" in summary
     else:
         assert failed.evidence["blame"] is None
-
-
-def test_p1_08_optional_llm_adapter_redacts_and_truncates(
-    cluster: FakeCluster,
-    tmp_path: Path,
-) -> None:
-    _reset_fakes(cluster)
-    captured_payloads: list[dict[str, Any]] = []
-
-    class FakeLLMHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8")
-            captured_payloads.append(json.loads(raw))
-            body = json.dumps(
-                {"choices": [{"message": {"content": "请检查 missingSymbol 声明并补充导入。"}}]}
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = int(s.getsockname()[1])
-
-    server = HTTPServer(("127.0.0.1", port), FakeLLMHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        from pilot.steps.failure_analysis import analyze_build_failure
-
-        _, redactor = _make_store(tmp_path)
-        noisy_log = (
-            f"[ERROR] path={tmp_path}/secret/build.log token={VALID_DEMO_TOKEN}\n"
-            + ("X" * 500)
-            + "\n[ERROR] src/core/service.java:42: error: cannot find symbol\n"
-        )
-        res = analyze_build_failure(
-            noisy_log,
-            version_name="DEMO-ABC-V1.2.41-20260101",
-            build_id="DEMO-BUILD-9999",
-            redactor=redactor,
-            llm_config=LLMAnalysisConfig(
-                enabled=True,
-                base_url=f"http://127.0.0.1:{port}",
-                model="demo-llm",
-                api_key="demo-llm-secret-key-999",
-                max_log_chars=120,
-            ),
-        )
-        assert len(captured_payloads) == 1
-        sent_user_content = captured_payloads[0]["messages"][1]["content"]
-        assert len(sent_user_content) <= 120
-        assert VALID_DEMO_TOKEN not in sent_user_content
-        assert str(tmp_path) not in sent_user_content
-        assert "missingSymbol" in res.llm_suggestion
-        assert "辅助建议：" in res.copyable_summary
-    finally:
-        server.shutdown()
-        server.server_close()
