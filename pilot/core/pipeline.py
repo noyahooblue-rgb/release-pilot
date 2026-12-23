@@ -206,13 +206,10 @@ class PipelineRunner:
         if stage == Stage.PACKAGE:
             # Whoever checked the materials by hand also handed the manuals over.
             by_hand = bool(order.plan.get("material_check", {}).get("filled_by"))
-            entries = order.plan.get("entries", [])
-            inbox = self.manual.inbox(order.id)
             return run_package_step(
                 self._store,
                 order.id,
                 template=self.package_template(),
-                manual_file=(lambda e: inbox.manual(e, entries)) if by_hand else None,
                 artifacts_dir=work / "artifacts",
                 work_root=work / "packages",
                 code_repo=None if by_hand else self.code_repo_client(),

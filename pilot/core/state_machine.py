@@ -619,6 +619,9 @@ class OrderStore:
         """
         if order.stage != Stage.NEEDS_ACTION:
             raise InvalidTransitionError("只有等待人工处理的发版单可以上传文件")
+        entry = json.dumps({name: ""}, ensure_ascii=False)
+        if self._redactor.redact(entry, scrub_paths=True) != entry:
+            raise ValueError("文件名里像是有密码或路径，请改名后再传")
         for known, info in order.plan.get("files", {}).items():
             # Windows keeps "A.zip" and "a.zip" in one file.
             if known.casefold() == name.casefold() and (known != name or info["by"] != actor):

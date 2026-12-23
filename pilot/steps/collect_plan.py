@@ -14,6 +14,7 @@ from pilot.adapters.asset_platform import (
     RawOrderEntry,
 )
 from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.steps.package_release import has_safe_names
 
 
 def merge_and_check_entries(
@@ -160,6 +161,16 @@ def run_collect_plan(
             reason_message=f"模块 {modules} 在不同发版单中存在提交号或分支冲突，请人工核对后重试",
             actor=actor,
             evidence={"conflicts": conflicts, "source_orders": source_orders},
+        )
+
+    odd = sorted({str(e["module"]) for e in merged if not has_safe_names(e)})
+    if odd:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="INVALID_MODULE_NAME",
+            reason_message=f"模块名或手册文件名含不支持的字符：{'、'.join(odd)}，请在来源单里改正后重试",
+            actor=actor,
+            evidence={"modules": odd},
         )
 
     # What was set when the order was opened, and what people confirmed, outlives a new collection.

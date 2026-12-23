@@ -221,34 +221,48 @@ class ManualResults:
             raise ValueError("请逐个模块核对后勾选确认")
         entries = order.plan.get("entries", [])
         inbox = self.inbox(order.id)
-        manuals: dict[str, str] = {}
+        found: dict[str, Path] = {}
         missing = []
         for e in entries:
             path = inbox.manual(e, entries)
             if path is None:
                 missing.append(f"{e['module']}_{Path(str(e['manual_path'])).name}")
             else:
-                manuals[str(e["module"])] = sha256_stream(path)[1]
+                found[str(e["module"])] = path
         if missing:
             raise ValueError(f"还缺变更手册，请上传：{'、'.join(missing)}")
-        return self._store.complete_by_hand(
-            order,
-            Stage.CHECK_MATERIALS,
-            actor=actor,
-            plan={
-                "material_check": {
-                    "checked_count": len(entries),
-                    "filled_by": actor,
-                    "manuals": manuals,  # packaging takes these very files
-                    "warnings": [],
-                }
-            },
-            evidence={"checked_count": len(entries)},
-        )
+        self._artifacts.mkdir(parents=True, exist_ok=True)
+        # Packaging takes the platform's own copies: files in the inbox may come and go.
+        manuals: dict[str, dict[str, str]] = {}
+        try:
+            for module, path in found.items():
+                copy = self._artifacts / f"{order.id}_doc_{uuid.uuid4().hex[:8]}"
+                manuals[module] = {"file": copy.name, "from": path.name}
+                shutil.copyfile(path, copy)
+                manuals[module]["sha256"] = sha256_stream(copy)[1]
+            return self._store.complete_by_hand(
+                order,
+                Stage.CHECK_MATERIALS,
+                actor=actor,
+                plan={
+                    "material_check": {
+                        "checked_count": len(entries),
+                        "filled_by": actor,
+                        "manuals": manuals,
+                        "warnings": [],
+                    }
+                },
+                evidence={"checked_count": len(entries)},
+            )
+        except BaseException:
+            for info in manuals.values():
+                (self._artifacts / info["file"]).unlink(missing_ok=True)
+            raise
 
     def _build(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
         build_id = str(data.get("build_id", "")).strip()
-        source, uploader = self.inbox(order.id).existing(str(data.get("file", "")).strip(), order.plan)
+        file = str(data.get("file", "")).strip()
+        source, uploader = self.inbox(order.id).existing(file, order.plan)
         if not zipfile.is_zipfile(source):
             raise ValueError("构建产物必须是完整的 zip 文件")
         self._artifacts.mkdir(parents=True, exist_ok=True)
@@ -271,7 +285,8 @@ class ManualResults:
                         "modules": [str(e["module"]) for e in order.plan.get("entries", [])],
                         "filled_by": actor,
                         "artifact_by": uploader,
-                    }
+                    },
+                    "files": {k: v for k, v in order.plan["files"].items() if k != file},
                 },
                 evidence={"build_id": build_id, "artifact_size": size, "artifact_sha256": sha},
             )

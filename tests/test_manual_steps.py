@@ -14,6 +14,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from pilot.adapters.asset_platform import RawOrderEntry, ScrapedOrder
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayError
 from pilot.core.config import PilotConfig
 from pilot.core.human_steps import MANUAL_STEPS, HumanTask, load_human_tasks, load_manual_steps
@@ -327,14 +328,42 @@ def test_nobody_replaces_a_file_of_somebody_else(tmp_path: Path) -> None:
     assert not (site.services.pipeline.manual.inbox(oid).dir / "other.zip").exists()
 
 
-def test_a_manual_changed_after_the_check_stops_the_packaging(tmp_path: Path) -> None:
+def test_the_package_holds_the_manuals_that_were_checked(tmp_path: Path) -> None:
     site = Site(tmp_path)
     oid = site.to_build()
     site.wait(oid, "BUILD", "MANUAL_STEP")
     assert site.upload(site.opener, oid, "demo-pay_pay.md", b"changed").status_code == 201
+    assert site.upload(site.approver, oid, "demo-core_变更手册.md", b"other").status_code == 201
     site.upload(site.opener, oid, "out.zip", a_zip())
     assert site.fill(site.opener, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 200
-    site.wait(oid, "PACKAGE", "MANUAL_CHANGED")
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    docs = site.services.config.work_dir / "packages" / f"pkg_{oid}" / "03_doc"
+    assert (docs / "demo-pay_pay.md").read_bytes() == b"\xff\xfe binary"
+    assert (docs / "demo-core_变更手册.md").read_text(encoding="utf-8") == "核心手册"
+    # The artifact was taken over, so its name is free again.
+    assert site.upload(site.filler, oid, "out.zip", a_zip()).status_code == 201
+
+
+def test_a_file_name_the_records_would_mask_is_refused(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.open_order()
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    refused = site.upload(site.opener, oid, "password=abc123.zip", a_zip())
+    assert refused.status_code == 400 and "改名" in refused.json()["detail"]
+
+
+def test_a_collected_module_name_is_checked_before_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Platform:
+        def collect_orders(self, **_: Any) -> list[ScrapedOrder]:
+            row = RawOrderEntry("DEMO-1", FEATURE, "../escaped", "r", "b", "1234567", "docs/a.md", False)
+            return [ScrapedOrder("DEMO-1", FEATURE, [row])]
+
+    site = Site(tmp_path, manual_steps=frozenset())
+    monkeypatch.setattr(site.services.pipeline, "asset_client", Platform)
+    oid = site.open_order()
+    site.wait(oid, "COLLECT_PLAN", "INVALID_MODULE_NAME")
 
 
 def test_a_module_name_never_leads_out_of_the_package(tmp_path: Path) -> None:
@@ -449,7 +478,7 @@ def test_a_broken_archive_is_refused_and_leaves_nothing(tmp_path: Path) -> None:
     site.upload(site.opener, oid, "out.zip", a_zip())
     assert site.fill(site.opener, oid, "BUILD", build_id="bad id!", file="out.zip").status_code == 400
     artifacts = site.services.config.work_dir / "artifacts"
-    assert not artifacts.exists() or not list(artifacts.iterdir())
+    assert not list(artifacts.glob("*.zip"))
 
 
 def test_going_back_asks_again_for_the_tasks_after_that_point(tmp_path: Path) -> None:

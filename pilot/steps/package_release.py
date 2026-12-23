@@ -7,7 +7,6 @@ import json
 import re
 import shutil
 import zipfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -276,15 +275,13 @@ def run_package_step(
     artifacts_dir: Path,
     work_root: Path,
     code_repo: CodeRepoClient | None,
-    manual_file: Callable[[dict[str, Any]], Path | None] | None = None,
     actor: str = "system",
     relay_project: str = "",
     batch: str = "",
 ) -> Order:
     """Package verified build artifact + read-only manuals into 3-directory layout with manifest SHA-256.
 
-    ``manual_file`` finds a change manual that a person handed over; without it the manuals are
-    read from the code repository.
+    Without ``code_repo`` the change manuals are the copies made when a person checked them.
     """
     order = store.get_order(order_id)
     if order.stage != Stage.PACKAGE:
@@ -382,25 +379,17 @@ def run_package_step(
             actor=actor,
             evidence={"modules": odd},
         )
-    checked_manuals = order.plan.get("material_check", {}).get("manuals", {})
+    handed_over = order.plan.get("material_check", {}).get("manuals", {})
     try:
         for entry in entries:
             module = str(entry["module"])
             repo = str(entry["repo"])
             manual_path = str(entry["manual_path"])
             manual_name = f"{module}_{Path(manual_path).name}"
-            handed_over = manual_file(entry) if manual_file is not None else None
+            copy = artifacts_dir / Path(str(handed_over.get(module, {}).get("file", ""))).name
             manual_text = code_repo.get_file_text(repo, manual_path) if code_repo is not None else None
-            if handed_over is not None:
-                shutil.copyfile(handed_over, doc_dir / manual_name)
-                if sha256_stream(doc_dir / manual_name)[1] != checked_manuals.get(module):
-                    return store.fail_to_needs_action(
-                        order_id,
-                        reason_code="MANUAL_CHANGED",
-                        reason_message=f"模块 {module} 的变更手册在核对之后换过，请退回“核对材料”重新核对",
-                        actor=actor,
-                        evidence={"module": module, "file": handed_over.name},
-                    )
+            if code_repo is None and copy.is_file():
+                shutil.copyfile(copy, doc_dir / manual_name)
             elif manual_text is not None:
                 (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
             else:
@@ -410,7 +399,7 @@ def run_package_step(
                     reason_message=(
                         f"拉取模块 {module} 变更手册失败：{manual_path}"
                         if code_repo is not None
-                        else f"缺少模块 {module} 的变更手册，请上传 {manual_name} 后重试"
+                        else f"模块 {module} 核对过的变更手册不在了，请中止后重新开单"
                     ),
                     actor=actor,
                     evidence={"module": module, "manual_path": manual_path},
