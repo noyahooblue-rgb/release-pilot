@@ -299,17 +299,25 @@ class JudgeService:
                 return Score()
             served = str(latest["served_model"])
             rows = conn.execute(
-                "SELECT case_key, mode, model_choice, human_choice FROM decisions WHERE judge_id = ? "
-                "AND model_key = ? AND served_model = ? AND human_choice != '' ORDER BY id",
+                "SELECT d.case_key, d.mode, d.model_choice, d.human_choice, "
+                "COALESCE(o.version_name, '') AS version FROM decisions d "
+                "LEFT JOIN orders o ON o.id = d.order_id WHERE d.judge_id = ? AND d.model_key = ? "
+                "AND d.served_model = ? AND d.human_choice != '' ORDER BY d.id",
                 (spec.id, key, served),
             ).fetchall()
         serious = 0
         blind: dict[str, tuple[str, str]] = {}
+        versions: set[str] = set()
         for r in rows:
             pair = (str(r["model_choice"]), str(r["human_choice"]))
             serious += pair in spec.serious
             if str(r["mode"]) == JudgeMode.SHADOW.value and spec.unsure not in pair:
-                # The first answer to a case counts, not the best one.
+                # The first answer to a case counts, not the best one, and one case per release:
+                # a build repeated with the same fault rarely logs exactly the same text.
+                version = str(r["version"])
+                if version and version in versions:
+                    continue
+                versions.add(version)
                 blind.setdefault(str(r["case_key"]), pair)
         per_option = [
             sum(1 for _m, human in blind.values() if human == option)

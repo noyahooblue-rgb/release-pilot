@@ -6,7 +6,6 @@ the first is working would run the same steps twice, so it must stop before touc
 
 from __future__ import annotations
 
-import os
 import sys
 import threading
 from pathlib import Path
@@ -21,7 +20,7 @@ class DataDirBusyError(RuntimeError):
         super().__init__("这个数据目录已有一个发版平台在运行，本次启动已停止，没有改动任何发版单")
 
 
-# The lock guards against other processes; within one process it is shared and counted.
+# Several apps in one process share the lock; the last one to release it lets go.
 _guard = threading.Lock()
 _held: dict[Path, tuple[IO[bytes], int]] = {}
 
@@ -40,34 +39,30 @@ def _lock(handle: IO[bytes]) -> None:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-class InstanceLock:
-    """Held until release(); the system drops it when the process ends, however it ends."""
-
-    def __init__(self, data_dir: Path) -> None:
-        self._key = data_dir.resolve()
-        self._released = False
-        with _guard:
-            if self._key in _held:
-                handle, count = _held[self._key]
-                _held[self._key] = (handle, count + 1)
-                return
-            handle = open(self._key / LOCK_NAME, "ab+")  # noqa: SIM115 - kept open while locked
-            try:
-                _lock(handle)
-            except OSError as exc:
-                handle.close()
-                raise DataDirBusyError from exc
-            os.set_inheritable(handle.fileno(), False)
-            _held[self._key] = (handle, 1)
-
-    def release(self) -> None:
-        with _guard:
-            if self._released:
-                return
-            self._released = True
-            handle, count = _held[self._key]
-            if count > 1:
-                _held[self._key] = (handle, count - 1)
-                return
-            del _held[self._key]
+def hold_data_dir(data_dir: Path) -> None:
+    """Claim the directory for this process or raise DataDirBusyError."""
+    key = data_dir.resolve()
+    with _guard:
+        if key in _held:
+            handle, users = _held[key]
+            _held[key] = (handle, users + 1)
+            return
+        handle = open(key / LOCK_NAME, "ab+")  # noqa: SIM115 - stays open while locked
+        try:
+            _lock(handle)
+        except OSError as exc:
             handle.close()
+            raise DataDirBusyError from exc
+        _held[key] = (handle, 1)
+
+
+def release_data_dir(data_dir: Path) -> None:
+    """Only once nothing of this app can write any more; otherwise leave it to the process exit."""
+    key = data_dir.resolve()
+    with _guard:
+        handle, users = _held[key]
+        if users > 1:
+            _held[key] = (handle, users - 1)
+            return
+        del _held[key]
+        handle.close()

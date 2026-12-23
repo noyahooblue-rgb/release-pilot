@@ -524,3 +524,14 @@ def test_an_internal_model_on_a_public_address_gets_nothing(addresses: list[str]
 
 def test_the_shipped_point_cannot_be_set_to_auto() -> None:
     assert JUDGE_BUILD_FAILURE.max_mode == JudgeMode.SUGGEST
+
+
+def test_one_release_failing_again_and_again_is_one_case(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, lambda _r: reply(), earned=0)
+    store = OrderStore(rig.db, PilotConfig(data_dir=tmp_path), rig.redactor, rig.audit)
+    order = store.create_order(version_name="DEMO-ABC-V1.2.52-20260101", actor="demo-op", plan={})
+    for word in ("alpha", "beta", "gamma"):
+        v = rig.service.decide(J, f"{LOG} tmp-{word}", order_id=order.id)
+        rig.jobs.pop()()
+        rig.service.answer(v.decision_id, "env", actor="demo-op")
+    assert rig.service.score(SPEC, INSIDE).cases == 1

@@ -133,7 +133,9 @@ def run_build_step(
                 )
             build_id = str(triggered["build_id"])
             if not store.effects.confirm(effect, build_id):
-                # A person settled this attempt while the request was on its way: theirs stands.
+                # A person settled this attempt while the request was on its way: theirs stands,
+                # but the build this request started is running and must be findable.
+                store.record_unused_build(order_id, build_id=build_id, attempt=effect.attempt)
                 return store.get_order(order_id)
         # The effect log already holds the id; this copy is what polling and the pages read.
         order = store.update_checkpoint(

@@ -487,12 +487,13 @@ class OrderStore:
                 or not (unresolved or taking_over)
             ):
                 raise InvalidTransitionError("只有触发结果不明的构建可以回填构建编号")
-            mine = {order_id, *(o.order_id for o in others)}
-            owners = conn.execute(
-                "SELECT order_id FROM effects WHERE action = ? AND external_ref = ?",
-                (TRIGGER_BUILD, ref),
-            ).fetchall()
-            if any(str(o["order_id"]) not in mine for o in owners):
+            # Orders of this very version may hand the build on, however often it changed hands.
+            owner = conn.execute(
+                "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
+                "WHERE e.action = ? AND e.external_ref = ? AND o.version_name != ?",
+                (TRIGGER_BUILD, ref, cur.version_name),
+            ).fetchone()
+            if owner is not None:
                 raise ValueError("这个构建编号已属于另一张发版单，请重新核对")
             for other in others:
                 set_state_in_tx(conn, other.id, EffectState.ABANDONED)
@@ -520,6 +521,17 @@ class OrderStore:
                 evidence={"manual_action": "attach_build", "actor": actor},
             )
         return self.get_order(order_id)
+
+    def record_unused_build(self, order_id: str, *, build_id: str, attempt: int) -> None:
+        self._audit.record(
+            "external_call",
+            actor="system",
+            order_id=order_id,
+            target_system="build_platform",
+            action="build_started_but_unused",
+            status_code=200,
+            detail={"build_id": build_id, "attempt": attempt},
+        )
 
     @staticmethod
     def _order_in_tx(conn: sqlite3.Connection, order_id: str) -> Order:

@@ -22,7 +22,7 @@ from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
 from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
-from pilot.core.instance_lock import InstanceLock
+from pilot.core.instance_lock import hold_data_dir, release_data_dir
 from pilot.core.judge import AlreadyAnsweredError, JudgeMode, JudgeService
 from pilot.core.pipeline import PipelineRunner
 from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
@@ -163,7 +163,8 @@ class PilotServices:
         self.config = config
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         # Before anything touches the database: a second copy must not disturb the running one.
-        self._instance_lock = InstanceLock(self.config.data_dir)
+        hold_data_dir(self.config.data_dir)
+        self._stopped = False
         self.redactor = SecretRedactor()
         self.redactor.register_server_dir(self.config.data_dir)
         self.db = Database(self.config.db_path)
@@ -214,10 +215,16 @@ class PilotServices:
         self.executor.submit_runnable()
 
     def shutdown(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
         self.executor.shutdown(wait=False)
+        # A step still running keeps the directory: a new service must not start next to it.
+        idle = self.executor.is_idle()
         self.pipeline.close()
         self.db.close()
-        self._instance_lock.release()
+        if idle:
+            release_data_dir(self.config.data_dir)
 
 
 def _is_same_origin(header_url: str, request: Request) -> bool:

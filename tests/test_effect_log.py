@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -283,6 +285,10 @@ def test_a_new_order_for_the_same_version_does_not_build_again_by_itself(tmp_pat
     store.manual_action(second, action="cancel", actor="demo-op")
     third = _order(store)
     assert _run(store, third, platform, tmp_path).evidence["build_id"] == "DEMO-BUILD-0001"
+    # Handed on once more: the first order's settled record must not claim the id.
+    store.attach_build(third, build_id="DEMO-BUILD-0001", actor="demo-op")
+    assert _run(store, third, platform, tmp_path).external_ref == "DEMO-BUILD-0001"
+    assert platform.triggers == 1
     store.manual_action(third, action="rebuild", actor="demo-op", confirm=True)
     assert _run(store, third, platform, tmp_path).external_ref == "DEMO-BUILD-0002"
 
@@ -307,6 +313,8 @@ def test_a_late_answer_does_not_undo_a_persons_decision(tmp_path: Path) -> None:
     store.fail_to_needs_action(oid, reason_code="BUILD_TRIGGER_UNCERTAIN", reason_message="x")
     store.manual_action(oid, action="rebuild", actor="demo-op", confirm=True)
     assert store.effects.confirm(sending, "DEMO-BUILD-0001") is False
+    store.record_unused_build(oid, build_id="DEMO-BUILD-0001", attempt=sending.attempt)
+    assert "build_started_but_unused" in [e.action for e in store._audit.query(order_id=oid)]
     latest = store.effects.latest(oid, TRIGGER_BUILD)
     assert latest is not None and latest.state == EffectState.ABANDONED
 
@@ -326,16 +334,52 @@ def test_page_offers_to_carry_on_with_a_known_build(tmp_path: Path) -> None:
     assert "rp-attach-build-btn" not in page
 
 
+def _second_is_refused(data_dir: Path) -> bool:
+    """Start the real program next to this process; the bad port ends it if it gets that far."""
+    done = subprocess.run(
+        [sys.executable, "-m", "pilot", "--data-dir", str(data_dir), "--port", "-1"],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode != 0
+    return "已有一个发版平台在运行" in done.stderr.decode("utf-8")
+
+
 def test_a_second_copy_stops_before_touching_the_running_one(tmp_path: Path) -> None:
-    app = create_app(PilotConfig(data_dir=tmp_path))
-    store = app.state.services.orders
+    services = create_app(PilotConfig(data_dir=tmp_path)).state.services
+    store = services.orders
     oid = _order(store)
     assert store.try_lease(oid, owner=host_owner_prefix() + "first", seconds=300)
-    second = [sys.executable, "-m", "pilot", "--data-dir", str(tmp_path), "--port", "1"]
-    root = Path(__file__).resolve().parents[1]
-    done = subprocess.run(second, cwd=root, capture_output=True, timeout=60, check=False)
-    assert done.returncode == 3
+    assert _second_is_refused(tmp_path)
     assert (tmp_path / "instance.lock").read_bytes() == b""  # readable while held
     assert store.get_order(oid).stage == Stage.BUILD
     assert not store.try_lease(oid, owner="other", seconds=300)  # still held by the first
-    app.state.services.shutdown()
+    services.shutdown()
+
+
+def test_the_directory_is_free_after_a_stop_only_when_no_step_is_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = create_app(PilotConfig(data_dir=tmp_path / "idle")).state.services
+    services.shutdown()
+    assert not _second_is_refused(tmp_path / "idle")
+
+    busy = create_app(PilotConfig(data_dir=tmp_path / "busy")).state.services
+    running, finish = threading.Event(), threading.Event()
+
+    def step(order: Order, _actor: str) -> Order:
+        running.set()
+        finish.wait(60)
+        return order
+
+    monkeypatch.setattr(busy.pipeline, "run", step)
+    busy.executor.submit(_order(busy.orders))
+    assert running.wait(10)
+    busy.shutdown()
+    try:
+        assert _second_is_refused(tmp_path / "busy")
+    finally:
+        finish.set()
