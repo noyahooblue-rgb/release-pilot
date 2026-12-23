@@ -20,7 +20,10 @@ from pilot.core.config import PilotConfig
 from pilot.core.credential_provider import VaultCredentialProvider
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
+from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
+from pilot.core.instance_lock import hold_data_dir, release_data_dir
+from pilot.core.judge import AlreadyAnsweredError, JudgeMode, JudgeService
 from pilot.core.pipeline import PipelineRunner
 from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
 from pilot.core.state_machine import (
@@ -31,6 +34,7 @@ from pilot.core.state_machine import (
     SelfApprovalError,
     Stage,
 )
+from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 
 SESSION_COOKIE_NAME = "rp_session"
 #: Readable by the page's own script (not HttpOnly); sent back in CSRF_HEADER_NAME on every write.
@@ -78,7 +82,32 @@ SYSTEM_LABELS: dict[str, str] = {
     "code_repo": "代码仓库（只读）",
     "build_platform": "构建平台",
     "version_relay": "VersionRelay 网关",
+    "model_primary": "判断模型主用密钥（地址写在配置文件里）",
+    "model_backup": "判断模型备用密钥（地址写在配置文件里）",
 }
+
+JUDGE_MODE_LABELS: dict[str, str] = {
+    JudgeMode.MANUAL.value: "人工",
+    JudgeMode.SHADOW.value: "陪跑",
+    JudgeMode.SUGGEST.value: "建议",
+    JudgeMode.AUTO.value: "自动",
+}
+
+#: Why a decision point is asking a person.
+JUDGE_REASONS: dict[str, str] = {
+    "MANUAL_MODE": "这个判断点设为人工，请选择。",
+    "SHADOW": "模型在后台陪跑，它的答案等你选完再显示。",
+    "SUGGESTED": "模型给了建议和依据，由你决定。",
+    "UNSURE": "模型没有把握，请选择。",
+    "MODEL": "模型自动判断的，判错了请在这里改。",
+    "RULE": "按报错规则判断的，判错了请在这里改。",
+    "NO_INPUT": "没有读到日志，请到构建平台查看后选择。",
+    "NO_MODEL": "没有配置模型，请选择。",
+    "MODEL_CHANGED": "模型服务换了型号，成绩要重新攒，请选择。",
+    "ENDPOINT_NOT_INTERNAL": "模型地址不在内网，日志没有发出，请选择并让管理员核对配置。",
+    "DATA_NOT_ALLOWED": "配置的模型不允许接收内部数据，请选择。",
+}
+JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 
 
 class LoginRequest(BaseModel):
@@ -104,6 +133,20 @@ class ApprovalSettingRequest(BaseModel):
 class ManualActionRequest(BaseModel):
     action: str
     confirm: bool = False
+    seen_attempt: int | None = None
+
+
+class AttachBuildRequest(BaseModel):
+    build_id: str
+
+
+class JudgeSettingRequest(BaseModel):
+    judge_id: str
+    mode: JudgeMode
+
+
+class DecisionAnswerRequest(BaseModel):
+    choice: str
 
 
 class SetCredentialRequest(BaseModel):
@@ -119,6 +162,9 @@ class PilotServices:
     def __init__(self, config: PilotConfig) -> None:
         self.config = config
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        # Before anything touches the database: a second copy must not disturb the running one.
+        hold_data_dir(self.config.data_dir)
+        self._stopped = False
         self.redactor = SecretRedactor()
         self.redactor.register_server_dir(self.config.data_dir)
         self.db = Database(self.config.db_path)
@@ -133,12 +179,22 @@ class PilotServices:
         self.initial_admin_password = self.auth.ensure_initial_admin()
         # RB3: steps run in the executor; adapters get credentials only via the provider.
         self.credential_provider = VaultCredentialProvider(self.credentials)
+        self.judge = JudgeService(
+            self.db,
+            self.redactor,
+            self.audit,
+            specs=[JUDGE_BUILD_FAILURE],
+            endpoints=self.config.models,
+            settings=self.config.judges,
+            credentials=self.credential_provider,
+        )
         self.pipeline = PipelineRunner(
             config=self.config,
             store=self.orders,
             credentials=self.credential_provider,
             redactor=self.redactor,
             audit=self.audit,
+            judge=self.judge,
         )
         self.executor = StepExecutor(
             self.orders,
@@ -153,14 +209,24 @@ class PilotServices:
 
     def start_background(self) -> None:
         """Startup recovery: void this host's stale leases, re-check interrupted orders, queue them."""
+        self.judge.forget_old_inputs()
         self.orders.clear_all_leases(owner_prefix=host_owner_prefix())
         self.orders.resume_incomplete_orders(self.pipeline)
         self.executor.submit_runnable()
 
     def shutdown(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
         self.executor.shutdown(wait=False)
+        # While a step or a model answer may still write, the process exit closes the database
+        # (closing a connection another thread is using crashes SQLite) and frees the directory
+        # (a new service must not start next to that work). Steps first: they start judgements.
+        idle = self.executor.is_idle() and self.judge.is_idle()
         self.pipeline.close()
-        self.db.close()
+        if idle:
+            self.db.close()
+            release_data_dir(self.config.data_dir)
 
 
 def _is_same_origin(header_url: str, request: Request) -> bool:
@@ -303,6 +369,10 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             order=order,
             transitions=transitions,
             audit_events=audit_events,
+            build_effect=services.orders.effects.latest(order_id, TRIGGER_BUILD),
+            decision=next(iter(services.judge.for_order(order_id)), None),
+            judge_reasons=JUDGE_REASONS,
+            judge_reason_fallback=JUDGE_REASON_FALLBACK,
             can_approve=can_approve,
             can_manage_credentials=can_manage_credentials,
             stage_labels=STAGE_LABELS,
@@ -334,6 +404,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             audit_events=audit_events,
             two_person_required=services.orders.two_person_required(),
             is_admin=bool(sess and sess.role == "admin"),
+            judges=services.judge.overview(),
+            judge_mode_labels=JUDGE_MODE_LABELS,
         )
         return HTMLResponse(content=html)
 
@@ -426,7 +498,10 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         try:
             order = services.orders.manual_action(
-                order_id, action=body.action, actor=sess.username, confirm=body.confirm
+                order_id, action=body.action,
+                actor=sess.username,
+                confirm=body.confirm,
+                seen_attempt=body.seen_attempt,
             )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
@@ -434,6 +509,27 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)
+        return asdict(order)
+
+    @app.post("/api/orders/{order_id}/attach-build")
+    def api_attach_build(
+        order_id: str,
+        body: AttachBuildRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Settle a build trigger with an unknown outcome by naming the build a person found."""
+        sess = require_session(rp_session)
+        try:
+            order = services.orders.attach_build(
+                order_id, build_id=body.build_id, actor=sess.username
+            )
+        except OrderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="发版单不存在") from exc
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
 
     @app.post("/api/orders/{order_id}/start", status_code=202)
@@ -522,6 +618,48 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             body.two_person_required, actor=sess.username, reason=body.reason
         )
         return {"two_person_required": enabled}
+
+    @app.post("/api/settings/judges")
+    def api_set_judge_mode(
+        body: JudgeSettingRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Who answers a decision point: system administrators only, every change audited."""
+        sess = require_session(rp_session)
+        if sess.role != "admin":
+            services.audit.record(
+                "settings_change",
+                actor=sess.username,
+                action="judge_mode_denied",
+                status_code=403,
+                detail={"role": sess.role},
+            )
+            raise HTTPException(status_code=403, detail="仅系统管理员可切换判断方式")
+        try:
+            services.judge.set_mode(body.judge_id, body.mode, actor=sess.username)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="判断点不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"judges": services.judge.overview()}
+
+    @app.post("/api/decisions/{decision_id}/answer")
+    def api_answer_decision(
+        decision_id: int,
+        body: DecisionAnswerRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """A person's answer: recorded and scored; it starts no step by itself."""
+        sess = require_session(rp_session)
+        try:
+            services.judge.answer(decision_id, body.choice, actor=sess.username)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="判断记录不存在") from exc
+        except AlreadyAnsweredError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"id": decision_id, "choice": body.choice}
 
     @app.get("/api/settings/credentials")
     def api_list_credentials(rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:

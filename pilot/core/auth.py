@@ -105,6 +105,44 @@ class AuthManager:
                 (uname, role, pw_hash, salt, now, now),
             )
 
+    def set_user(self, *, username: str, password: str, role: str, actor: str) -> bool:
+        """Create a user, or give an existing one a new password and role. True when created.
+
+        An existing user's sessions and lockouts end with the old password.
+        """
+        uname = username.strip()
+        if not uname or role not in VALID_ROLES or len(password) < 6:
+            raise ValueError("用户名不能为空，角色须为 operator/approver/admin，密码至少 6 位")
+        self._redactor.register_secret(password)
+        salt = secrets.token_hex(16)
+        now = utc_now_iso()
+        with self._db.transaction() as conn:
+            known = conn.execute("SELECT role FROM users WHERE username = ?", (uname,)).fetchone()
+            if known is not None and known["role"] == "admin" and role != "admin":
+                others = conn.execute(
+                    "SELECT 1 FROM users WHERE role = 'admin' AND username != ?", (uname,)
+                ).fetchone()
+                if others is None:
+                    raise ValueError("这是最后一个管理员，不能改成别的角色")
+            conn.execute(
+                "INSERT INTO users (username, role, password_hash, salt, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(username) DO UPDATE SET role = excluded.role, "
+                "password_hash = excluded.password_hash, salt = excluded.salt, "
+                "updated_at = excluded.updated_at",
+                (uname, role, _hash_password(password, salt), salt, now, now),
+            )
+            conn.execute("DELETE FROM sessions WHERE username = ?", (uname,))
+            conn.execute("DELETE FROM login_failures WHERE username = ?", (uname,))
+            self._audit.record(
+                "credential_change",
+                actor=actor,
+                action="set_user",
+                status_code=200,
+                detail={"user": uname, "role": role, "created": known is None},
+                conn=conn,
+            )
+        return known is None
+
     # --- login lockout -------------------------------------------------------------------
 
     def is_locked(self, username: str, source: str) -> bool:

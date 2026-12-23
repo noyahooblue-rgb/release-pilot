@@ -8,6 +8,9 @@ from typing import Any
 
 import yaml
 
+from pilot.core.judge import JudgeMode, JudgeSetting
+from pilot.core.model_client import ModelEndpoint
+
 DEFAULT_STEP_TIMEOUTS: dict[str, int] = {
     "COLLECT_PLAN": 300,
     "CHECK_MATERIALS": 300,
@@ -16,6 +19,37 @@ DEFAULT_STEP_TIMEOUTS: dict[str, int] = {
     "INGEST": 900,
     "PUBLISHING": 900,
 }
+
+
+def _load_models(raw: Any) -> list[ModelEndpoint]:
+    models: list[ModelEndpoint] = []
+    for item in raw or []:
+        # Only a real YAML true marks a model as internal: "false" in quotes must not.
+        models.append(
+            ModelEndpoint(
+                name=str(item.get("name", "")),
+                base_url=str(item.get("base_url", "")),
+                model=str(item.get("model", "")),
+                internal=item.get("internal") is True,
+                credential=str(item.get("credential", "")),
+                extra_body=dict(item.get("extra_body") or {}),
+                max_tokens=int(item.get("max_tokens", 1024)),
+            )
+        )
+    names = [m.name for m in models]
+    if len(set(names)) != len(names):
+        raise ValueError("models 里有重名的模型")
+    return models
+
+
+def _load_judges(raw: Any) -> dict[str, JudgeSetting]:
+    return {
+        str(judge_id): JudgeSetting(
+            mode=JudgeMode(str(item.get("mode", "manual"))),
+            models=tuple(str(m) for m in item.get("models") or []),
+        )
+        for judge_id, item in (raw or {}).items()
+    }
 
 
 @dataclass
@@ -30,9 +64,9 @@ class PilotConfig:
     max_relay_ingest_concurrency: int = 2
     skippable_stages: list[str] = field(default_factory=list)
     step_timeouts: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_STEP_TIMEOUTS))
-    llm_enabled: bool = False
-    llm_endpoint: str = ""
-    llm_max_log_chars: int = 8000
+    # Models the decision points may ask, and which point asks which (default: none, a person decides).
+    models: list[ModelEndpoint] = field(default_factory=list)
+    judges: dict[str, JudgeSetting] = field(default_factory=dict)
     # RB3 executor: bounded worker pool; each order runs at most one step at a time.
     executor_workers: int = 4
     # RB4: first level of the relay target path (project/batch/type layer/sub-version).
@@ -69,6 +103,8 @@ class PilotConfig:
     @classmethod
     def from_yaml(cls, path: Path) -> PilotConfig:
         raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if raw.get("llm_enabled"):
+            raise ValueError("llm_enabled 已停用，请改用 models 和 judges 两节，见 docs/judge.md")
         timeouts = dict(DEFAULT_STEP_TIMEOUTS)
         if isinstance(raw.get("step_timeouts"), dict):
             for k, v in raw["step_timeouts"].items():
@@ -83,9 +119,8 @@ class PilotConfig:
             max_relay_ingest_concurrency=min(2, max(1, int(raw.get("max_relay_ingest_concurrency", 2)))),
             skippable_stages=[str(s) for s in raw.get("skippable_stages", [])],
             step_timeouts=timeouts,
-            llm_enabled=bool(raw.get("llm_enabled", False)),
-            llm_endpoint=str(raw.get("llm_endpoint", "")),
-            llm_max_log_chars=int(raw.get("llm_max_log_chars", 8000)),
+            models=_load_models(raw.get("models")),
+            judges=_load_judges(raw.get("judges")),
             relay_project=str(raw.get("relay_project", "")).strip(),
             relay_handoff_dir=Path(str(raw["relay_handoff_dir"])) if raw.get("relay_handoff_dir") else None,
             executor_workers=min(16, max(1, int(raw.get("executor_workers", 4)))),

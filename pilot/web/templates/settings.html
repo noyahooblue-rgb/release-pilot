@@ -45,6 +45,34 @@
     </section>
 
     <section class="card">
+      <h2>判断方式</h2>
+      <p class="order-meta">陪跑满 30 个不同案例、每种答案至少 5 个、九成以上答对且没有严重错误，“建议”才生效；不够时按陪跑处理。</p>
+      <div id="rp-judge-toast" class="toast"></div>
+      {% for j in judges %}
+        <form class="order-row rp-judge-form" data-judge-id="{{ j.id }}">
+          <div style="flex:1;min-width:240px">
+            <strong>{{ j.question }}</strong>
+            {% for m in j.models %}
+              <div class="order-meta">{{ m.name }}（{{ "内网" if m.internal else "外网" }}）：{% if m.allowed %}案例 {{ m.cases }} 个（最少的一类 {{ m.rarest }} 个），答对 {{ m.right }} 个，严重错误 {{ m.serious }} 个{% else %}不允许接收内部数据，不会被调用{% endif %}</div>
+            {% else %}
+              <div class="order-meta">没有配置模型，都由人判断。</div>
+            {% endfor %}
+          </div>
+          <div class="form-inline">
+            {% if is_admin %}
+              <select class="input" name="mode" aria-label="判断方式">
+                {% for m in j.modes %}<option value="{{ m }}"{% if m == j.mode %} selected{% endif %}>{{ judge_mode_labels[m] }}</option>{% endfor %}
+              </select>
+              <button class="btn btn-sm" type="submit">保存</button>
+            {% else %}
+              <span class="badge">{{ judge_mode_labels[j.mode] }}</span>
+            {% endif %}
+          </div>
+        </form>
+      {% endfor %}
+    </section>
+
+    <section class="card">
       <h2>外部系统凭据配置（R4 加密存储，绝不回显明文）</h2>
       {% if can_manage_credentials %}
         <div id="rp-cred-toast" class="toast"></div>
@@ -54,13 +82,13 @@
             <div style="flex:1;min-width:240px">
               <div>
                 <strong>{{ system_labels.get(sys_key, sys_key) }}</strong>
-                <span class="badge {% if meta %}badge-ok{% else %}badge-warn{% endif %}">
-                  {{ "已配置" if meta else "未配置" }}
+                <span class="badge {% if meta.configured %}badge-ok{% else %}badge-warn{% endif %}">
+                  {{ "已配置" if meta.configured else "未配置" }}
                 </span>
               </div>
               <div class="order-meta">
-                {% if meta %}
-                  最近更新：{{ meta.updated_at }}（操作人：{{ meta.updated_by }}）
+                {% if meta.configured %}
+                  最近更新：{{ meta.updated_at }}{% if meta.account %}（录入账户：{{ meta.account }}）{% endif %}
                 {% else %}
                   请由管理员录入目标系统连接信息与令牌
                 {% endif %}
@@ -68,7 +96,7 @@
             </div>
             <div class="form-inline">
               <input class="input" name="endpoint" type="text" placeholder="服务地址" value="{{ meta.endpoint if meta else '' }}">
-              <input class="input" name="username" type="text" placeholder="账号（可选）" value="{{ meta.username if meta else '' }}">
+              <input class="input" name="username" type="text" placeholder="账号（{{ '现为 ' ~ meta.username_hint if meta.username_hint else '可选' }}）">
               <input class="input" name="secret" type="password" placeholder="新密码 / 令牌（仅写入不回显）" autocomplete="new-password">
               <button class="btn btn-sm" type="submit">加密保存</button>
             </div>

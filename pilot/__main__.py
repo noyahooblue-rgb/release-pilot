@@ -9,8 +9,12 @@ from pathlib import Path
 
 import uvicorn
 
+from pilot.core.audit import AuditLogger
+from pilot.core.auth import VALID_ROLES, AuthManager
 from pilot.core.config import PilotConfig
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore, current_account
+from pilot.core.db import Database
+from pilot.core.instance_lock import DataDirBusyError
 from pilot.core.sanitize import SecretRedactor
 from pilot.web.app import create_app
 
@@ -38,31 +42,71 @@ def validate_bind_host(host: str, *, allow_lan: bool = False) -> str:
     return host
 
 
+def _secret_on_command_line(argv: list[str]) -> bool:
+    """Refuse it before argparse does: argparse would echo the value back in its error message."""
+    for arg in argv:
+        name = arg.split("=", 1)[0].lower()
+        if name in ("--secret", "--password", "--token", "--passwd"):
+            print(f"不接受在命令行传入 {name}：凭据只从标准输入读取（命令行参数他人可见）", file=sys.stderr)
+            return True
+    return False
+
+
+def _read_secret(prompt: str) -> str:
+    if sys.stdin.isatty():
+        import getpass
+
+        return getpass.getpass(prompt)
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def set_user_command(argv: list[str]) -> int:
+    """Create a workbench user or reset one, from the machine itself (also the first admin)."""
+    if _secret_on_command_line(argv):
+        return 2
+    parser = argparse.ArgumentParser(prog="python -m pilot set-user", description="新建用户或重设密码")
+    parser.add_argument("--data-dir", default=".pilot-data", help="数据目录路径")
+    parser.add_argument("--username", required=True)
+    parser.add_argument("--role", required=True, choices=sorted(VALID_ROLES))
+    args = parser.parse_args(argv)
+    db_path = PilotConfig(data_dir=Path(args.data_dir)).db_path
+    if not db_path.is_file():
+        print(f"没有找到数据库 {db_path}：请核对 --data-dir，并先启动一次服务", file=sys.stderr)
+        return 2
+    password = _read_secret("新密码（不回显）：")
+    if sys.stdin.isatty() and _read_secret("再输一遍：") != password:
+        print("两次输入不一致，未保存", file=sys.stderr)
+        return 2
+    redactor = SecretRedactor()
+    db = Database(db_path)
+    try:
+        created = AuthManager(db, redactor, AuditLogger(db, redactor)).set_user(
+            username=args.username, password=password, role=args.role, actor=f"cli:{current_account()}"
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        db.close()
+    print(f"{'已新建' if created else '已更新'}用户 {args.username.strip()}（{args.role}）")
+    return 0
+
+
 def set_credential_command(argv: list[str]) -> int:
     """Store one credential as the account running this command (run it as the service account).
 
     The secret is read from standard input, never from the command line (which other local
     users can see in the process list) and never echoed.
     """
-    # Refuse a secret on the command line before argparse sees it: argparse would echo the
-    # unrecognised value back in its error message.
-    for arg in argv:
-        name = arg.split("=", 1)[0].lower()
-        if name in ("--secret", "--password", "--token", "--passwd"):
-            print(f"不接受在命令行传入 {name}：凭据只从标准输入读取（命令行参数他人可见）", file=sys.stderr)
-            return 2
+    if _secret_on_command_line(argv):
+        return 2
     parser = argparse.ArgumentParser(prog="python -m pilot set-credential", description="录入凭据")
     parser.add_argument("--data-dir", default=".pilot-data", help="数据目录路径")
     parser.add_argument("--system", required=True, choices=sorted(ALLOWED_CREDENTIAL_SYSTEMS))
     parser.add_argument("--username", default="")
     parser.add_argument("--endpoint", default="")
     args = parser.parse_args(argv)
-    if sys.stdin.isatty():
-        import getpass
-
-        secret = getpass.getpass("凭据（不回显）：")
-    else:
-        secret = sys.stdin.readline().rstrip("\r\n")
+    secret = _read_secret("凭据（不回显）：")
     if not secret.strip():
         print("凭据为空，未保存", file=sys.stderr)
         return 2
@@ -83,10 +127,13 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["set-credential"]:
         return set_credential_command(argv[1:])
+    if argv[:1] == ["set-user"]:
+        return set_user_command(argv[1:])
     parser = argparse.ArgumentParser(description="ReleasePilot 发版工作台")
-    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
-    parser.add_argument("--port", type=int, default=8088, help="监听端口（默认 8088）")
-    parser.add_argument("--data-dir", default=".pilot-data", help="数据目录路径")
+    parser.add_argument("--config", help="配置文件（YAML）；下面三项写了就以命令行为准")
+    parser.add_argument("--host", help="监听地址（默认 127.0.0.1）")
+    parser.add_argument("--port", type=int, help="监听端口（默认 8088）")
+    parser.add_argument("--data-dir", help="数据目录路径（默认 .pilot-data）")
     parser.add_argument(
         "--allow-lan",
         action="store_true",
@@ -95,14 +142,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        bind_host = validate_bind_host(args.host, allow_lan=args.allow_lan)
-    except ValueError as exc:
+        cfg = PilotConfig.from_yaml(Path(args.config)) if args.config else PilotConfig(port=8088)
+        bind_host = validate_bind_host(args.host or cfg.host, allow_lan=args.allow_lan)
+    except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-
-    cfg = PilotConfig(data_dir=Path(args.data_dir))
-    app = create_app(cfg)
-    uvicorn.run(app, host=bind_host, port=args.port)
+    if args.data_dir:
+        cfg.data_dir = Path(args.data_dir)
+    try:
+        app = create_app(cfg)
+    except DataDirBusyError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    uvicorn.run(app, host=bind_host, port=args.port or cfg.port)
     return 0
 
 

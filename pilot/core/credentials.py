@@ -41,6 +41,8 @@ ALLOWED_CREDENTIAL_SYSTEMS = frozenset(
         "code_repo",
         "build_platform",
         "version_relay",
+        "model_primary",
+        "model_backup",
     }
 )
 

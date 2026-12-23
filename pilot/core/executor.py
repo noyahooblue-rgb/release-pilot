@@ -93,6 +93,11 @@ class StepExecutor:
                 n += 1
         return n
 
+    def is_idle(self) -> bool:
+        """No step is queued or running."""
+        with self._lock:
+            return not self._queued
+
     def shutdown(self, *, wait: bool = True) -> None:
         with self._lock:
             self._closed = True

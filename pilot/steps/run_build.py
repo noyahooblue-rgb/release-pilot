@@ -11,13 +11,27 @@ from pilot.adapters.build_platform import (
     BuildCredentialError,
     BuildDisabledError,
     BuildLabelConfig,
+    BuildOutcomeUnknownError,
     BuildPlatformClient,
     BuildPlatformError,
 )
 from pilot.adapters.code_repo import CodeRepoClient
+from pilot.core.effects import (
+    TRIGGER_BUILD,
+    EffectElsewhereError,
+    EffectState,
+    EffectUncertainError,
+)
+from pilot.core.judge import JudgeService
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import Order, OrderStore, Stage
-from pilot.steps.failure_analysis import LLMAnalysisConfig, analyze_build_failure
+from pilot.steps.failure_analysis import (
+    CATEGORY_ADVICE,
+    JUDGE_BUILD_FAILURE,
+    LLMAnalysisConfig,
+    analyze_build_failure,
+    excerpt_log,
+)
 
 
 def run_build_step(
@@ -31,6 +45,7 @@ def run_build_step(
     actor: str = "system",
     code_repo: CodeRepoClient | None = None,
     llm_config: LLMAnalysisConfig | None = None,
+    judge: JudgeService | None = None,
     batch: str | None = None,
     region: str | None = None,
     build_type: str | None = None,
@@ -55,53 +70,76 @@ def run_build_step(
             evidence={"stage": Stage.BUILD.value},
         )
 
-    # Duplicate-trigger guard: reuse persisted external_ref if already triggered before crash/retry.
+    # Never trigger twice: reuse the stored id, else ask the effect log for permission to send.
     build_id = order.external_ref.strip()
     if not build_id:
-        try:
-            triggered = build_client.trigger_build(
-                version=order.version_name,
-                batch=batch or label_config.default_batch,
-                region=region or label_config.default_region,
-                build_type=build_type or label_config.default_type,
-                modules=modules,
-                label_config=label_config,
-            )
-        except BuildCredentialError as exc:
+        def uncertain(why: str) -> Order:
             return store.fail_to_needs_action(
                 order_id,
-                reason_code="BUILD_CREDENTIAL",
-                reason_message=str(exc),
+                reason_code="BUILD_TRIGGER_UNCERTAIN",
+                reason_message=(
+                    f"{why}。平台不会自动重新触发。请到构建平台查看：找到这次构建就回填构建编号；"
+                    "确认没有这次构建，再点“重新构建”"
+                ),
                 actor=actor,
-                evidence={"source": "build_platform"},
-            )
-        except BuildDisabledError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="BUILD_DISABLED",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"source": "build_platform"},
-            )
-        except BuildPlatformError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="BUILD_TRIGGER_FAILED",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"source": "build_platform"},
+                evidence={"source": "build_platform", "modules": modules},
             )
 
-        build_id = str(triggered.get("build_id", "")).strip()
-        if not build_id:
+        try:
+            effect = store.effects.begin(order_id, TRIGGER_BUILD)
+        except EffectUncertainError:
+            return uncertain("上一次触发构建后没有拿到结果，构建可能已经开始")
+        except EffectElsewhereError as exc:
+            other = exc.effect
+            found = f"构建编号 {other.external_ref}" if other.external_ref else "没有拿到构建编号"
             return store.fail_to_needs_action(
                 order_id,
-                reason_code="BUILD_TRIGGER_FAILED",
-                reason_message="构建平台未返回有效构建编号",
+                reason_code="BUILD_EXISTS_ELSEWHERE",
+                reason_message=(
+                    f"同一版本的发版单 {other.order_id} 已经触发过构建（{found}），那次构建可能仍在跑。"
+                    "要沿用就回填构建编号；确认要重新出包，再点“重新构建”"
+                ),
                 actor=actor,
-                evidence={"source": "build_platform"},
+                evidence={"other_order": other.order_id, "build_id": other.external_ref},
             )
-        # Persist external_ref immediately in WAL before polling so crash resume never double-triggers.
+        if effect.state == EffectState.CONFIRMED:
+            build_id = effect.external_ref
+        else:
+            try:
+                triggered = build_client.trigger_build(
+                    version=order.version_name,
+                    batch=batch or label_config.default_batch,
+                    region=region or label_config.default_region,
+                    build_type=build_type or label_config.default_type,
+                    modules=modules,
+                    label_config=label_config,
+                )
+            except BuildOutcomeUnknownError as exc:
+                store.effects.mark_unknown(effect)
+                return uncertain(str(exc))
+            except BuildPlatformError as exc:
+                store.effects.reject(effect)
+                reason_code = "BUILD_TRIGGER_FAILED"
+                if isinstance(exc, BuildCredentialError):
+                    reason_code = "BUILD_CREDENTIAL"
+                elif isinstance(exc, BuildDisabledError):
+                    reason_code = "BUILD_DISABLED"
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code=reason_code,
+                    reason_message=str(exc),
+                    actor=actor,
+                    evidence={"source": "build_platform"},
+                )
+            build_id = str(triggered["build_id"])
+            if not store.effects.confirm(effect, build_id):
+                # A person settled this attempt while the request was on its way: theirs stands,
+                # but the build this request started is running and must be findable.
+                now = store.effects.latest(order_id, TRIGGER_BUILD)
+                if now is None or now.external_ref != build_id:
+                    store.record_unused_build(order_id, build_id=build_id, attempt=effect.attempt)
+                return store.get_order(order_id)
+        # The effect log already holds the id; this copy is what polling and the pages read.
         order = store.update_checkpoint(
             order_id,
             checkpoint="BUILD_TRIGGERED",
@@ -129,6 +167,17 @@ def run_build_step(
                 reason_message=str(exc),
                 actor=actor,
                 evidence={"build_id": build_id},
+            )
+
+        labels = status_data.get("labels")
+        seen_version = str(labels.get("version", "")).strip() if isinstance(labels, dict) else ""
+        if seen_version and seen_version != order.version_name:
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="BUILD_VERSION_MISMATCH",
+                reason_message=f"构建 {build_id} 属于版本 {seen_version}，不是本单版本，已停止",
+                actor=actor,
+                evidence={"build_id": build_id, "build_version": seen_version},
             )
 
         status = str(status_data.get("status", "")).lower()
@@ -186,13 +235,28 @@ def run_build_step(
                 code_repo=code_repo,
                 llm_config=llm_config,
             )
-            reason_code = f"BUILD_FAILED_{analysis.category.upper()}"
+            category, label, advice = analysis.category, analysis.label_zh, analysis.action_hint_zh
             evidence = analysis.to_evidence()
             evidence["build_id"] = build_id
+            if judge is not None:
+                # Redact the whole log before cutting it: a cut could split a secret in two.
+                verdict = judge.decide(
+                    JUDGE_BUILD_FAILURE.id,
+                    excerpt_log(redactor.redact(log_text, scrub_paths=True)),
+                    rule_choice=category if category in CATEGORY_ADVICE else "",
+                    order_id=order_id,
+                )
+                evidence["decision_id"] = verdict.decision_id
+                if verdict.source == "model":
+                    # Only names the likely owner; whether to build again is still a person's call.
+                    category = verdict.choice
+                    label, advice = CATEGORY_ADVICE[category]
+                    evidence["category"] = category
+            reason_code = f"BUILD_FAILED_{category.upper()}"
             return store.fail_to_needs_action(
                 order_id,
                 reason_code=reason_code,
-                reason_message=f"构建失败（{analysis.label_zh}）：{analysis.action_hint_zh}",
+                reason_message=f"构建失败（{label}）：{advice}",
                 actor=actor,
                 evidence=evidence,
             )

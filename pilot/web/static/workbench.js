@@ -83,10 +83,56 @@
         await postJson("/api/orders/" + encodeURIComponent(orderId) + "/action", {
           action,
           confirm: confirmText !== "",
+          seen_attempt: btn.dataset.seenAttempt ? Number(btn.dataset.seenAttempt) : null,
         });
         window.location.reload();
       } catch (err) {
         showToast(toast, err.message, true);
+      }
+    });
+  });
+
+  document.querySelectorAll(".rp-attach-build-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const toast = document.getElementById("rp-detail-toast");
+      const input = document.getElementById("rp-build-id");
+      btn.disabled = true;
+      try {
+        await postJson("/api/orders/" + encodeURIComponent(btn.dataset.orderId) + "/attach-build", {
+          build_id: input ? input.value : "",
+        });
+        window.location.reload();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(toast, err.message, true);
+      }
+    });
+  });
+
+  document.querySelectorAll(".rp-decision-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await postJson("/api/decisions/" + encodeURIComponent(btn.dataset.decisionId) + "/answer", {
+          choice: btn.dataset.choice,
+        });
+        window.location.reload();
+      } catch (err) {
+        showToast(document.getElementById("rp-detail-toast"), err.message, true);
+      }
+    });
+  });
+
+  document.querySelectorAll(".rp-judge-form").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await postJson("/api/settings/judges", {
+          judge_id: form.dataset.judgeId,
+          mode: form.querySelector('select[name="mode"]').value,
+        });
+        window.location.reload();
+      } catch (err) {
+        showToast(document.getElementById("rp-judge-toast"), err.message, true);
       }
     });
   });

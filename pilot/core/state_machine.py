@@ -13,6 +13,17 @@ from typing import Any, Protocol
 from pilot.core.audit import AuditLogger, utc_now_iso
 from pilot.core.config import PilotConfig
 from pilot.core.db import Database
+from pilot.core.effects import (
+    EXTERNAL_REF_RE,
+    TRIGGER_BUILD,
+    UNRESOLVED,
+    EffectLog,
+    EffectState,
+    elsewhere_in_tx,
+    insert_in_tx,
+    latest_in_tx,
+    set_state_in_tx,
+)
 from pilot.core.sanitize import SecretRedactor
 
 
@@ -175,6 +186,7 @@ class OrderStore:
         self._config = config
         self._redactor = redactor
         self._audit = audit
+        self.effects = EffectLog(db)
 
     def _clean_text(self, text: str) -> str:
         return self._redactor.redact(text, scrub_paths=True)
@@ -275,74 +287,99 @@ class OrderStore:
         reason_message: str = "",
         evidence: dict[str, Any] | None = None,
     ) -> Order:
-        now = utc_now_iso()
         with self._db.transaction() as conn:
-            row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-            if row is None:
-                raise OrderNotFoundError(order_id)
-            cur = _row_to_order(row)
-            allowed = ALLOWED_TRANSITIONS.get(cur.stage, frozenset())
-            if to_stage not in allowed:
-                raise InvalidTransitionError(
-                    f"illegal transition {cur.stage.value} -> {to_stage.value}"
-                )
-
-            new_failed_stage = cur.stage.value if to_stage == Stage.NEEDS_ACTION else ""
-            new_ext_ref = cur.external_ref if external_ref is None else external_ref
-            if to_stage != cur.stage and to_stage != Stage.NEEDS_ACTION and external_ref is None:
-                # Moving to a new stage clears stale external_ref unless explicitly passed.
-                new_ext_ref = ""
-            clean_msg = self._clean_text(reason_message)
-            ev_json = self._clean_evidence(evidence)
-            step_started = now if to_stage in ACTIVE_EXECUTION_STAGES else cur.step_started_at
-
-            conn.execute(
-                "UPDATE orders SET stage = ?, checkpoint = ?, external_ref = ?, "
-                "failed_stage = ?, reason_code = ?, reason_message = ?, evidence_json = ?, "
-                "step_started_at = ?, updated_at = ? WHERE id = ?",
-                (
-                    to_stage.value,
-                    checkpoint,
-                    new_ext_ref,
-                    new_failed_stage,
-                    reason_code,
-                    clean_msg,
-                    ev_json,
-                    step_started,
-                    now,
-                    order_id,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO order_transitions "
-                "(order_id, from_stage, to_stage, checkpoint, actor, reason_code, evidence_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    order_id,
-                    cur.stage.value,
-                    to_stage.value,
-                    checkpoint,
-                    actor,
-                    reason_code,
-                    ev_json,
-                    now,
-                ),
-            )
-            self._audit.record(
-                "state_transition",
+            self._transition_in_tx(
+                conn,
+                order_id,
+                to_stage,
                 actor=actor,
-                order_id=order_id,
-                action=f"{cur.stage.value}->{to_stage.value}",
-                status_code=200,
-                detail={
-                    "from": cur.stage.value,
-                    "to": to_stage.value,
-                    "checkpoint": checkpoint,
-                    "reason_code": reason_code,
-                },
-                conn=conn,
+                checkpoint=checkpoint,
+                external_ref=external_ref,
+                reason_code=reason_code,
+                reason_message=reason_message,
+                evidence=evidence,
             )
         return self.get_order(order_id)
+
+    def _transition_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        order_id: str,
+        to_stage: Stage,
+        *,
+        actor: str,
+        checkpoint: str = "",
+        external_ref: str | None = None,
+        reason_code: str = "",
+        reason_message: str = "",
+        evidence: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            raise OrderNotFoundError(order_id)
+        cur = _row_to_order(row)
+        allowed = ALLOWED_TRANSITIONS.get(cur.stage, frozenset())
+        if to_stage not in allowed:
+            raise InvalidTransitionError(
+                f"illegal transition {cur.stage.value} -> {to_stage.value}"
+            )
+
+        new_failed_stage = cur.stage.value if to_stage == Stage.NEEDS_ACTION else ""
+        new_ext_ref = cur.external_ref if external_ref is None else external_ref
+        if to_stage != cur.stage and to_stage != Stage.NEEDS_ACTION and external_ref is None:
+            # Moving to a new stage clears stale external_ref unless explicitly passed.
+            new_ext_ref = ""
+        clean_msg = self._clean_text(reason_message)
+        ev_json = self._clean_evidence(evidence)
+        step_started = now if to_stage in ACTIVE_EXECUTION_STAGES else cur.step_started_at
+
+        conn.execute(
+            "UPDATE orders SET stage = ?, checkpoint = ?, external_ref = ?, "
+            "failed_stage = ?, reason_code = ?, reason_message = ?, evidence_json = ?, "
+            "step_started_at = ?, updated_at = ? WHERE id = ?",
+            (
+                to_stage.value,
+                checkpoint,
+                new_ext_ref,
+                new_failed_stage,
+                reason_code,
+                clean_msg,
+                ev_json,
+                step_started,
+                now,
+                order_id,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO order_transitions "
+            "(order_id, from_stage, to_stage, checkpoint, actor, reason_code, evidence_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                order_id,
+                cur.stage.value,
+                to_stage.value,
+                checkpoint,
+                actor,
+                reason_code,
+                ev_json,
+                now,
+            ),
+        )
+        self._audit.record(
+            "state_transition",
+            actor=actor,
+            order_id=order_id,
+            action=f"{cur.stage.value}->{to_stage.value}",
+            status_code=200,
+            detail={
+                "from": cur.stage.value,
+                "to": to_stage.value,
+                "checkpoint": checkpoint,
+                "reason_code": reason_code,
+            },
+            conn=conn,
+        )
 
     def update_plan(
         self,
@@ -429,10 +466,111 @@ class OrderStore:
             evidence=evidence,
         )
 
+    def attach_build(self, order_id: str, *, build_id: str, actor: str) -> Order:
+        """A person found the build that belongs to this order: poll that one, trigger none.
+
+        Allowed after a trigger with no known outcome, and to take over the build that an earlier,
+        finished order of the same version started.
+        """
+        ref = build_id.strip()
+        if not EXTERNAL_REF_RE.fullmatch(ref):
+            raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+            others = elsewhere_in_tx(conn, order_id, TRIGGER_BUILD)
+            unresolved = effect is not None and effect.state in UNRESOLVED
+            taking_over = bool(others) and (effect is None or effect.state != EffectState.CONFIRMED)
+            if (
+                cur.stage != Stage.NEEDS_ACTION
+                or cur.failed_stage != Stage.BUILD.value
+                or not (unresolved or taking_over)
+            ):
+                raise InvalidTransitionError("只有触发结果不明的构建可以回填构建编号")
+            # Orders of this very version may hand the build on, however often it changed hands.
+            owner = conn.execute(
+                "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
+                "WHERE e.action = ? AND e.external_ref = ? AND o.version_name != ?",
+                (TRIGGER_BUILD, ref, cur.version_name),
+            ).fetchone()
+            if owner is not None:
+                raise ValueError("这个构建编号已属于另一张发版单，请重新核对")
+            for other in others:
+                set_state_in_tx(conn, other.id, EffectState.ABANDONED)
+            if unresolved and effect is not None:
+                set_state_in_tx(conn, effect.id, EffectState.CONFIRMED, ref)
+            else:
+                insert_in_tx(conn, order_id, TRIGGER_BUILD, EffectState.CONFIRMED, ref)
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                target_system="build_platform",
+                action="attach_build",
+                status_code=200,
+                detail={"build_id": ref, "taken_from": [o.order_id for o in others]},
+                conn=conn,
+            )
+            self._transition_in_tx(
+                conn,
+                order_id,
+                Stage.BUILD,
+                actor=actor,
+                checkpoint="MANUAL_ATTACH_BUILD",
+                external_ref=ref,
+                evidence={"manual_action": "attach_build", "actor": actor},
+            )
+        return self.get_order(order_id)
+
+    def record_unused_build(self, order_id: str, *, build_id: str, attempt: int) -> None:
+        self._audit.record(
+            "external_call",
+            actor="system",
+            order_id=order_id,
+            target_system="build_platform",
+            action="build_started_but_unused",
+            status_code=200,
+            detail={"build_id": build_id, "attempt": attempt},
+        )
+
+    @staticmethod
+    def _order_in_tx(conn: sqlite3.Connection, order_id: str) -> Order:
+        row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            raise OrderNotFoundError(order_id)
+        return _row_to_order(row)
+
     def manual_action(
-        self, order_id: str, *, action: str, actor: str, confirm: bool = False
+        self,
+        order_id: str,
+        *,
+        action: str,
+        actor: str,
+        confirm: bool = False,
+        seen_attempt: int | None = None,
     ) -> Order:
-        cur = self.get_order(order_id)
+        """A person's decision about a stopped order; checked and applied in one transaction.
+
+        ``seen_attempt`` is the build attempt the person was looking at. A page opened before
+        somebody else built again must not start yet another build.
+        """
+        with self._db.transaction() as conn:
+            self._manual_action_in_tx(
+                conn, order_id, action=action, actor=actor, confirm=confirm, seen_attempt=seen_attempt
+            )
+        return self.get_order(order_id)
+
+    def _manual_action_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        order_id: str,
+        *,
+        action: str,
+        actor: str,
+        confirm: bool,
+        seen_attempt: int | None,
+    ) -> None:
+        cur = self._order_in_tx(conn, order_id)
         if cur.stage != Stage.NEEDS_ACTION:
             raise InvalidTransitionError(
                 f"manual action '{action}' requires stage NEEDS_ACTION, got {cur.stage.value}"
@@ -468,6 +606,29 @@ class OrderStore:
         else:
             raise ValueError(f"unknown manual action: {action}")
 
+        effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+        if action == "rebuild":
+            attempt = effect.attempt if effect is not None else 0
+            if seen_attempt is not None and seen_attempt != attempt:
+                raise InvalidTransitionError("这张单在你打开页面后又构建过，请刷新页面再决定")
+            if effect is not None:
+                set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+            for other in elsewhere_in_tx(conn, order_id, TRIGGER_BUILD):
+                set_state_in_tx(conn, other.id, EffectState.ABANDONED)
+        elif (
+            action == "rollback"
+            and failed in {Stage.BUILD, Stage.CHECK_MATERIALS, Stage.PACKAGE}
+            and effect is not None
+            and effect.state == EffectState.CONFIRMED
+        ):
+            # Going back past BUILD means a new build. An unknown outcome is left as it is: only
+            # "rebuild" settles that.
+            if not confirm:
+                raise ValueError(
+                    f"退回后会重新触发一次构建（现有构建 {effect.external_ref}），需要确认（confirm=true）"
+                )
+            set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+
         self._audit.record(
             "manual_action",
             actor=actor,
@@ -479,8 +640,10 @@ class OrderStore:
                 "target_stage": target.value,
                 **({"dropped_external_ref": cur.external_ref} if action == "rebuild" else {}),
             },
+            conn=conn,
         )
-        return self.transition(
+        self._transition_in_tx(
+            conn,
             order_id,
             target,
             actor=actor,

@@ -52,6 +52,46 @@ CREATE TABLE IF NOT EXISTS order_transitions (
 
 CREATE INDEX IF NOT EXISTS idx_transitions_order_id ON order_transitions(order_id);
 
+CREATE TABLE IF NOT EXISTS effects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    external_ref TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(order_id, action, attempt),
+    FOREIGN KEY(order_id) REFERENCES orders(id)
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL DEFAULT '',
+    judge_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    choice TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    reason_code TEXT NOT NULL DEFAULT '',
+    prompt_version TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    case_key TEXT NOT NULL DEFAULT '',
+    input_text TEXT NOT NULL DEFAULT '',
+    model_choice TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    model_key TEXT NOT NULL DEFAULT '',
+    served_model TEXT NOT NULL DEFAULT '',
+    quotes_json TEXT NOT NULL DEFAULT '[]',
+    calls_json TEXT NOT NULL DEFAULT '[]',
+    human_choice TEXT NOT NULL DEFAULT '',
+    human_actor TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    answered_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_order ON decisions(order_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_score ON decisions(judge_id, model_key);
+
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('operator', 'approver', 'admin')),
