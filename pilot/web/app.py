@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
+from starlette.requests import ClientDisconnect
 
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import LOGIN_LOCK_MINUTES, AuthManager, LoginLockedError, UserSession
@@ -22,6 +26,13 @@ from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
 from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
+from pilot.core.human_steps import (
+    AFTER_PUBLISH,
+    HUMAN_TASK,
+    MANUAL_STEPS,
+    open_tasks,
+    result_fillers,
+)
 from pilot.core.instance_lock import hold_data_dir, release_data_dir
 from pilot.core.judge import AlreadyAnsweredError, JudgeMode, JudgeService
 from pilot.core.pipeline import PipelineRunner
@@ -35,6 +46,11 @@ from pilot.core.state_machine import (
     Stage,
 )
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
+from pilot.steps.guide import build_guide, guide_text
+from pilot.steps.manual_results import COLUMNS, finish_upload
+
+#: One handed-over file; the packaging step has its own limits for what a zip may expand to.
+MAX_UPLOAD_BYTES = 16 * 1024**3
 
 SESSION_COOKIE_NAME = "rp_session"
 #: Readable by the page's own script (not HttpOnly); sent back in CSRF_HEADER_NAME on every write.
@@ -110,6 +126,12 @@ JUDGE_REASONS: dict[str, str] = {
 JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 
 
+#: Written by a step or an approval, never by whoever opens an order.
+STEP_RESULT_KEYS = frozenset(
+    {"approval", "tasks", "material_check", "build", "package", "ingest", "publish"}
+)
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str
@@ -138,6 +160,15 @@ class ManualActionRequest(BaseModel):
 
 class AttachBuildRequest(BaseModel):
     build_id: str
+
+
+class ManualResultRequest(BaseModel):
+    step: str
+    data: dict[str, Any] = {}
+
+
+class TaskResultRequest(BaseModel):
+    result: str
 
 
 class JudgeSettingRequest(BaseModel):
@@ -310,6 +341,17 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="请先登录")
         return sess
 
+    @contextmanager
+    def order_errors() -> Iterator[None]:
+        try:
+            yield
+        except OrderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="发版单不存在") from exc
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.exception_handler(Exception)
     async def sanitized_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
         msg = services.redactor.redact(str(exc), scrub_paths=True)
@@ -345,6 +387,12 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             stage_labels=STAGE_LABELS,
             stage_badge_class=_stage_badge_class,
             two_person_required=services.orders.two_person_required(),
+            needs_batch=bool(cfg.relay_project),
+            tasks_left={
+                o.id: len(open_tasks(cfg.human_tasks, o.plan, AFTER_PUBLISH))
+                for o in orders
+                if o.stage == Stage.PUBLISHED
+            },
         )
         return HTMLResponse(content=html)
 
@@ -369,6 +417,25 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             order=order,
             transitions=transitions,
             audit_events=audit_events,
+            guide=build_guide(order, cfg),
+            manual_step=order.failed_stage in MANUAL_STEPS and order.reason_code != HUMAN_TASK,
+            open_task=next(
+                iter(
+                    open_tasks(
+                        cfg.human_tasks,
+                        order.plan,
+                        AFTER_PUBLISH if order.stage == Stage.PUBLISHED else order.failed_stage,
+                    )
+                ),
+                None,
+            )
+            if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
+            else None,
+            entry_columns=COLUMNS,
+            inbox_files=services.pipeline.manual.inbox(order_id).files(),
+            fillers=sorted(result_fillers(order.plan)),
+            two_person_required=services.orders.two_person_required(),
+            skippable=order.failed_stage in cfg.skippable_stages,
             build_effect=services.orders.effects.latest(order_id, TRIGGER_BUILD),
             decision=next(iter(services.judge.for_order(order_id)), None),
             judge_reasons=JUDGE_REASONS,
@@ -464,6 +531,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         rp_session: str | None = Cookie(default=None),
     ) -> dict[str, Any]:
         sess = require_session(rp_session)
+        written_by_steps = STEP_RESULT_KEYS & body.plan.keys()
+        if written_by_steps:
+            raise HTTPException(status_code=400, detail=f"开单时不能带步骤结果：{'、'.join(sorted(written_by_steps))}")
         try:
             order = services.orders.create_order(
                 version_name=body.version_name,
@@ -531,6 +601,86 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
+
+    @app.post("/api/orders/{order_id}/manual-result")
+    def api_manual_result(
+        order_id: str,
+        body: ManualResultRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """The result of a step a person did; checked by the same rules as the program's."""
+        sess = require_session(rp_session)
+        with order_errors():
+            order = services.pipeline.manual.submit(
+                order_id, step=body.step, actor=sess.username, data=body.data
+            )
+        if order.stage in RUNNABLE_STAGES:
+            services.executor.submit(order_id, actor=sess.username)
+        return asdict(order)
+
+    @app.post("/api/orders/{order_id}/tasks/{task_id}")
+    def api_finish_task(
+        order_id: str,
+        task_id: str,
+        body: TaskResultRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        sess = require_session(rp_session)
+        with order_errors():
+            order = services.orders.finish_task(
+                order_id, task_id, actor=sess.username, result=body.result
+            )
+        if order.stage in RUNNABLE_STAGES:
+            services.executor.submit(order_id, actor=sess.username)
+        return asdict(order)
+
+    @app.put("/api/orders/{order_id}/files/{name}", status_code=201)
+    async def api_hand_over_file(
+        order_id: str,
+        name: str,
+        request: Request,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Receive one file (raw body) for a step done by hand; replaces a file of the same name."""
+        sess = require_session(rp_session)
+        with order_errors():
+            order = services.orders.get_order(order_id)
+            if order.stage != Stage.NEEDS_ACTION:
+                raise InvalidTransitionError("只有等待人工处理的发版单可以上传文件")
+            partial, final = services.pipeline.manual.inbox(order_id).start(name)
+        size = 0
+        try:
+            with partial.open("wb") as fh:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="文件太大")
+                    await run_in_threadpool(fh.write, chunk)
+            finish_upload(partial, final)
+        except ClientDisconnect as exc:
+            raise HTTPException(status_code=400, detail="上传中断，请重传") from exc
+        finally:
+            partial.unlink(missing_ok=True)
+        services.audit.record(
+            "manual_action",
+            actor=sess.username,
+            order_id=order_id,
+            action="hand_over_file",
+            status_code=201,
+            detail={"file": name, "size": size},
+        )
+        return {"name": name, "size": size}
+
+    @app.get("/api/orders/{order_id}/guide")
+    def api_guide(order_id: str, rp_session: str | None = Cookie(default=None)) -> Response:
+        require_session(rp_session)
+        with order_errors():
+            order = services.orders.get_order(order_id)
+        return Response(
+            guide_text(order, cfg),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{order.id}.md"'},
+        )
 
     @app.post("/api/orders/{order_id}/start", status_code=202)
     def api_start_order(

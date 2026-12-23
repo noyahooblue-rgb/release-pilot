@@ -58,12 +58,16 @@
       const toast = document.getElementById("rp-create-toast");
       const verInput = document.getElementById("rp-version-name");
       const version_name = verInput.value.trim();
+      const batch = document.getElementById("rp-batch").value.trim();
       if (!version_name) {
         showToast(toast, "请输入目标版本号", true);
         return;
       }
       try {
-        const order = await postJson("/api/orders", { version_name });
+        const order = await postJson("/api/orders", {
+          version_name,
+          plan: batch ? { batch } : {},
+        });
         showToast(toast, "已创建发版单：" + order.id, false);
         window.location.href = "/orders/" + encodeURIComponent(order.id);
       } catch (err) {
@@ -108,6 +112,77 @@
       }
     });
   });
+
+  function uploadFile(orderId, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest(); // fetch() cannot report upload progress
+      xhr.open("PUT", "/api/orders/" + encodeURIComponent(orderId) + "/files/" + encodeURIComponent(file.name));
+      xhr.setRequestHeader("X-CSRF-Token", csrfToken());
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress(Math.floor((e.loaded / e.total) * 100));
+      };
+      xhr.onerror = () => reject(new Error("上传中断，请重传"));
+      xhr.onload = () => {
+        if (xhr.status < 300) return resolve();
+        let detail = "上传失败（HTTP " + xhr.status + "）";
+        try {
+          detail = JSON.parse(xhr.responseText).detail || detail;
+        } catch (_e) {
+          /* keep the generic text */
+        }
+        reject(new Error(detail));
+      };
+      xhr.send(file);
+    });
+  }
+
+  const manualForm = document.getElementById("rp-manual-form");
+  if (manualForm) {
+    manualForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const toast = document.getElementById("rp-manual-toast");
+      const button = manualForm.querySelector('button[type="submit"]');
+      const data = {};
+      manualForm.querySelectorAll("[data-field]").forEach((el) => {
+        data[el.dataset.field] = el.type === "checkbox" ? el.checked : el.value;
+      });
+      button.disabled = true;
+      try {
+        const picker = manualForm.querySelector('input[type="file"]');
+        for (const file of picker ? picker.files : []) {
+          await uploadFile(manualForm.dataset.orderId, file, (pct) =>
+            showToast(toast, "正在上传 " + file.name + "：" + pct + "%", false));
+          if (!picker.multiple) data.file = file.name;
+        }
+        showToast(toast, "正在核对", false);
+        await postJson("/api/orders/" + encodeURIComponent(manualForm.dataset.orderId) + "/manual-result", {
+          step: manualForm.dataset.step,
+          data,
+        });
+        window.location.reload();
+      } catch (err) {
+        button.disabled = false;
+        showToast(toast, err.message, true);
+      }
+    });
+  }
+
+  const taskForm = document.getElementById("rp-task-form");
+  if (taskForm) {
+    taskForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await postJson(
+          "/api/orders/" + encodeURIComponent(taskForm.dataset.orderId) +
+            "/tasks/" + encodeURIComponent(taskForm.dataset.taskId),
+          { result: document.getElementById("rp-task-result").value },
+        );
+        window.location.reload();
+      } catch (err) {
+        showToast(document.getElementById("rp-task-toast"), err.message, true);
+      }
+    });
+  }
 
   document.querySelectorAll(".rp-decision-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {

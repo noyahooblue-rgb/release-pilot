@@ -62,6 +62,7 @@
         <h2>新建发版单</h2>
         <form id="rp-create-order-form" class="form-inline">
           <input id="rp-version-name" class="input" type="text" placeholder="目标版本号，例如 DEMO-G-APP_V01.1Y_B44.10" required>
+          <input id="rp-batch" class="input" type="text" maxlength="128" placeholder="批次，例如 B44{{ '' if needs_batch else '（可不填）' }}"{% if needs_batch %} required{% endif %}>
           <button class="btn" type="submit">创建发版单</button>
         </form>
         <div id="rp-create-toast" class="toast"></div>
@@ -78,6 +79,7 @@
                 <a href="/orders/{{ o.id }}"><strong>{{ o.version_name }}</strong></a>
                 <span class="badge {{ stage_badge_class(o.stage.value) }}">{{ stage_labels.get(o.stage.value, o.stage.value) }}</span>
                 <span class="badge">{{ o.stage.value }}</span>
+                {% if tasks_left.get(o.id) %}<span class="badge badge-warn">还有 {{ tasks_left[o.id] }} 件人工事项</span>{% endif %}
               </div>
               <div class="order-meta">
                 单号：{{ o.id }} · 创建人：{{ o.created_by }}{% if o.reason_code %} · 阻塞原因：{{ o.reason_code }}{% endif %}

@@ -1,0 +1,88 @@
+"""Which steps people do, and the site's own tasks between the steps.
+
+A step in ``manual`` mode is not run by the program: the order stops and waits for a person's
+result, which passes the same checks as the program's. A human task is work outside this platform
+(confirm a version, file a report) that must be recorded before a step may start, or after publishing.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+#: Steps that may be switched to manual. Packaging always runs here: only files hashed by the
+#: program may go into a release.
+MANUAL_STEPS = ("COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "INGEST", "PUBLISHING")
+STEP_ORDER = ("COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "PACKAGE", "INGEST", "PUBLISHING")
+AFTER_PUBLISH = "DONE"
+
+#: Why an order waits although nothing went wrong.
+MANUAL_STEP = "MANUAL_STEP"
+HUMAN_TASK = "HUMAN_TASK"
+
+_TASK_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+@dataclass(frozen=True)
+class HumanTask:
+    id: str
+    name: str
+    before: str
+    how: str = ""
+
+    def __post_init__(self) -> None:
+        if not _TASK_ID_RE.fullmatch(self.id):
+            raise ValueError(f"人工事项编号只能用小写字母、数字和下划线：{self.id}")
+        if not self.name.strip():
+            raise ValueError(f"人工事项 {self.id} 没有名称")
+        if self.before not in (*STEP_ORDER, AFTER_PUBLISH):
+            raise ValueError(f"人工事项 {self.id} 的 before 写错了：{self.before}")
+
+
+def load_manual_steps(raw: Any) -> frozenset[str]:
+    """``step_modes`` in the site configuration: step name -> auto | manual."""
+    manual = set()
+    for step, mode in (raw or {}).items():
+        if mode not in ("auto", "manual"):
+            raise ValueError(f"step_modes 里 {step} 只能写 auto 或 manual")
+        if step not in STEP_ORDER or (mode == "manual" and step not in MANUAL_STEPS):
+            raise ValueError(f"step_modes 里的 {step} 不能设为 {mode}")
+        if mode == "manual":
+            manual.add(str(step))
+    return frozenset(manual)
+
+
+def load_human_tasks(raw: Any) -> tuple[HumanTask, ...]:
+    tasks = tuple(
+        HumanTask(
+            id=str(item.get("id", "")),
+            name=str(item.get("name", "")),
+            before=str(item.get("before", "")),
+            how=str(item.get("how", "")).strip(),
+        )
+        for item in raw or []
+    )
+    if len({t.id for t in tasks}) != len(tasks):
+        raise ValueError("human_tasks 里有重复的编号")
+    return tasks
+
+
+def open_tasks(tasks: tuple[HumanTask, ...], plan: dict[str, Any], before: str) -> list[HumanTask]:
+    done = plan.get("tasks", {})
+    return [t for t in tasks if t.before == before and t.id not in done]
+
+
+def tasks_before(tasks: tuple[HumanTask, ...], step: str) -> set[str]:
+    """Ids of the tasks that stay valid when an order goes back to ``step``."""
+    upto = STEP_ORDER[: STEP_ORDER.index(step) + 1] if step in STEP_ORDER else STEP_ORDER[:-1]
+    return {t.id for t in tasks if t.before in upto}
+
+
+def result_fillers(plan: dict[str, Any]) -> set[str]:
+    """People whose own word is part of what is being released: they may not approve it."""
+    build, ingest = plan.get("build", {}), plan.get("ingest", {})
+    fillers = {str(build.get("filled_by", ""))}
+    if not ingest.get("verified", True):
+        fillers.add(str(ingest.get("filled_by", "")))
+    return fillers - {""}

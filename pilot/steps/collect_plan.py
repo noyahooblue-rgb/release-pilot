@@ -162,7 +162,10 @@ def run_collect_plan(
             evidence={"conflicts": conflicts, "source_orders": source_orders},
         )
 
+    # What was set when the order was opened, and what people confirmed, outlives a new collection.
+    kept: dict[str, Any] = {k: order.plan[k] for k in ("batch", "target_orders", "tasks") if k in order.plan}
     plan: dict[str, Any] = {
+        **kept,
         "version_name": order.version_name,
         "source_orders": source_orders,
         "raw_entry_count": len(raw_entries),

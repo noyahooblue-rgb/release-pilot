@@ -1,0 +1,120 @@
+"""How to finish a release by hand from where it stands (always available, also as a file)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from pilot.core.config import PilotConfig
+from pilot.core.human_steps import AFTER_PUBLISH, HumanTask
+from pilot.core.state_machine import Order, Stage
+from pilot.steps.manual_results import COLUMNS
+
+STEP_NAMES = {
+    Stage.COLLECT_PLAN.value: "汇总模块清单",
+    Stage.CHECK_MATERIALS.value: "核对材料",
+    Stage.BUILD.value: "构建出包",
+    Stage.PACKAGE.value: "组包",
+    Stage.INGEST.value: "入库并封版",
+    Stage.PENDING_APPROVAL.value: "放行",
+    Stage.PUBLISHING.value: "推送到制品库",
+}
+
+#: Generic wording; a site replaces it with its own page names through ``step_guides``.
+DEFAULT_GUIDES = {
+    Stage.COLLECT_PLAN.value: "打开本版本的发版单，把每个模块抄成一行："
+    + "、".join(COLUMNS)
+    + "。可以从表格里直接复制粘贴。",
+    Stage.CHECK_MATERIALS.value: "逐个模块核对：分支存在、提交号在这个分支上、有变更手册、需要 SQL 的有脚本。"
+    "然后上传每个模块的变更手册。",
+    Stage.BUILD.value: "到构建平台按清单里的模块构建。成功后下载产物 zip，上传到这里，并填写构建编号。",
+    Stage.PACKAGE.value: "由平台组包并计算哈希，不需要人做。",
+    Stage.INGEST.value: "把组好的包上传到中转站的目标路径，再封版。manifest.json 只用于核对，不要上传。",
+    Stage.PENDING_APPROVAL.value: "由放行人在本页核对版本号后放行。这一步不能在别处代替。",
+    Stage.PUBLISHING.value: "在中转站的发布页推送这个版本，等它显示已发布。",
+}
+
+_ORDER = list(STEP_NAMES)
+
+
+@dataclass(frozen=True)
+class GuideItem:
+    key: str
+    name: str
+    state: str  # done | now | next
+    how: str
+    note: str = ""
+
+
+def _position(order: Order) -> int:
+    if order.stage == Stage.PUBLISHED:
+        return len(_ORDER)
+    key = order.failed_stage if order.stage == Stage.NEEDS_ACTION else order.stage.value
+    return _ORDER.index(key) if key in _ORDER else 0
+
+
+def _facts(order: Order, key: str) -> str:
+    """What a person needs to have at hand for one step."""
+    plan = order.plan
+    package: dict[str, Any] = plan.get("package", {})
+    if key == Stage.BUILD.value and plan.get("build"):
+        return f"构建编号 {plan['build']['build_id']}，产物 SHA-256 {plan['build']['artifact_sha256']}"
+    if key == Stage.PACKAGE.value and package:
+        return f"共 {package['file_count']} 个文件，在数据目录的 work/packages/{package['order_rel_dir']}"
+    if key in (Stage.INGEST.value, Stage.PUBLISHING.value) and package:
+        result = plan.get("ingest" if key == Stage.INGEST.value else "publish", {})
+        unchecked = "，内容没有和中转站核对过" if result.get("verified") is False else ""
+        return f"目标路径 {package['target_path']}{unchecked}"
+    if key == Stage.PENDING_APPROVAL.value and plan.get("approval"):
+        return f"放行人 {plan['approval']['approved_by']}"
+    return ""
+
+
+def build_guide(order: Order, config: PilotConfig) -> list[GuideItem]:
+    here = _position(order)
+    done_tasks = order.plan.get("tasks", {})
+    items: list[GuideItem] = []
+
+    def add_tasks(before: str, reached: bool) -> None:
+        for task in config.human_tasks:
+            if task.before == before:
+                items.append(_task_item(task, done_tasks.get(task.id), reached))
+
+    for i, key in enumerate(_ORDER):
+        add_tasks(key, i <= here)
+        how = config.step_guides.get(key) or DEFAULT_GUIDES[key]
+        state = "done" if i < here else "now" if i == here else "next"
+        if i == here and any(it.state == "now" for it in items):
+            state = "next"  # a person's task comes first
+        items.append(GuideItem(key, STEP_NAMES[key], state, how, _facts(order, key)))
+    add_tasks(AFTER_PUBLISH, order.stage == Stage.PUBLISHED)
+    return items
+
+
+def _task_item(task: HumanTask, done: dict[str, Any] | None, reached: bool) -> GuideItem:
+    if done:
+        return GuideItem(task.id, task.name, "done", task.how, f"{done['by']}：{done['result']}")
+    return GuideItem(task.id, task.name, "now" if reached else "next", task.how)
+
+
+def guide_text(order: Order, config: PilotConfig) -> str:
+    """The guide as Markdown, readable without this platform."""
+    marks = {"done": "已完成", "now": "现在做", "next": "接下来"}
+    lines = [f"# {order.version_name} 发版步骤", "", f"单号 {order.id}，开单人 {order.created_by}。", ""]
+    if order.stage == Stage.CANCELLED:
+        lines += ["这张单已中止。", ""]
+    if order.stage == Stage.NEEDS_ACTION and order.reason_message:
+        lines += [f"当前停在这里：{order.reason_message}", ""]
+    for no, item in enumerate(build_guide(order, config), start=1):
+        lines.append(f"## {no}. {item.name}（{marks[item.state]}）")
+        lines.append("")
+        lines += [t for t in (item.how if item.state != "done" else "", item.note) if t]
+        lines.append("")
+    entries = order.plan.get("entries", [])
+    if entries:
+        lines += ["## 模块清单", "", "| " + " | ".join(COLUMNS) + " |", "|" + " --- |" * len(COLUMNS)]
+        for e in entries:
+            cells = [e["module"], e["repo"], e["branch"], e["commit"], e["manual_path"]]
+            cells.append("是" if e.get("sql_flag") else "否")
+            lines.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
+    return "\n".join(lines).rstrip() + "\n"

@@ -1,0 +1,346 @@
+"""Every step can be done by a person, and a person's result passes the same checks."""
+
+from __future__ import annotations
+
+import io
+import time
+import zipfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayError
+from pilot.core.config import PilotConfig
+from pilot.core.human_steps import MANUAL_STEPS, HumanTask, load_human_tasks, load_manual_steps
+from pilot.core.state_machine import Stage
+from pilot.steps.manual_results import parse_entries, relay_has_version, version_digest
+from pilot.web.app import CSRF_HEADER_NAME, create_app
+
+FEATURE = "DEMO-ABC-V1.2.60-20260101"
+ENTRIES = (
+    "模块\t仓库\t分支\t提交号\t手册路径\t含 SQL\n"
+    "demo-core\tdemo-org/demo-core\trelease/b44\t" + "1" * 40 + "\tdocs/变更手册.md\t是\n"
+    "demo-pay\tdemo-org/demo-pay\trelease/b44\t" + "2" * 40 + "\tdocs/pay.md\t否\n"
+)
+TASKS = (
+    HumanTask("confirm_version", "在备单平台确认版本", "BUILD", "点“确认”，再改提交人"),
+    HumanTask("report", "提交报单", "DONE"),
+    HumanTask("final_release", "最终发版", "DONE"),
+)
+
+
+def a_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("lib/demo.jar", b"demo")
+    return buf.getvalue()
+
+
+class Site:
+    """The web service with nothing connected: no credential, no other system."""
+
+    def __init__(self, tmp_path: Path, *, formal: bool = False, **config: Any) -> None:
+        site = tmp_path / "site"
+        site.mkdir()
+        (site / "package-template.yaml").write_text(
+            "packaging:\n  version_buckets:\n"
+            f"    - {{prefix: DEMO-ABC-, bucket: DEMO-ABC, formal: {str(formal).lower()}}}\n",
+            encoding="utf-8",
+        )
+        config.setdefault("manual_steps", frozenset(MANUAL_STEPS))
+        self.app = create_app(
+            PilotConfig(data_dir=tmp_path / "data", site_config_dir=site, relay_project="DEMO", **config)
+        )
+        self.services = self.app.state.services
+        for name, role in (("opener", "operator"), ("filler", "approver"), ("approver", "approver")):
+            self.services.auth.create_user(username=name, password="DemoPassword123!", role=role)
+        self.opener, self.filler, self.approver = map(self.login, ("opener", "filler", "approver"))
+
+    def login(self, name: str) -> TestClient:
+        client = TestClient(self.app, raise_server_exceptions=False)
+        token = client.post("/api/login", json={"username": name, "password": "DemoPassword123!"})
+        client.headers[CSRF_HEADER_NAME] = token.json()["csrf_token"]
+        return client
+
+    def open_order(self) -> str:
+        made = self.opener.post("/api/orders", json={"version_name": FEATURE, "plan": {"batch": "B44"}})
+        assert made.status_code == 201, made.text
+        oid = str(made.json()["id"])
+        assert self.opener.post(f"/api/orders/{oid}/start").status_code == 202
+        return oid
+
+    def wait(self, oid: str, step: str, reason: str) -> None:
+        for _ in range(400):
+            o = self.services.orders.get_order(oid)
+            if (o.failed_stage or o.stage.value, o.reason_code) == (step, reason):
+                return
+            time.sleep(0.01)
+        raise AssertionError(f"{o.stage} {o.failed_stage} {o.reason_code} {o.reason_message}")
+
+    def fill(self, client: TestClient, oid: str, step: str, **data: Any) -> httpx.Response:
+        return client.post(f"/api/orders/{oid}/manual-result", json={"step": step, "data": data})
+
+    def upload(self, client: TestClient, oid: str, name: str, content: bytes) -> httpx.Response:
+        return client.put(f"/api/orders/{oid}/files/{name}", content=content)
+
+    def to_build(self) -> str:
+        oid = self.open_order()
+        self.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+        assert self.fill(self.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 200
+        self.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        missing = self.fill(self.opener, oid, "CHECK_MATERIALS", confirmed=True)
+        assert missing.status_code == 400 and "demo-core_变更手册.md" in missing.json()["detail"]
+        assert self.upload(self.opener, oid, "变更手册.md", "核心手册".encode()).status_code == 201
+        assert self.upload(self.opener, oid, "demo-pay_pay.md", b"\xff\xfe binary").status_code == 201
+        assert self.fill(self.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+        return oid
+
+    def to_ingest(self) -> str:
+        oid = self.to_build()
+        self.wait(oid, "BUILD", "MANUAL_STEP")
+        self.upload(self.filler, oid, "out.zip", a_zip())
+        done = self.fill(self.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+        assert done.status_code == 200, done.text
+        self.wait(oid, "INGEST", "MANUAL_STEP")
+        return oid
+
+
+def test_a_release_can_be_finished_with_nothing_connected(tmp_path: Path) -> None:
+    site = Site(tmp_path, human_tasks=TASKS)
+    oid = site.to_build()
+
+    # The site's own task comes before the build; its result is on record.
+    site.wait(oid, "BUILD", "HUMAN_TASK")
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    early = site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+    assert early.status_code == 400 and "在备单平台确认版本" in early.json()["detail"]
+    assert "在备单平台确认版本" in site.opener.get(f"/orders/{oid}").text
+    assert site.opener.post(f"/api/orders/{oid}/tasks/report", json={"result": "x"}).status_code == 409
+    assert site.opener.post(f"/api/orders/{oid}/tasks/confirm_version", json={"result": " "}).status_code == 400
+    done = site.opener.post(f"/api/orders/{oid}/tasks/confirm_version", json={"result": "已确认"})
+    assert done.status_code == 200, done.text
+
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    assert site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 200
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    plan = site.services.orders.get_order(oid).plan
+    names = {f["rel"] for f in plan["package"]["files"]}
+    assert {"01_app/lib/demo.jar", "03_doc/demo-core_变更手册.md", "03_doc/demo-pay_pay.md"} <= names
+    assert plan["package"]["target_path"] == f"DEMO/B44/DEMO-ABC/{FEATURE}"
+
+    guide = site.opener.get(f"/api/orders/{oid}/guide")
+    assert guide.headers["content-type"].startswith("text/markdown")
+    for text in ("入库并封版（现在做）", "提交报单（接下来）", "已确认", plan["package"]["target_path"], "demo-pay"):
+        assert text in guide.text
+
+    # Nobody could compare the content in the relay, so whoever goes on says so.
+    assert site.fill(site.opener, oid, "INGEST").status_code == 400
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+    approve = {"confirm_version_name": FEATURE}
+    assert site.approver.post(f"/api/orders/{oid}/approve", json=approve).status_code == 200
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "PUBLISHING", unverified_ok=True).status_code == 400
+    done = site.fill(site.opener, oid, "PUBLISHING", unverified_ok=True, confirmed=True)
+    assert done.json()["stage"] == "PUBLISHED"
+
+    # Work after publishing is recorded in order, and the list says how much is left.
+    assert "还有 2 件人工事项" in site.opener.get("/").text
+    assert site.opener.post(f"/api/orders/{oid}/tasks/final_release", json={"result": "x"}).status_code == 409
+    for task in ("report", "final_release"):
+        assert site.opener.post(f"/api/orders/{oid}/tasks/{task}", json={"result": "DEMO-1"}).status_code == 200
+    assert "件人工事项" not in site.opener.get("/").text
+
+
+def test_a_formal_version_never_goes_on_unverified(tmp_path: Path) -> None:
+    site = Site(tmp_path, formal=True)
+    oid = site.to_ingest()
+    refused = site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    assert refused.status_code == 400 and "正式版" in refused.json()["detail"]
+    assert site.services.orders.get_order(oid).failed_stage == "INGEST"
+
+
+class FakeRelay:
+    def __init__(self, answer: dict[str, Any] | Exception) -> None:
+        self.answer = answer
+
+    def get_version_status(self, _path: str) -> dict[str, Any]:
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def _relay(answer: dict[str, Any] | Exception) -> Callable[[], Any]:
+    return lambda: FakeRelay(answer)
+
+
+def test_a_formal_version_uploaded_by_hand_is_compared_with_the_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, formal=True)
+    oid = site.to_ingest()
+    manual = site.services.pipeline.manual
+    monkeypatch.setattr(manual, "_relay", _relay({"folder": {"digest": "0" * 64}}))
+    wrong = site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    assert wrong.status_code == 400 and "不一致" in wrong.json()["detail"]
+
+    digest = version_digest(site.services.orders.get_order(oid).plan["package"]["files"])
+    monkeypatch.setattr(manual, "_relay", _relay({"folder": {"digest": digest}, "manifest_sha256": "ab"}))
+    assert site.fill(site.opener, oid, "INGEST").status_code == 200
+    ingest = site.services.orders.get_order(oid).plan["ingest"]
+    assert ingest["verified"] is True and ingest["layer_manifest_sha256"] == "ab"
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        (RelayNotFoundError("x", status_code=404), "还没有这个版本"),
+        ({"folder": {"name": "a"}}, "还没有封版"),
+        ({"status": "sealed"}, None),  # an older relay that cannot say
+        (VersionRelayError("x"), None),
+        (httpx.ConnectError("x"), None),
+    ],
+)
+def test_no_answer_is_not_taken_for_a_match(answer: Any, outcome: str | None) -> None:
+    if outcome is None:
+        assert relay_has_version(_relay(answer), "a/b/c/d", "0") == (False, {})
+        return
+    with pytest.raises(ValueError, match=outcome):
+        relay_has_version(_relay(answer), "a/b/c/d", "0")
+
+
+def test_version_digest_equals_the_relays_own() -> None:
+    # Expected value printed by VersionRelay's internal/seal Digest for the same three files.
+    files = [
+        {"rel": "b/手册.md", "size": 3, "sha256": "aa"},
+        {"rel": "a.jar", "size": 10, "sha256": "bb"},
+        {"rel": "b-1.txt", "size": 0, "sha256": "cc"},
+    ]
+    assert version_digest(files) == "0bd5ad3f4c34bbae227e6e4314adcb3b79207b8ec66ca3cd588d758da27b857e"
+
+
+def test_who_handed_in_the_artifact_may_not_approve_it(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_ingest()
+    site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    approve = {"confirm_version_name": FEATURE}
+    refused = site.filler.post(f"/api/orders/{oid}/approve", json=approve)
+    assert refused.status_code == 403 and "回填" in refused.json()["detail"]
+    page = site.filler.get(f"/orders/{oid}").text
+    assert "没有和组包清单核对过" in page
+    assert "双人放行已开启" in page and "回填结果的 filler" in page
+    site.services.orders.set_two_person_required(False, actor="admin")
+    assert site.filler.post(f"/api/orders/{oid}/approve", json=approve).status_code == 400
+    ok = site.filler.post(f"/api/orders/{oid}/approve", json={**approve, "reason": "演练"})
+    assert ok.status_code == 200 and ok.json()["plan"]["approval"]["self_approved"] is True
+
+
+def test_a_result_cannot_stand_in_for_an_approval(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_ingest()
+    assert site.fill(site.opener, oid, "PENDING_APPROVAL").status_code == 400
+    assert site.fill(site.opener, oid, "PUBLISHING", confirmed=True).status_code == 409
+    assert site.fill(site.opener, oid, "PACKAGE").status_code == 400
+    forged = {"version_name": "DEMO-ABC-V9", "plan": {"approval": {"approved_by": "x"}}}
+    assert site.opener.post("/api/orders", json=forged).status_code == 400
+    # An order that reached PUBLISHING without an approval on record stays where it is.
+    store = site.services.orders
+    store.transition(oid, Stage.PUBLISHING, actor="x")
+    store.fail_to_needs_action(oid, reason_code="X", reason_message="x")
+    refused = site.fill(site.opener, oid, "PUBLISHING", confirmed=True, unverified_ok=True)
+    assert refused.status_code == 409 and "还没有放行" in refused.json()["detail"]
+
+
+def test_a_step_that_broke_can_be_finished_by_hand(tmp_path: Path) -> None:
+    site = Site(tmp_path, manual_steps=frozenset())
+    oid = site.open_order()
+    site.wait(oid, "COLLECT_PLAN", "CREDENTIAL_UNAVAILABLE")
+    assert "人工完成这一步" in site.opener.get(f"/orders/{oid}").text
+    assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 200
+    site.wait(oid, "CHECK_MATERIALS", "CREDENTIAL_UNAVAILABLE")
+    assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 409
+
+
+def test_a_build_done_by_hand_is_not_triggered_again(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_ingest()
+    effect = site.services.orders.effects.latest(oid, "trigger_build")
+    assert effect is not None and (effect.state.value, effect.external_ref) == ("CONFIRMED", "DEMO-9")
+
+
+@pytest.mark.parametrize("name", ["..", ".hidden", "a%5Cb.zip", "nul.txt", "x.part", "a:b"])
+def test_odd_file_names_are_refused(tmp_path: Path, name: str) -> None:
+    site = Site(tmp_path)
+    oid = site.open_order()
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    assert site.upload(site.opener, oid, name, b"x").status_code in (400, 404, 405)
+    inbox = site.services.config.work_dir / "inbox"
+    assert not inbox.exists() or not [p for p in inbox.rglob("*") if p.is_file()]
+
+
+def test_a_broken_archive_is_refused_and_leaves_nothing(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    site.upload(site.opener, oid, "out.zip", b"not a zip")
+    assert site.fill(site.opener, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 400
+    site.upload(site.opener, oid, "out.zip", a_zip())
+    assert site.fill(site.opener, oid, "BUILD", build_id="bad id!", file="out.zip").status_code == 400
+    artifacts = site.services.config.work_dir / "artifacts"
+    assert not artifacts.exists() or not list(artifacts.iterdir())
+
+
+def test_going_back_asks_again_for_the_tasks_after_that_point(tmp_path: Path) -> None:
+    site = Site(tmp_path, human_tasks=(HumanTask("a", "甲", "CHECK_MATERIALS"), HumanTask("b", "乙", "BUILD")))
+    store = site.services.orders
+    oid = site.open_order()
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES)
+    site.wait(oid, "CHECK_MATERIALS", "HUMAN_TASK")
+    store.finish_task(oid, "a", actor="x", result="ok")
+    store.fail_to_needs_action(oid, reason_code="X", reason_message="x")
+    store.update_plan(oid, plan={**store.get_order(oid).plan, "tasks": {"a": {}, "b": {}}})
+    store.transition(oid, Stage.BUILD, actor="x")
+    store.fail_to_needs_action(oid, reason_code="X", reason_message="x")
+    assert set(store.manual_action(oid, action="rollback", actor="x").plan["tasks"]) == {"a"}
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("", "请填写"),
+        ("a|b|c", "第 1 行要有 6 列"),
+        ("m|r|b|not-a-commit|docs/a.md|是", "提交号不对"),
+        ("m|r|b|1234567|docs/a.md|也许", "只能填是或否"),
+        ("m|r|b|1234567|a.md|是\nm|r|b|7654321|a.md|是", "出现多次"),
+    ],
+)
+def test_a_bad_module_list_says_what_is_wrong(text: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        parse_entries(text)
+
+
+def test_the_module_list_accepts_typed_rows() -> None:
+    (entry,) = parse_entries("| m | r | release/b44 | 1234567 | docs/a.md | |")
+    assert (entry["module"], entry["branch"], entry["sql_flag"]) == ("m", "release/b44", False)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [{"PACKAGE": "manual"}, {"PENDING_APPROVAL": "auto"}, {"BUILD": "off"}],
+)
+def test_step_modes_that_would_skip_a_check_are_refused(raw: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="step_modes"):
+        load_manual_steps(raw)
+
+
+def test_task_settings_are_checked() -> None:
+    task = {"id": "a", "name": "甲", "before": "BUILD"}
+    assert load_human_tasks([task]) == (HumanTask("a", "甲", "BUILD"),)
+    for bad in ([task, task], [{**task, "before": "PENDING_APPROVAL"}], [{**task, "id": "A B"}]):
+        with pytest.raises(ValueError, match="人工事项|human_tasks"):
+            load_human_tasks(bad)
