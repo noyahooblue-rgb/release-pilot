@@ -375,6 +375,8 @@ def test_the_directory_is_free_after_a_stop_only_when_no_step_is_running(
         finish.wait(60)
         return order
 
+    # Closing the database under a step that is writing crashes the whole process.
+    monkeypatch.setattr(busy.db, "close", lambda: pytest.fail("closed under a running step"))
     monkeypatch.setattr(busy.pipeline, "run", step)
     busy.executor.submit(_order(busy.orders))
     assert running.wait(10)
@@ -383,3 +385,23 @@ def test_the_directory_is_free_after_a_stop_only_when_no_step_is_running(
         assert _second_is_refused(tmp_path / "busy")
     finally:
         finish.set()
+
+
+@pytest.mark.parametrize(("filled_in", "logged"), [("DEMO-BUILD-0001", 0), ("DEMO-BUILD-0099", 1)])
+def test_only_a_build_nobody_uses_is_logged_as_unused(
+    tmp_path: Path, filled_in: str, logged: int
+) -> None:
+    store = _open(tmp_path)
+    oid = _order(store)
+
+    platform = Platform()
+
+    def slow(_request: httpx.Request) -> httpx.Response:
+        store.fail_to_needs_action(oid, reason_code="BUILD_TRIGGER_UNCERTAIN", reason_message="x")
+        store.attach_build(oid, build_id=filled_in, actor="demo-op")
+        return httpx.Response(200, json={"build_id": "DEMO-BUILD-0001"})
+
+    platform.respond = slow
+    _run(store, oid, platform, tmp_path)
+    actions = [e.action for e in store._audit.query(order_id=oid)]
+    assert actions.count("build_started_but_unused") == logged

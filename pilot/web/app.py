@@ -219,11 +219,13 @@ class PilotServices:
             return
         self._stopped = True
         self.executor.shutdown(wait=False)
-        # A step still running keeps the directory: a new service must not start next to it.
-        idle = self.executor.is_idle()
+        # While a step or a model answer may still write, the process exit closes the database
+        # (closing a connection another thread is using crashes SQLite) and frees the directory
+        # (a new service must not start next to that work). Steps first: they start judgements.
+        idle = self.executor.is_idle() and self.judge.is_idle()
         self.pipeline.close()
-        self.db.close()
         if idle:
+            self.db.close()
             release_data_dir(self.config.data_dir)
 
 

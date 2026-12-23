@@ -212,12 +212,19 @@ class JudgeService:
         self._sleep = sleep
         self._clock = clock
         self._background = background or _daemon
+        self._pending = 0
+        self._pending_lock = threading.Lock()
         for judge_id, setting in self._defaults.items():
             if judge_id not in self.specs:
                 raise ValueError(f"未知的判断点：{judge_id}")
             missing = [m for m in setting.models if m not in self._endpoints]
             if missing:
                 raise ValueError(f"判断点 {judge_id} 引用了没有登记的模型：{', '.join(missing)}")
+
+    def is_idle(self) -> bool:
+        """No model is still being asked in the background."""
+        with self._pending_lock:
+            return self._pending == 0
 
     # ---- settings -------------------------------------------------------------------
 
@@ -384,7 +391,17 @@ class JudgeService:
         visible = [e for e in allowed if earned[e.name] != JudgeMode.SHADOW]
         if not visible:
             row = self._insert(spec, JudgeMode.SHADOW, text, order_id, reason="SHADOW")
-            self._background(lambda: self._store_answer(row, spec, self._ask(spec, text, allowed)))
+            with self._pending_lock:
+                self._pending += 1
+
+            def ask_later() -> None:
+                try:
+                    self._store_answer(row, spec, self._ask(spec, text, allowed))
+                finally:
+                    with self._pending_lock:
+                        self._pending -= 1
+
+            self._background(ask_later)
             return Verdict(row, judge_id, "", "", "SHADOW")
 
         row = self._insert(spec, mode, text, order_id, reason="ASKING")

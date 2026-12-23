@@ -535,3 +535,12 @@ def test_one_release_failing_again_and_again_is_one_case(tmp_path: Path) -> None
         rig.jobs.pop()()
         rig.service.answer(v.decision_id, "env", actor="demo-op")
     assert rig.service.score(SPEC, INSIDE).cases == 1
+
+
+def test_a_model_still_being_asked_counts_as_work(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, lambda _r: reply(), earned=0)
+    assert rig.service.is_idle()
+    rig.service.decide(J, LOG)
+    assert not rig.service.is_idle()
+    rig.jobs.pop()()
+    assert rig.service.is_idle()
