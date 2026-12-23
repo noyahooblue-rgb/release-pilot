@@ -4,7 +4,9 @@ Criteria (Claude's acceptance list, Atlas run 2026-12-10):
 1. four-level target path; missing batch / illegal segment -> INVALID_TARGET_PATH
 2. rerun reuses the session; 404 session_not_found rebuilds with attempt_no=2;
    old session 409 superseded -> NEEDS_ACTION
-3. layer digest changed before publish -> LAYER_MANIFEST_CHANGED, publish never sent
+3. pre-publish recheck is per sub-version: a sibling version added to the same layer
+   after sealing still publishes; this order's own version digest changed ->
+   VERSION_DIGEST_CHANGED, publish never sent
 4. missing publish scope wording names seal+publish
 5. job failed / unknown status -> NEEDS_ACTION immediately (one poll)
 6. material check: 10 modules concurrent faster than serial, issue order = plan order,
@@ -17,6 +19,7 @@ Criteria (Claude's acceptance list, Atlas run 2026-12-10):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import time
 import zipfile
@@ -246,10 +249,24 @@ def test_rb4_2_old_session_superseded_needs_action(relay_url: str, tmp_path: Pat
     assert excinfo.value.code == "session_superseded"
 
 
-# --- 3. layer changed before publish ------------------------------------------
+# --- 3. per-version digest recheck before publish -------------------------------
 
 
-def test_rb4_3_layer_changed_blocks_publish(relay_url: str, tmp_path: Path) -> None:
+def _expected_folder_digest(files: dict[str, bytes]) -> str:
+    """Relay seal Digest over the packaged files: "rel\\0size\\0sha256hex" lines,
+    sorted by rel byte order, joined with "\\n", sha256 of the whole string."""
+    lines = [
+        f"{rel}\x00{len(files[rel])}\x00{hashlib.sha256(files[rel]).hexdigest()}"
+        for rel in sorted(files, key=lambda r: r.encode("utf-8"))
+    ]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def test_rb4_3_sibling_version_added_after_seal_still_publishes(
+    relay_url: str, tmp_path: Path
+) -> None:
+    """Another sub-version landing in the same layer after A was sealed must not
+    stop A's publish: only A's own version digest is rechecked."""
     reset_relay(relay_url)
     store, audit = make_store(tmp_path)
     work = tmp_path / "work"
@@ -276,10 +293,45 @@ def test_rb4_3_layer_changed_blocks_publish(relay_url: str, tmp_path: Path) -> N
         audit=audit,
         sleep_fn=lambda _: None,
     )
-    assert done.stage == Stage.NEEDS_ACTION
-    assert done.reason_code == "LAYER_MANIFEST_CHANGED"
-    assert all(c["publish"] is False for c in relay.seal_calls)
-    assert all(e.get("publish") is not True for e in relay_audit(relay_url))
+    assert done.stage == Stage.PUBLISHED, f"{done.reason_code}: {done.reason_message}"
+
+
+def test_rb4_3_version_digest_changed_blocks_publish(tmp_path: Path) -> None:
+    """This order's own sub-version no longer matches what was sealed (the fake
+    relay record is tampered with directly): stop before any publish=true."""
+    app = create_version_relay_app()
+    with serve(app) as relay_url:
+        store, audit = make_store(tmp_path)
+        work = tmp_path / "work"
+        relay = CountingRelay(base_url=relay_url, token=RELAY_FULL)
+        oid = ingest_order(store, work, "DEMO-ABC-V3.2", FILES)
+        sealed = run_ingest_and_seal(store, oid, relay, work_root=work, actor=ACTOR, audit=audit)
+        assert sealed.stage == Stage.PENDING_APPROVAL
+
+        target = f"{LAYER}/DEMO-ABC-V3.2"
+        folder = relay.get_version_status(target)["folder"]
+        assert folder == {"name": "DEMO-ABC-V3.2", "digest": _expected_folder_digest(FILES)}
+
+        # Tamper with this version's record on the relay after sealing.
+        record = app.state.fake_state.versions[target]
+        tampered = b"tampered readme\n"
+        record.files["03_doc/readme.txt"] = hashlib.sha256(tampered).hexdigest()
+        record.file_sizes["03_doc/readme.txt"] = len(tampered)
+        assert relay.get_version_status(target)["folder"]["digest"] != folder["digest"]
+
+        done = approve_and_publish(
+            store,
+            oid,
+            relay,
+            user=APPROVER,
+            confirm_version_name="DEMO-ABC-V3.2",
+            audit=audit,
+            sleep_fn=lambda _: None,
+        )
+        assert done.stage == Stage.NEEDS_ACTION
+        assert done.reason_code == "VERSION_DIGEST_CHANGED"
+        assert all(c["publish"] is False for c in relay.seal_calls)
+        assert all(e.get("publish") is not True for e in relay_audit(relay_url))
 
 
 # --- 4. publish scope wording ---------------------------------------------------
