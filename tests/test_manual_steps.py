@@ -19,7 +19,12 @@ from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayError
 from pilot.core.config import PilotConfig
 from pilot.core.human_steps import MANUAL_STEPS, HumanTask, load_human_tasks, load_manual_steps
 from pilot.core.state_machine import Stage
-from pilot.steps.manual_results import parse_entries, relay_has_version, version_digest
+from pilot.steps.manual_results import (
+    entries_text,
+    parse_entries,
+    relay_has_version,
+    version_digest,
+)
 from pilot.web.app import CSRF_HEADER_NAME, create_app
 
 FEATURE = "DEMO-ABC-V1.2.60-20260101"
@@ -450,6 +455,72 @@ def test_a_step_that_broke_can_be_finished_by_hand(tmp_path: Path) -> None:
     assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 200
     site.wait(oid, "CHECK_MATERIALS", "CREDENTIAL_UNAVAILABLE")
     assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 409
+
+
+def test_a_mistake_is_corrected_by_going_back(tmp_path: Path) -> None:
+    site = Site(tmp_path, human_tasks=(HumanTask("confirm", "确认", "BUILD"),))
+    store = site.services.orders
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "HUMAN_TASK")
+    store.finish_task(oid, "confirm", actor="x", result="ok")
+    site.services.executor.submit(oid, actor="x")
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    site.wait(oid, "PENDING_APPROVAL", "")
+    assert "前面填错了" in site.opener.get(f"/orders/{oid}").text
+
+    back = lambda step: site.opener.post(f"/api/orders/{oid}/send-back", json={"step": step})  # noqa: E731
+    for never in ("PACKAGE", "PENDING_APPROVAL", "PUBLISHING", "x"):
+        assert back(never).status_code == 409
+    assert back("COLLECT_PLAN").status_code == 200
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    order = store.get_order(oid)
+    assert set(order.plan) & {"material_check", "build", "package", "ingest", "approval"} == set()
+    assert order.plan["tasks"] == {} and order.plan["batch"] == "B44"
+    effect = store.effects.latest(oid, "trigger_build")
+    assert effect is not None and effect.state.value == "ABANDONED"
+    assert "demo-org/demo-pay" in site.opener.get(f"/orders/{oid}").text  # what was typed is still there
+    assert back("COLLECT_PLAN").status_code == 409
+
+    # The whole way again, with the same files and the same build number.
+    site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES)
+    site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+    site.wait(oid, "BUILD", "HUMAN_TASK")
+
+
+def test_going_back_runs_nothing_and_keeps_the_build(tmp_path: Path) -> None:
+    site = Site(tmp_path, manual_steps=frozenset(MANUAL_STEPS) - {"BUILD"})
+    store = site.services.orders
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "BUILD_CREDENTIAL")
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    assert store.send_back(oid, "BUILD", actor="x").reason_code == "SENT_BACK"
+    site.services.executor.submit(oid, actor="x")
+    time.sleep(0.2)
+    assert store.get_order(oid).reason_code == "SENT_BACK"
+    effect = store.effects.latest(oid, "trigger_build")
+    assert effect is not None and (effect.state.value, effect.external_ref) == ("CONFIRMED", "DEMO-9")
+
+
+def test_nothing_goes_back_once_publishing_began(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_ingest()
+    site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code == 409
+    assert "前面填错了" not in site.opener.get(f"/orders/{oid}").text
+
+
+def test_the_module_list_survives_being_shown_and_sent_again() -> None:
+    entries = parse_entries(ENTRIES)
+    assert parse_entries(entries_text(entries)) == entries
 
 
 def test_a_build_done_by_hand_is_not_triggered_again(tmp_path: Path) -> None:

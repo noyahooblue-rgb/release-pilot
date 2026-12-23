@@ -112,7 +112,7 @@
         <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}">
           {% if step == "COLLECT_PLAN" %}
             <label>模块清单，每行一个模块，列的顺序：{{ entry_columns | join("、") }}
-              <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开"></textarea>
+              <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开">{{ entries_text }}</textarea>
             </label>
           {% elif step == "CHECK_MATERIALS" %}
             <label>变更手册，可以多选。文件名和清单里的手册一致；重名时改成“模块_文件名”
@@ -194,6 +194,20 @@
           {% endif %}
           <button class="btn rp-approve-btn" data-order-id="{{ order.id }}" data-version-name="{{ order.version_name }}" type="button">放行发布</button>
         </div>
+      </section>
+    {% endif %}
+
+    {% if session and back_steps and order.stage.value in ["NEEDS_ACTION", "PENDING_APPROVAL"] %}
+      <section class="card" id="rp-back-card">
+        <h3>前面填错了</h3>
+        <p>退回后，那一步之后的结果和确认都要重做。{% if order.stage.value == "PENDING_APPROVAL" %}中转站里已封版的内容不会撤掉，内容有变时要先由中转站系统管理员处理。{% endif %}</p>
+        <form id="rp-back-form" class="form-inline" data-order-id="{{ order.id }}">
+          <select id="rp-back-step" class="input" aria-label="退回到哪一步">
+            {% for s in back_steps | reverse %}<option value="{{ s }}">{{ step_names[s] }}</option>{% endfor %}
+          </select>
+          <button class="btn btn-secondary" type="submit">退回到这一步</button>
+        </form>
+        <div id="rp-back-toast" class="toast"></div>
       </section>
     {% endif %}
 

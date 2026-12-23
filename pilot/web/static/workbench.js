@@ -184,6 +184,24 @@
     });
   }
 
+  const backForm = document.getElementById("rp-back-form");
+  if (backForm) {
+    backForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const step = document.getElementById("rp-back-step");
+      const name = step.options[step.selectedIndex].text;
+      if (!window.confirm("退回到“" + name + "”，之后的步骤都要重做，确定吗？")) return;
+      try {
+        await postJson("/api/orders/" + encodeURIComponent(backForm.dataset.orderId) + "/send-back", {
+          step: step.value,
+        });
+        window.location.reload();
+      } catch (err) {
+        showToast(document.getElementById("rp-back-toast"), err.message, true);
+      }
+    });
+  }
+
   document.querySelectorAll(".rp-decision-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {

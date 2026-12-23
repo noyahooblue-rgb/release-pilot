@@ -124,6 +124,14 @@ def parse_entries(text: str) -> list[dict[str, Any]]:
     return merged
 
 
+def entries_text(entries: list[dict[str, Any]]) -> str:
+    """Entries as rows that ``parse_entries`` reads, for a person to correct."""
+    keys = ("module", "repo", "branch", "commit", "manual_path")
+    return "\n".join(
+        "\t".join([*(str(e.get(k, "")) for k in keys), "是" if e.get("sql_flag") else "否"]) for e in entries
+    )
+
+
 def version_digest(files: list[dict[str, Any]]) -> str:
     """The digest VersionRelay computes for one sealed version folder."""
     rows = sorted((str(f["rel"]).encode(), int(f["size"]), str(f["sha256"])) for f in files)

@@ -29,8 +29,11 @@ from pilot.core.human_steps import (
     AFTER_PUBLISH,
     HUMAN_TASK,
     MANUAL_STEP,
+    SENT_BACK,
     open_tasks,
+    plan_sent_back,
     result_fillers,
+    steps_before,
     tasks_before,
 )
 from pilot.core.sanitize import SecretRedactor
@@ -609,6 +612,64 @@ class OrderStore:
                 external_ref=cur.external_ref if step == Stage.PUBLISHING else build_id or None,
                 evidence={**evidence, "filled_by": actor},
             )
+        return self.get_order(order_id)
+
+    def send_back(self, order_id: str, step: str, *, actor: str) -> Order:
+        """Return a waiting order to an earlier step and stop there, so that a person can correct it.
+
+        Nothing runs by itself afterwards. Later results and confirmations are void. Going back past
+        the build gives up that build, because it was made from the old module list.
+        """
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            at = cur.failed_stage if cur.stage == Stage.NEEDS_ACTION else cur.stage.value
+            waiting = cur.stage in (Stage.NEEDS_ACTION, Stage.PENDING_APPROVAL)
+            if not waiting or step not in steps_before(at):
+                raise InvalidTransitionError("现在不能退回到这一步，请刷新页面")
+            effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+            dropped = ""
+            if (
+                step in (Stage.COLLECT_PLAN.value, Stage.CHECK_MATERIALS.value)
+                and effect is not None
+                and effect.state == EffectState.CONFIRMED
+            ):
+                set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+                dropped = effect.external_ref
+            self._save_plan_in_tx(conn, order_id, plan_sent_back(self.human_tasks, cur.plan, step))
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="send_back",
+                status_code=200,
+                detail={"from": at, "to": step, "dropped_build": dropped},
+                conn=conn,
+            )
+            by_hand = step in self._config.manual_steps
+            moves: list[tuple[Stage, str, str]] = [
+                (Stage(step), "", ""),
+                (
+                    Stage.NEEDS_ACTION,
+                    MANUAL_STEP if by_hand else SENT_BACK,
+                    "已退回到这一步，请改正后重新提交"
+                    if by_hand
+                    else "已退回到这一步。可以重试，让程序再做一遍；也可以改成人工完成",
+                ),
+            ]
+            if cur.stage == Stage.PENDING_APPROVAL:
+                moves.insert(0, (Stage.NEEDS_ACTION, "", ""))
+            for to_stage, code, message in moves:
+                self._transition_in_tx(
+                    conn,
+                    order_id,
+                    to_stage,
+                    actor=actor,
+                    checkpoint="SENT_BACK",
+                    external_ref="",
+                    reason_code=code,
+                    reason_message=message,
+                    evidence={"from": at},
+                )
         return self.get_order(order_id)
 
     def check_file_name(self, order: Order, name: str, *, actor: str) -> None:

@@ -34,6 +34,7 @@ from pilot.core.human_steps import (
     MANUAL_STEPS,
     open_tasks,
     result_fillers,
+    steps_before,
 )
 from pilot.core.instance_lock import hold_data_dir, release_data_dir
 from pilot.core.judge import AlreadyAnsweredError, JudgeMode, JudgeService
@@ -48,8 +49,8 @@ from pilot.core.state_machine import (
     Stage,
 )
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
-from pilot.steps.guide import build_guide, guide_text
-from pilot.steps.manual_results import COLUMNS
+from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
+from pilot.steps.manual_results import COLUMNS, entries_text
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
 MAX_UPLOAD_BYTES = 16 * 1024**3
@@ -160,6 +161,10 @@ class ManualActionRequest(BaseModel):
     action: str
     confirm: bool = False
     seen_attempt: int | None = None
+
+
+class SendBackRequest(BaseModel):
+    step: str
 
 
 class AttachBuildRequest(BaseModel):
@@ -437,6 +442,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
             else None,
             entry_columns=COLUMNS,
+            entries_text=entries_text(order.plan.get("entries", [])),
+            step_names=STEP_NAMES,
+            back_steps=steps_before(order.failed_stage or order.stage.value),
             inbox_files=services.pipeline.manual.inbox(order_id).files(order.plan),
             fillers=sorted(result_fillers(order.plan)),
             two_person_required=services.orders.two_person_required(),
@@ -622,6 +630,17 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
+
+    @app.post("/api/orders/{order_id}/send-back")
+    def api_send_back(
+        order_id: str,
+        body: SendBackRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Return a waiting order to an earlier step to correct it; nothing runs until told to."""
+        sess = require_session(rp_session)
+        with order_errors():
+            return asdict(services.orders.send_back(order_id, body.step, actor=sess.username))
 
     @app.post("/api/orders/{order_id}/tasks/{task_id}")
     def api_finish_task(
