@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -23,6 +24,14 @@ from pilot.core.effects import (
     insert_in_tx,
     latest_in_tx,
     set_state_in_tx,
+)
+from pilot.core.human_steps import (
+    AFTER_PUBLISH,
+    HUMAN_TASK,
+    MANUAL_STEP,
+    open_tasks,
+    result_fillers,
+    tasks_before,
 )
 from pilot.core.sanitize import SecretRedactor
 
@@ -73,6 +82,7 @@ ALLOWED_TRANSITIONS: dict[Stage, frozenset[Stage]] = {
             Stage.INGEST,
             Stage.PENDING_APPROVAL,
             Stage.PUBLISHING,
+            Stage.PUBLISHED,  # only complete_by_hand, for an approved order
             Stage.CANCELLED,
         }
     ),
@@ -187,6 +197,7 @@ class OrderStore:
         self._redactor = redactor
         self._audit = audit
         self.effects = EffectLog(db)
+        self.human_tasks = config.human_tasks
 
     def _clean_text(self, text: str) -> str:
         return self._redactor.redact(text, scrub_paths=True)
@@ -473,8 +484,6 @@ class OrderStore:
         finished order of the same version started.
         """
         ref = build_id.strip()
-        if not EXTERNAL_REF_RE.fullmatch(ref):
-            raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
         with self._db.transaction() as conn:
             cur = self._order_in_tx(conn, order_id)
             effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
@@ -487,20 +496,7 @@ class OrderStore:
                 or not (unresolved or taking_over)
             ):
                 raise InvalidTransitionError("只有触发结果不明的构建可以回填构建编号")
-            # Orders of this very version may hand the build on, however often it changed hands.
-            owner = conn.execute(
-                "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
-                "WHERE e.action = ? AND e.external_ref = ? AND o.version_name != ?",
-                (TRIGGER_BUILD, ref, cur.version_name),
-            ).fetchone()
-            if owner is not None:
-                raise ValueError("这个构建编号已属于另一张发版单，请重新核对")
-            for other in others:
-                set_state_in_tx(conn, other.id, EffectState.ABANDONED)
-            if unresolved and effect is not None:
-                set_state_in_tx(conn, effect.id, EffectState.CONFIRMED, ref)
-            else:
-                insert_in_tx(conn, order_id, TRIGGER_BUILD, EffectState.CONFIRMED, ref)
+            self._adopt_build_in_tx(conn, cur, ref)
             self._audit.record(
                 "manual_action",
                 actor=actor,
@@ -521,6 +517,179 @@ class OrderStore:
                 evidence={"manual_action": "attach_build", "actor": actor},
             )
         return self.get_order(order_id)
+
+    @staticmethod
+    def _adopt_build_in_tx(conn: sqlite3.Connection, order: Order, ref: str) -> None:
+        """Make ``ref`` this order's one confirmed build."""
+        if not EXTERNAL_REF_RE.fullmatch(ref):
+            raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
+        # Orders of this very version may hand the build on, however often it changed hands.
+        owner = conn.execute(
+            "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
+            "WHERE e.action = ? AND e.external_ref = ? AND o.version_name != ?",
+            (TRIGGER_BUILD, ref, order.version_name),
+        ).fetchone()
+        if owner is not None:
+            raise ValueError("这个构建编号已属于另一张发版单，请重新核对")
+        for other in elsewhere_in_tx(conn, order.id, TRIGGER_BUILD):
+            set_state_in_tx(conn, other.id, EffectState.ABANDONED)
+        effect = latest_in_tx(conn, order.id, TRIGGER_BUILD)
+        if effect is not None and effect.state in UNRESOLVED:
+            set_state_in_tx(conn, effect.id, EffectState.CONFIRMED, ref)
+            return
+        if effect is not None and effect.state == EffectState.CONFIRMED:
+            if effect.external_ref == ref:
+                return
+            set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+        insert_in_tx(conn, order.id, TRIGGER_BUILD, EffectState.CONFIRMED, ref)
+
+    # ---- work done by people -----------------------------------------------------------
+
+    def stop_for_person(self, order: Order) -> Order | None:
+        """Before a step runs: wait if a person has to do something first, or the step itself."""
+        waiting = open_tasks(self.human_tasks, order.plan, order.stage.value)
+        if waiting:
+            return self.fail_to_needs_action(
+                order.id,
+                reason_code=HUMAN_TASK,
+                reason_message=f"请先完成“{waiting[0].name}”，然后在这里记录结果",
+                evidence={"task": waiting[0].id},
+            )
+        # A build or job that already started is followed to its end, whoever started it.
+        if order.stage.value in self._config.manual_steps and not order.external_ref:
+            return self.fail_to_needs_action(
+                order.id,
+                reason_code=MANUAL_STEP,
+                reason_message="这一步设为人工完成，做完后在这里回填结果",
+            )
+        return None
+
+    def complete_by_hand(
+        self,
+        seen: Order,
+        step: Stage,
+        *,
+        actor: str,
+        plan: dict[str, Any],
+        evidence: dict[str, Any],
+        build_id: str = "",
+    ) -> Order:
+        """Store a checked result from a person and move on, in one transaction.
+
+        ``seen`` is the order that the result was checked against. Checking takes time (a big file,
+        another system), and a result must not land on content that changed meanwhile.
+        """
+        order_id = seen.id
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            if cur.stage != Stage.NEEDS_ACTION or cur.failed_stage != step.value:
+                raise InvalidTransitionError("发版单已经不在这一步，请刷新页面")
+            if cur != seen:
+                raise InvalidTransitionError("核对期间发版单有变化，请刷新页面后重新提交")
+            if step == Stage.PUBLISHING and not cur.plan.get("approval", {}).get("approved_by"):
+                raise InvalidTransitionError("这张单还没有放行，不能标为已发布")
+            if step == Stage.BUILD:
+                self._adopt_build_in_tx(conn, cur, build_id)
+            self._save_plan_in_tx(conn, order_id, {**cur.plan, **plan})
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="complete_by_hand",
+                status_code=200,
+                detail={"step": step.value, **evidence},
+                conn=conn,
+            )
+            self._transition_in_tx(
+                conn,
+                order_id,
+                NEXT_STAGE.get(step, Stage.PUBLISHED),
+                actor=actor,
+                checkpoint="SEALED_AWAITING_APPROVAL" if step == Stage.INGEST else "DONE_BY_HAND",
+                external_ref=cur.external_ref if step == Stage.PUBLISHING else build_id or None,
+                evidence={**evidence, "filled_by": actor},
+            )
+        return self.get_order(order_id)
+
+    def check_file_name(self, order: Order, name: str, *, actor: str) -> None:
+        """Whether ``actor`` may hand over a file of this name now.
+
+        Nobody can replace a file that somebody else handed over: who gave a file to the order
+        decides who may approve it.
+        """
+        if order.stage != Stage.NEEDS_ACTION:
+            raise InvalidTransitionError("只有等待人工处理的发版单可以上传文件")
+        entry = json.dumps({name: ""}, ensure_ascii=False)
+        if self._redactor.redact(entry, scrub_paths=True) != entry:
+            raise ValueError("文件名里像是有密码或路径，请改名后再传")
+        for known, info in order.plan.get("files", {}).items():
+            # Windows keeps "A.zip" and "a.zip" in one file.
+            if known.casefold() == name.casefold() and (known != name or info["by"] != actor):
+                raise ValueError(f"{info['by']} 已经传过 {known}，请改个文件名再传")
+
+    def record_file(
+        self, order_id: str, name: str, *, actor: str, size: int, place: Callable[[], None]
+    ) -> None:
+        """Register a handed-over file; ``place`` gives it its final name inside the transaction."""
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            self.check_file_name(cur, name, actor=actor)
+            files = {**cur.plan.get("files", {}), name: {"by": actor, "size": size}}
+            self._save_plan_in_tx(conn, order_id, {**cur.plan, "files": files})
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="hand_over_file",
+                status_code=201,
+                detail={"file": name, "size": size},
+                conn=conn,
+            )
+            place()
+
+    def finish_task(self, order_id: str, task_id: str, *, actor: str, result: str) -> Order:
+        """Record a human task; the order goes on once the last one before its step is done."""
+        note = self._clean_text(result.strip())
+        if not note or len(note) > 500:
+            raise ValueError("请填写结果，最多 500 字")
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            at_step = cur.stage == Stage.NEEDS_ACTION and cur.reason_code == HUMAN_TASK
+            if not at_step and cur.stage != Stage.PUBLISHED:
+                raise InvalidTransitionError("现在没有等待人工完成的事项，请刷新页面")
+            before = cur.failed_stage if at_step else AFTER_PUBLISH
+            waiting = open_tasks(self.human_tasks, cur.plan, before)
+            if not waiting or waiting[0].id != task_id:
+                raise InvalidTransitionError("这个事项已经记录过，或还没轮到，请刷新页面")
+            done = {"by": actor, "at": utc_now_iso(), "result": note}
+            tasks = {**cur.plan.get("tasks", {}), task_id: done}
+            self._save_plan_in_tx(conn, order_id, {**cur.plan, "tasks": tasks})
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="finish_task",
+                status_code=200,
+                detail={"task": task_id, "result": note},
+                conn=conn,
+            )
+            if at_step:
+                self._transition_in_tx(
+                    conn,
+                    order_id,
+                    Stage(cur.failed_stage),
+                    actor=actor,
+                    checkpoint="TASK_DONE",
+                    external_ref=cur.external_ref,
+                    evidence={"task": task_id, "actor": actor},
+                )
+        return self.get_order(order_id)
+
+    def _save_plan_in_tx(self, conn: sqlite3.Connection, order_id: str, plan: dict[str, Any]) -> None:
+        conn.execute(
+            "UPDATE orders SET plan_json = ?, updated_at = ? WHERE id = ?",
+            (self._clean_evidence(plan), utc_now_iso(), order_id),
+        )
 
     def record_unused_build(self, order_id: str, *, build_id: str, attempt: int) -> None:
         self._audit.record(
@@ -629,6 +798,12 @@ class OrderStore:
                 )
             set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
 
+        if action == "rollback" and cur.plan.get("tasks"):
+            # What people confirmed for the later steps was about content that may now change.
+            keep = tasks_before(self.human_tasks, target.value)
+            tasks = {k: v for k, v in cur.plan["tasks"].items() if k in keep}
+            self._save_plan_in_tx(conn, order_id, {**cur.plan, "tasks": tasks})
+
         self._audit.record(
             "manual_action",
             actor=actor,
@@ -714,16 +889,21 @@ class OrderStore:
                 )
             if confirm_version_name.strip() != cur.version_name:
                 raise ValueError("确认版本号与当前发版单不一致")
-            self_approved = approver == cur.created_by
+            filled = approver in result_fillers(cur.plan)
+            self_approved = approver == cur.created_by or filled
             clean_reason = self._clean_text(reason.strip())
             if self_approved:
                 sw = conn.execute(
                     "SELECT value FROM settings WHERE key = ?", (self.TWO_PERSON_KEY,)
                 ).fetchone()
                 if sw is None or str(sw["value"]) != "0":
-                    raise SelfApprovalError("放行人不能是开单人（双人放行已开启）")
+                    raise SelfApprovalError(
+                        "放行人不能是上传、回填构建产物或回填入库结果的人（双人放行已开启）"
+                        if filled
+                        else "放行人不能是开单人（双人放行已开启）"
+                    )
                 if not clean_reason:
-                    raise ValueError("双人放行已关闭：开单人自己放行必须填写原因")
+                    raise ValueError("双人放行已关闭：开单人或回填结果的人自己放行，必须填写原因")
                 if len(clean_reason) > 500:
                     raise ValueError("原因不能超过 500 字")
             plan = dict(cur.plan)

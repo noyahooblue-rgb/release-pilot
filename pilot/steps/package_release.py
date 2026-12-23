@@ -28,6 +28,7 @@ class PathTraversalError(ValueError):
 class VersionBucketRule:
     prefix: str
     bucket: str
+    formal: bool = True
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,13 @@ class PackageTemplate:
                 return rule.bucket, True
         return self.default_bucket, False
 
+    def is_formal(self, version_name: str) -> bool:
+        """Formal unless the matching rule says ``formal: false``: unknown versions get the strict rules."""
+        for rule in self.version_buckets:
+            if version_name.startswith(rule.prefix):
+                return rule.formal
+        return True
+
 
 def load_package_template(path: Path | str) -> PackageTemplate:
     """Load external YAML packaging layout configuration."""
@@ -56,7 +64,9 @@ def load_package_template(path: Path | str) -> PackageTemplate:
         raise ValueError("packaging section must be a mapping")
     rules_raw = section.get("version_buckets", [])
     rules = tuple(
-        VersionBucketRule(prefix=str(r["prefix"]), bucket=str(r["bucket"]))
+        VersionBucketRule(
+            prefix=str(r["prefix"]), bucket=str(r["bucket"]), formal=r.get("formal") is not False
+        )
         for r in rules_raw
         if isinstance(r, dict) and r.get("prefix") and r.get("bucket")
     )
@@ -152,6 +162,16 @@ def windows_unsafe_segment(seg: str) -> bool:
         return True
     stem = seg.split(".", 1)[0].rstrip(" ").upper()
     return stem in _WINDOWS_RESERVED
+
+
+def is_safe_segment(name: str) -> bool:
+    """One file or directory name that every platform stores as written."""
+    return bool(_SEGMENT_RE.fullmatch(name)) and name.strip(".") != "" and not windows_unsafe_segment(name)
+
+
+def has_safe_names(entry: dict[str, Any]) -> bool:
+    """Whether a module and its manual may give their names to files of the package."""
+    return is_safe_segment(str(entry["module"])) and is_safe_segment(Path(str(entry["manual_path"])).name)
 
 
 def _member_rel(raw_name: str) -> str:
@@ -254,12 +274,15 @@ def run_package_step(
     template: PackageTemplate,
     artifacts_dir: Path,
     work_root: Path,
-    code_repo: CodeRepoClient,
+    code_repo: CodeRepoClient | None,
     actor: str = "system",
     relay_project: str = "",
     batch: str = "",
 ) -> Order:
-    """Package verified build artifact + read-only manuals into 3-directory layout with manifest SHA-256."""
+    """Package verified build artifact + read-only manuals into 3-directory layout with manifest SHA-256.
+
+    Without ``code_repo`` the change manuals are the copies made when a person checked them.
+    """
     order = store.get_order(order_id)
     if order.stage != Stage.PACKAGE:
         raise ValueError(f"expected order in PACKAGE, got {order.stage.value}")
@@ -294,7 +317,7 @@ def run_package_step(
         bad = [
             n
             for n, v in (("项目", relay_project.strip()), ("批次", batch_name), ("版本", order.version_name))
-            if not _SEGMENT_RE.fullmatch(v) or v.strip(".") == "" or windows_unsafe_segment(v)
+            if not is_safe_segment(v)
         ]
         if not batch_name or bad:
             return store.fail_to_needs_action(
@@ -347,23 +370,40 @@ def run_package_step(
         )
 
     entries = order.plan.get("entries", [])
+    odd = [str(e["module"]) for e in entries if not has_safe_names(e)]
+    if odd:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code="INVALID_MODULE_NAME",
+            reason_message=f"模块名或手册文件名含不支持的字符：{'、'.join(odd)}，请改正模块清单",
+            actor=actor,
+            evidence={"modules": odd},
+        )
+    handed_over = order.plan.get("material_check", {}).get("manuals", {})
     try:
         for entry in entries:
             module = str(entry["module"])
             repo = str(entry["repo"])
             manual_path = str(entry["manual_path"])
-            manual_text = code_repo.get_file_text(repo, manual_path)
-            if manual_text is None:
+            manual_name = f"{module}_{Path(manual_path).name}"
+            copy = artifacts_dir / Path(str(handed_over.get(module, {}).get("file", ""))).name
+            manual_text = code_repo.get_file_text(repo, manual_path) if code_repo is not None else None
+            if code_repo is None and copy.is_file():
+                shutil.copyfile(copy, doc_dir / manual_name)
+            elif manual_text is not None:
+                (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
+            else:
                 return store.fail_to_needs_action(
                     order_id,
                     reason_code="MANUAL_FETCH_FAILED",
-                    reason_message=f"拉取模块 {module} 变更手册失败：{manual_path}",
+                    reason_message=(
+                        f"拉取模块 {module} 变更手册失败：{manual_path}"
+                        if code_repo is not None
+                        else f"模块 {module} 核对过的变更手册不在了，请中止后重新开单"
+                    ),
                     actor=actor,
                     evidence={"module": module, "manual_path": manual_path},
                 )
-            manual_name = f"{module}_{Path(manual_path).name}"
-            (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
-
             if bool(entry.get("sql_flag", False)):
                 # Record SQL manifest marker (read-only metadata; actual scripts stay in repo/zip).
                 marker = (

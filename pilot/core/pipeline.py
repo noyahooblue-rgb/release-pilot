@@ -25,7 +25,8 @@ from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.check_materials import run_check_materials
 from pilot.steps.collect_plan import run_collect_plan
 from pilot.steps.ingest_and_publish import run_ingest_and_seal, run_publish_step
-from pilot.steps.package_release import load_package_template, run_package_step
+from pilot.steps.manual_results import ManualResults
+from pilot.steps.package_release import PackageTemplate, load_package_template, run_package_step
 from pilot.steps.run_build import run_build_step
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +62,18 @@ class PipelineRunner:
             max(1, min(int(self._cfg.max_relay_ingest_concurrency), 2))
         )
         self._build: BuildPlatformClient | None = None
+        self.manual = ManualResults(
+            store,
+            inbox_root=config.work_dir / "inbox",
+            artifacts_dir=config.work_dir / "artifacts",
+            template=self.package_template,
+            relay=self.relay_client,
+        )
+
+    def package_template(self) -> PackageTemplate:
+        return load_package_template(
+            self._cfg.site_file("package-template.yaml", DEMO_CONFIG / "demo-package-template.yaml")
+        )
 
     # ---- clients --------------------------------------------------------------------
 
@@ -136,7 +149,7 @@ class PipelineRunner:
         opened: list[CodeRepoClient] = []
         self._step_local.opened = opened
         try:
-            return self._run(order, actor)
+            return self._store.stop_for_person(order) or self._run(order, actor)
         except CredentialUnavailableError as exc:
             return self._store.fail_to_needs_action(
                 order.id,
@@ -191,15 +204,15 @@ class PipelineRunner:
                 timeout_sec=float(cfg.timeout_for(Stage.BUILD.value)),
             )
         if stage == Stage.PACKAGE:
+            # Whoever checked the materials by hand also handed the manuals over.
+            by_hand = bool(order.plan.get("material_check", {}).get("filled_by"))
             return run_package_step(
                 self._store,
                 order.id,
-                template=load_package_template(
-                    cfg.site_file("package-template.yaml", DEMO_CONFIG / "demo-package-template.yaml")
-                ),
+                template=self.package_template(),
                 artifacts_dir=work / "artifacts",
                 work_root=work / "packages",
-                code_repo=self.code_repo_client(),
+                code_repo=None if by_hand else self.code_repo_client(),
                 actor=actor,
                 relay_project=cfg.relay_project,
             )

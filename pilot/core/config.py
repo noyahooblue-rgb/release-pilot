@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from pilot.core.human_steps import HumanTask, load_human_tasks, load_manual_steps
 from pilot.core.judge import JudgeMode, JudgeSetting
 from pilot.core.model_client import ModelEndpoint
 
@@ -67,6 +68,11 @@ class PilotConfig:
     # Models the decision points may ask, and which point asks which (default: none, a person decides).
     models: list[ModelEndpoint] = field(default_factory=list)
     judges: dict[str, JudgeSetting] = field(default_factory=dict)
+    # Steps done by people instead of the program, and the site's own tasks around the steps.
+    manual_steps: frozenset[str] = frozenset()
+    human_tasks: tuple[HumanTask, ...] = ()
+    #: Site wording of "how to do this step by hand": step name -> text.
+    step_guides: dict[str, str] = field(default_factory=dict)
     # RB3 executor: bounded worker pool; each order runs at most one step at a time.
     executor_workers: int = 4
     # RB4: first level of the relay target path (project/batch/type layer/sub-version).
@@ -121,6 +127,9 @@ class PilotConfig:
             step_timeouts=timeouts,
             models=_load_models(raw.get("models")),
             judges=_load_judges(raw.get("judges")),
+            manual_steps=load_manual_steps(raw.get("step_modes")),
+            human_tasks=load_human_tasks(raw.get("human_tasks")),
+            step_guides={str(k): str(v).strip() for k, v in (raw.get("step_guides") or {}).items()},
             relay_project=str(raw.get("relay_project", "")).strip(),
             relay_handoff_dir=Path(str(raw["relay_handoff_dir"])) if raw.get("relay_handoff_dir") else None,
             executor_workers=min(16, max(1, int(raw.get("executor_workers", 4)))),

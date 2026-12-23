@@ -196,3 +196,13 @@ table.data-table th { color: var(--ink-soft); font-weight: 600; background: var(
   .topbar { flex-direction: column; align-items: flex-start; }
   .container { padding: 14px 12px 28px; }
 }
+
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.manual-form { display: grid; gap: 12px; }
+.manual-form label { display: grid; gap: 6px; font-size: 13px; color: var(--ink-soft); }
+.manual-form label.check { display: flex; align-items: center; color: var(--ink); }
+.manual-form textarea.input { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+.guide { margin: 0; padding-left: 22px; display: grid; gap: 10px; }
+.guide li.next { color: var(--ink-soft); }
+summary { cursor: pointer; }
+summary h3 { display: inline; }

@@ -22,6 +22,7 @@ from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.handoff import HandoffSender
+from pilot.steps.manual_results import relay_has_version, version_digest
 
 
 def run_ingest_and_seal(
@@ -386,6 +387,22 @@ def run_publish_step(
     attempt_no = int(ingest.get("attempt_no", 1) or 1)
     job_id = order.external_ref.strip()
     if not job_id:
+        if ingest.get("verified") is False:
+            # Taken in by hand while the relay could not be read: compare now, before the push.
+            files = order.plan.get("package", {}).get("files", [])
+            problem = "现在读不到中转站里这个版本的内容"
+            try:
+                verified, _ = relay_has_version(lambda: relay_client, target_path, version_digest(files))
+            except ValueError as exc:
+                verified, problem = False, str(exc)
+            if not verified:
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code="VERSION_NOT_VERIFIED",
+                    reason_message=f"人工入库的内容还没有核对过，没有推送：{problem}",
+                    actor=actor,
+                    evidence={"target_path": target_path},
+                )
         try:
             # The layer digest recorded at seal time must still hold: anything sealed into the
             # layer since then (another sub-version, a re-seal) needs a person to look first.
