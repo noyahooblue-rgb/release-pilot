@@ -82,6 +82,12 @@ def test_set_user_makes_a_fresh_install_usable_and_ends_old_sessions(
     assert client.get("/api/me").status_code == 401
     assert _login(app, "admin", "demo-second-pass").get("/api/me").status_code == 200
 
+    monkeypatch.setattr(sys, "stdin", io.StringIO("demo-third-pass\n"))
+    demote = ["set-user", "--data-dir", str(tmp_path), "--username", "admin", "--role", "operator"]
+    assert cli.main(demote) == 2
+    missing = ["set-user", "--data-dir", str(tmp_path / "typo"), "--username", "a", "--role", "admin"]
+    assert cli.main(missing) == 2
+    assert not (tmp_path / "typo").exists()
     assert set_user("short") == 2
     assert set_user("", "--password=demo-visible-pass") == 2
     out = capsys.readouterr()

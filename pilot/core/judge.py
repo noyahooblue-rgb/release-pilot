@@ -9,9 +9,10 @@ Modes, chosen per decision point; a point's own ``max_mode`` caps the setting:
 - suggest  the model's answer and its quotes are shown; a person accepts it or picks another;
 - auto     the model's answer is used as is.
 
-suggest and auto must be earned: SAMPLES_REQUIRED distinct cases answered by both the model and a
-person, none of them seriously wrong, for exactly this model, options and prompt version. Without
-that the point quietly runs as shadow. Every failure ends as "ask a person", never as an exception.
+suggest and auto must be earned, for exactly this model, options and prompt version, on blind
+(shadow) cases where both the model and the person picked a definite option: enough distinct ones,
+enough of every option, a high share right, and no serious mistake in any mode. Without that the
+point quietly runs as shadow. Every failure ends as "ask a person", never as an exception.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from pilot.core.model_client import (
     ModelCallError,
     ModelClient,
     ModelEndpoint,
+    ModelReply,
 )
 from pilot.core.sanitize import SecretRedactor
 
@@ -50,6 +52,9 @@ class JudgeMode(StrEnum):
 
 _RANK = {JudgeMode.MANUAL: 0, JudgeMode.SHADOW: 1, JudgeMode.SUGGEST: 2, JudgeMode.AUTO: 3}
 SAMPLES_REQUIRED: dict[JudgeMode, int] = {JudgeMode.SUGGEST: 30, JudgeMode.AUTO: 100}
+#: Of every definite option: a model that always says "code" must not pass on code failures alone.
+PER_OPTION_REQUIRED: dict[JudgeMode, int] = {JudgeMode.SUGGEST: 5, JudgeMode.AUTO: 20}
+ACCURACY_REQUIRED = 0.9
 
 TOTAL_BUDGET_SEC = 180.0
 CALL_TIMEOUT_SEC = 60.0
@@ -84,6 +89,27 @@ class JudgeSetting:
 
 
 @dataclass(frozen=True)
+class Score:
+    """What one model has shown so far on one decision point."""
+
+    cases: int = 0
+    right: int = 0
+    serious: int = 0
+    #: distinct cases of the option seen least often
+    rarest: int = 0
+    #: the model the server reported on the latest answer; these numbers are about that one
+    served_model: str = ""
+
+    def allows(self, mode: JudgeMode) -> bool:
+        return (
+            not self.serious
+            and self.cases >= SAMPLES_REQUIRED[mode]
+            and self.rarest >= PER_OPTION_REQUIRED[mode]
+            and self.right >= ACCURACY_REQUIRED * self.cases
+        )
+
+
+@dataclass(frozen=True)
 class Verdict:
     """``choice`` is final. ``suggestion`` is only something to show to the person deciding."""
 
@@ -106,6 +132,7 @@ class _Answer:
     choice: str = ""
     quotes: tuple[str, ...] = ()
     endpoint: ModelEndpoint | None = None
+    served_model: str = ""
     error: str = ""
     calls: tuple[str, ...] = field(default_factory=tuple)
 
@@ -116,6 +143,12 @@ class AlreadyAnsweredError(ValueError):
 
 def _squash(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
+
+
+def case_key(text: str) -> str:
+    """The same fault at another time or in another build is the same case."""
+    shape = re.sub(r"\d+", "#", re.sub(r"\b[0-9a-fA-F-]{8,}\b", "#", _squash(text).lower()))
+    return hashlib.sha256(shape.encode()).hexdigest()
 
 
 def _system_prompt(spec: JudgeSpec) -> str:
@@ -133,7 +166,7 @@ def parse_answer(spec: JudgeSpec, raw: str, material: str) -> tuple[str, tuple[s
     """Accept only a listed option backed by text that really occurs in the material."""
     try:
         data = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ModelCallError("ANSWER_NOT_JSON") from exc
     choice = data.get("choice") if isinstance(data, dict) else None
     if not isinstance(choice, str) or choice not in spec.options:
@@ -231,14 +264,16 @@ class JudgeService:
             setting = self.setting(spec.id)
             models = []
             for name in setting.models:
-                cases, serious = self.score(spec, self._endpoints[name])
+                score = self.score(spec, self._endpoints[name])
                 models.append(
                     {
                         "name": name,
                         "internal": self._endpoints[name].internal,
                         "allowed": self._endpoints[name].may_see(spec.data_class),
-                        "cases": cases,
-                        "serious": serious,
+                        "cases": score.cases,
+                        "right": score.right,
+                        "rarest": score.rarest,
+                        "serious": score.serious,
                     }
                 )
             out.append(
@@ -252,24 +287,46 @@ class JudgeService:
             )
         return out
 
-    def score(self, spec: JudgeSpec, endpoint: ModelEndpoint) -> tuple[int, int]:
-        """(distinct cases answered by both, serious mistakes) for this exact model and prompt."""
+    def score(self, spec: JudgeSpec, endpoint: ModelEndpoint) -> Score:
+        key = self._model_key(spec, endpoint)
         with self._db.read() as conn:
+            latest = conn.execute(
+                "SELECT served_model FROM decisions WHERE judge_id = ? AND model_key = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (spec.id, key),
+            ).fetchone()
+            if latest is None:
+                return Score()
+            served = str(latest["served_model"])
             rows = conn.execute(
-                "SELECT input_sha256, model_choice, human_choice FROM decisions WHERE judge_id = ? "
-                "AND model_key = ? AND model_choice != '' AND human_choice != ''",
-                (spec.id, self._model_key(spec, endpoint)),
+                "SELECT case_key, mode, model_choice, human_choice FROM decisions WHERE judge_id = ? "
+                "AND model_key = ? AND served_model = ? AND human_choice != '' ORDER BY id",
+                (spec.id, key, served),
             ).fetchall()
-        cases = {str(r["input_sha256"]) for r in rows}
-        serious = sum(
-            1 for r in rows if (str(r["model_choice"]), str(r["human_choice"])) in spec.serious
+        serious = 0
+        blind: dict[str, tuple[str, str]] = {}
+        for r in rows:
+            pair = (str(r["model_choice"]), str(r["human_choice"]))
+            serious += pair in spec.serious
+            if str(r["mode"]) == JudgeMode.SHADOW.value and spec.unsure not in pair:
+                # The first answer to a case counts, not the best one.
+                blind.setdefault(str(r["case_key"]), pair)
+        per_option = [
+            sum(1 for _m, human in blind.values() if human == option)
+            for option in spec.options
+            if option != spec.unsure
+        ]
+        return Score(
+            cases=len(blind),
+            right=sum(1 for model, human in blind.values() if model == human),
+            serious=serious,
+            rarest=min(per_option, default=0),
+            served_model=served,
         )
-        return len(cases), serious
 
-    def _earned(self, spec: JudgeSpec, endpoint: ModelEndpoint, wanted: JudgeMode) -> JudgeMode:
-        cases, serious = self.score(spec, endpoint)
+    def _earned(self, score: Score, wanted: JudgeMode) -> JudgeMode:
         for mode in (JudgeMode.AUTO, JudgeMode.SUGGEST):
-            if _RANK[mode] <= _RANK[wanted] and not serious and cases >= SAMPLES_REQUIRED[mode]:
+            if _RANK[mode] <= _RANK[wanted] and score.allows(mode):
                 return mode
         return JudgeMode.SHADOW
 
@@ -303,11 +360,13 @@ class JudgeService:
 
         allowed: list[ModelEndpoint] = []
         earned: dict[str, JudgeMode] = {}
+        scores: dict[str, Score] = {}
         for name in setting.models:
             endpoint = self._endpoints[name]
             if endpoint.may_see(spec.data_class):
                 allowed.append(endpoint)
-                earned[name] = self._earned(spec, endpoint, mode)
+                scores[name] = self.score(spec, endpoint)
+                earned[name] = self._earned(scores[name], mode)
         if not allowed:
             reason = "DATA_NOT_ALLOWED" if setting.models else "NO_MODEL"
             row = self._insert(spec, mode, text, order_id, reason=reason)
@@ -322,6 +381,13 @@ class JudgeService:
 
         row = self._insert(spec, mode, text, order_id, reason="ASKING")
         answer = self._ask(spec, text, visible)
+        if (
+            answer.endpoint is not None
+            and answer.served_model != scores[answer.endpoint.name].served_model
+        ):
+            # Another model now answers behind the same name: its first answer is a blind sample.
+            self._store_answer(row, spec, answer, reason="MODEL_CHANGED", mode=JudgeMode.SHADOW)
+            return Verdict(row, judge_id, "", "", "MODEL_CHANGED")
         final = (
             answer.choice
             if answer.endpoint is not None
@@ -369,7 +435,7 @@ class JudgeService:
                 if left <= 0:
                     return _Answer(error="MODEL_TIMEOUT", calls=tuple(calls))
                 try:
-                    raw = self._client.complete_json(
+                    reply: ModelReply = self._client.complete_json(
                         endpoint,
                         system=system,
                         user=user,
@@ -378,9 +444,11 @@ class JudgeService:
                         timeout_sec=min(left, CALL_TIMEOUT_SEC),
                     )
                     self._breaker.success(endpoint.fingerprint)
-                    choice, quotes = parse_answer(spec, raw, text)
+                    choice, quotes = parse_answer(spec, reply.text, text)
                     calls.append(f"{endpoint.name}:OK")
-                    return _Answer(choice, quotes, endpoint, calls=tuple(calls))
+                    return _Answer(
+                        choice, quotes, endpoint, reply.served_model, calls=tuple(calls)
+                    )
                 except ModelCallError as exc:
                     last = exc.code
                     calls.append(f"{endpoint.name}:{last}")
@@ -466,6 +534,7 @@ class JudgeService:
         cases: Sequence[tuple[str, str]],
         *,
         real_cases: bool = False,
+        actor: str = "system",
     ) -> dict[str, int]:
         """Put cases with a known answer to one model.
 
@@ -499,6 +568,13 @@ class JudgeService:
             else:
                 tally["wrong"] += 1
                 tally["serious"] += (answer.choice, expected) in spec.serious
+        self._audit.record(
+            "manual_action",
+            actor=actor,
+            action="judge_exam",
+            status_code=200,
+            detail={"judge": judge_id, "model": endpoint_name, "real_cases": real_cases, **tally},
+        )
         return tally
 
     def forget_old_inputs(self, *, now: datetime | None = None) -> int:
@@ -527,8 +603,8 @@ class JudgeService:
         with self._db.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO decisions (order_id, judge_id, mode, choice, source, reason_code, "
-                "prompt_version, input_sha256, input_text, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "prompt_version, input_sha256, case_key, input_text, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     order_id,
                     spec.id,
@@ -538,6 +614,7 @@ class JudgeService:
                     reason,
                     spec.prompt_version,
                     hashlib.sha256(text.encode()).hexdigest(),
+                    case_key(text),
                     text,
                     utc_now_iso(),
                 ),
@@ -552,16 +629,20 @@ class JudgeService:
         *,
         choice: str = "",
         reason: str = "",
+        mode: JudgeMode | None = None,
     ) -> None:
         with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE decisions SET model_choice = ?, model_name = ?, model_key = ?, "
+                "served_model = ?, mode = COALESCE(?, mode), "
                 "quotes_json = ?, calls_json = ?, choice = ?, source = ?, "
                 "reason_code = COALESCE(NULLIF(?, ''), reason_code) WHERE id = ?",
                 (
                     answer.choice,
                     answer.endpoint.name if answer.endpoint else "",
                     self._model_key(spec, answer.endpoint) if answer.endpoint else "",
+                    answer.served_model,
+                    mode.value if mode else None,
                     json.dumps(answer.quotes, ensure_ascii=False),
                     json.dumps(answer.calls),
                     choice,

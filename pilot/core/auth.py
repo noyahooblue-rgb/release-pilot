@@ -117,7 +117,13 @@ class AuthManager:
         salt = secrets.token_hex(16)
         now = utc_now_iso()
         with self._db.transaction() as conn:
-            known = conn.execute("SELECT 1 FROM users WHERE username = ?", (uname,)).fetchone()
+            known = conn.execute("SELECT role FROM users WHERE username = ?", (uname,)).fetchone()
+            if known is not None and known["role"] == "admin" and role != "admin":
+                others = conn.execute(
+                    "SELECT 1 FROM users WHERE role = 'admin' AND username != ?", (uname,)
+                ).fetchone()
+                if others is None:
+                    raise ValueError("这是最后一个管理员，不能改成别的角色")
             conn.execute(
                 "INSERT INTO users (username, role, password_hash, salt, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(username) DO UPDATE SET role = excluded.role, "

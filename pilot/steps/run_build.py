@@ -16,7 +16,12 @@ from pilot.adapters.build_platform import (
     BuildPlatformError,
 )
 from pilot.adapters.code_repo import CodeRepoClient
-from pilot.core.effects import TRIGGER_BUILD, EffectState, EffectUncertainError
+from pilot.core.effects import (
+    TRIGGER_BUILD,
+    EffectElsewhereError,
+    EffectState,
+    EffectUncertainError,
+)
 from pilot.core.judge import JudgeService
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import Order, OrderStore, Stage
@@ -84,6 +89,19 @@ def run_build_step(
             effect = store.effects.begin(order_id, TRIGGER_BUILD)
         except EffectUncertainError:
             return uncertain("上一次触发构建后没有拿到结果，构建可能已经开始")
+        except EffectElsewhereError as exc:
+            other = exc.effect
+            found = f"构建编号 {other.external_ref}" if other.external_ref else "没有拿到构建编号"
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="BUILD_EXISTS_ELSEWHERE",
+                reason_message=(
+                    f"同一版本的发版单 {other.order_id} 已经触发过构建（{found}），那次构建可能仍在跑。"
+                    "要沿用就回填构建编号；确认要重新出包，再点“重新构建”"
+                ),
+                actor=actor,
+                evidence={"other_order": other.order_id, "build_id": other.external_ref},
+            )
         if effect.state == EffectState.CONFIRMED:
             build_id = effect.external_ref
         else:
@@ -113,8 +131,10 @@ def run_build_step(
                     actor=actor,
                     evidence={"source": "build_platform"},
                 )
-            build_id = str(triggered["build_id"]).strip()
-            store.effects.confirm(effect, build_id)
+            build_id = str(triggered["build_id"])
+            if not store.effects.confirm(effect, build_id):
+                # A person settled this attempt while the request was on its way: theirs stands.
+                return store.get_order(order_id)
         # The effect log already holds the id; this copy is what polling and the pages read.
         order = store.update_checkpoint(
             order_id,

@@ -1,7 +1,9 @@
 """One bounded call to an OpenAI-compatible chat endpoint.
 
 What a caller can rely on:
-- data only goes to an endpoint that may see it: internal data never leaves for an external one;
+- data only goes to an endpoint that may see it: internal data never leaves for an external one,
+  and an endpoint called internal must resolve to private addresses only, whatever the
+  configuration says;
 - the call ends by its deadline. A busy server may keep the connection open for minutes by sending
   blank lines, which resets a normal read timeout, so the deadline is enforced from outside;
 - every failure is a ModelCallError with a fixed reason code; no request or answer text in it.
@@ -9,8 +11,10 @@ What a caller can rely on:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import queue
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -24,7 +28,8 @@ import httpx
 MAX_RESPONSE_BYTES = 1_000_000
 CONNECT_TIMEOUT_SEC = 5.0
 
-#: Vendor hosts that can never be "internal", whatever the configuration says.
+#: Known vendor hosts, refused as "internal" when the configuration is read. Only an early hint for
+#: the person editing it: what decides is the address check before every call.
 PUBLIC_MODEL_HOSTS = (
     "deepseek.com",
     "openai.com",
@@ -58,7 +63,7 @@ class ModelEndpoint:
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.base_url)
-        host = (parts.hostname or "").lower()
+        host = (parts.hostname or "").lower().rstrip(".")
         if parts.scheme not in ("http", "https") or not host or parts.username or parts.password:
             raise ValueError(f"模型 {self.name} 的地址无效")
         if not self.name or not self.model:
@@ -76,7 +81,14 @@ class ModelEndpoint:
     def fingerprint(self) -> str:
         """Identity for exam results: another server, model or option set must pass again."""
         extra = json.dumps(self.extra_body, sort_keys=True, ensure_ascii=False)
-        return f"{self.base_url.rstrip('/')}|{self.model}|{extra}"
+        return f"{self.base_url.rstrip('/')}|{self.model}|{self.max_tokens}|{extra}"
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    text: str
+    #: The model the server says answered; it can change behind an unchanged configuration.
+    served_model: str
 
 
 class ModelCallError(RuntimeError):
@@ -97,22 +109,43 @@ def _status_error(status: int) -> ModelCallError | None:
     return ModelCallError("MODEL_CONFIG_ERROR")
 
 
-def _content(raw: bytes) -> str:
+def resolve_host(host: str) -> list[str]:
+    return [str(info[4][0]) for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
+
+
+def _is_private(address: str) -> bool:
     try:
-        choice = json.loads(raw)["choices"][0]
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    ip = mapped or ip
+    return ip.is_private and not ip.is_unspecified
+
+
+def _content(raw: bytes) -> ModelReply:
+    try:
+        body = json.loads(raw)
+        choice = body["choices"][0]
         content = choice["message"]["content"]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
         raise ModelCallError("MODEL_BAD_RESPONSE") from exc
     if choice.get("finish_reason") == "length":
         raise ModelCallError("MODEL_OUTPUT_CUT")
     if not isinstance(content, str) or not content.strip():
         raise ModelCallError("MODEL_EMPTY")
-    return content
+    return ModelReply(content, str(body.get("model") or ""))
 
 
 class ModelClient:
-    def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        resolve: Callable[[str], list[str]] = resolve_host,
+    ) -> None:
         self._transport = transport
+        self._resolve = resolve
 
     def complete_json(
         self,
@@ -123,8 +156,8 @@ class ModelClient:
         data_class: DataClass,
         api_key: str = "",
         timeout_sec: float,
-    ) -> str:
-        """Return the raw answer text of a JSON-mode completion."""
+    ) -> ModelReply:
+        """Return the raw answer of a JSON-mode completion."""
         if not endpoint.may_see(data_class):
             raise ModelCallError("DATA_NOT_ALLOWED")
         if timeout_sec <= 0:
@@ -141,7 +174,7 @@ class ModelClient:
             "stream": False,
         }
         deadline = time.monotonic() + timeout_sec
-        done: queue.Queue[str | ModelCallError] = queue.Queue(maxsize=1)
+        done: queue.Queue[ModelReply | ModelCallError] = queue.Queue(maxsize=1)
 
         def work() -> None:
             try:
@@ -160,9 +193,20 @@ class ModelClient:
             raise result
         return result
 
+    def _check_internal(self, endpoint: ModelEndpoint) -> None:
+        host = urlsplit(endpoint.base_url).hostname or ""
+        try:
+            addresses = self._resolve(host)
+        except OSError as exc:
+            raise ModelCallError("MODEL_UNREACHABLE", retryable=True) from exc
+        if not addresses or not all(_is_private(a) for a in addresses):
+            raise ModelCallError("ENDPOINT_NOT_INTERNAL")
+
     def _post(
         self, endpoint: ModelEndpoint, body: dict[str, Any], api_key: str, deadline: float
-    ) -> str:
+    ) -> ModelReply:
+        if endpoint.internal:
+            self._check_internal(endpoint)
         url = endpoint.base_url.rstrip("/") + "/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         limit = max(0.1, deadline - time.monotonic())

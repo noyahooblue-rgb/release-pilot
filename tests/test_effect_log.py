@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from pilot.core.audit import AuditLogger
 from pilot.core.config import PilotConfig
 from pilot.core.db import Database
 from pilot.core.effects import TRIGGER_BUILD, EffectState
+from pilot.core.executor import host_owner_prefix
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, Stage
 from pilot.steps.run_build import run_build_step
@@ -126,6 +129,8 @@ def _raise(exc: Exception) -> Callable[[httpx.Request], httpx.Response]:
         lambda _r: httpx.Response(302, headers={"location": "/login"}),
         lambda _r: httpx.Response(200, text="<html>ok</html>"),
         lambda _r: httpx.Response(200, json={"status": "queued"}),
+        lambda _r: httpx.Response(200, json={"build_id": None}),
+        lambda _r: httpx.Response(200, json={"build_id": "../1"}),
     ],
 )
 def test_unclear_answer_waits_for_a_person(
@@ -212,7 +217,9 @@ def test_rollback_after_a_known_build_starts_a_new_one(tmp_path: Path) -> None:
     store, platform = _open(tmp_path), Platform()
     oid = _order(store)
     _run(store, oid, platform, tmp_path)
-    store.manual_action(oid, action="rollback", actor="demo-op")
+    with pytest.raises(ValueError, match="DEMO-BUILD-0001"):
+        store.manual_action(oid, action="rollback", actor="demo-op")
+    store.manual_action(oid, action="rollback", actor="demo-op", confirm=True)
     store.transition(oid, Stage.BUILD, actor="demo-op")
     assert _run(store, oid, platform, tmp_path).external_ref == "DEMO-BUILD-0002"
 
@@ -243,3 +250,91 @@ def test_page_offers_the_two_ways_out_and_the_api_attaches(tmp_path: Path) -> No
     latest = services.orders.effects.latest(oid, TRIGGER_BUILD)
     assert (latest.state, latest.external_ref) == (EffectState.CONFIRMED, "DEMO-BUILD-0001")
     assert client.post(url, json={"build_id": "DEMO-BUILD-0001"}, headers=headers).status_code == 409
+
+
+def test_attaching_is_all_or_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, _platform, oid = _uncertain(tmp_path)
+
+    def die(*_a: Any, **_k: Any) -> None:
+        raise Killed
+
+    monkeypatch.setattr(store, "_transition_in_tx", die)
+    with pytest.raises(Killed):
+        store.attach_build(oid, build_id="DEMO-BUILD-0001", actor="demo-op")
+    monkeypatch.undo()
+    latest = store.effects.latest(oid, TRIGGER_BUILD)
+    assert latest is not None and latest.state == EffectState.UNKNOWN
+    assert store.attach_build(oid, build_id="DEMO-BUILD-0001", actor="demo-op").stage == Stage.BUILD
+
+
+def test_a_new_order_for_the_same_version_does_not_build_again_by_itself(tmp_path: Path) -> None:
+    store, platform, first = _uncertain(tmp_path)
+    store.manual_action(first, action="cancel", actor="demo-op")
+    second = _order(store)
+    stopped = _run(store, second, platform, tmp_path)
+    assert stopped.reason_code == "BUILD_EXISTS_ELSEWHERE" and first in stopped.reason_message
+    store.manual_action(second, action="retry", actor="demo-op")
+    assert _run(store, second, platform, tmp_path).reason_code == "BUILD_EXISTS_ELSEWHERE"
+    assert platform.triggers == 1
+
+    store.attach_build(second, build_id="DEMO-BUILD-0001", actor="demo-op")
+    assert _run(store, second, platform, tmp_path).external_ref == "DEMO-BUILD-0001"
+    assert platform.triggers == 1
+    store.manual_action(second, action="cancel", actor="demo-op")
+    third = _order(store)
+    assert _run(store, third, platform, tmp_path).evidence["build_id"] == "DEMO-BUILD-0001"
+    store.manual_action(third, action="rebuild", actor="demo-op", confirm=True)
+    assert _run(store, third, platform, tmp_path).external_ref == "DEMO-BUILD-0002"
+
+
+def test_an_old_page_cannot_build_again(tmp_path: Path) -> None:
+    store, platform = _open(tmp_path), Platform()
+    oid = _order(store)
+    _run(store, oid, platform, tmp_path)
+    store.manual_action(oid, action="rebuild", actor="demo-a", confirm=True, seen_attempt=1)
+    _run(store, oid, platform, tmp_path)
+    with pytest.raises(InvalidTransitionError, match="刷新"):
+        store.manual_action(oid, action="rebuild", actor="demo-b", confirm=True, seen_attempt=1)
+    latest = store.effects.latest(oid, TRIGGER_BUILD)
+    assert latest is not None and latest.state == EffectState.CONFIRMED
+    assert platform.triggers == 2
+
+
+def test_a_late_answer_does_not_undo_a_persons_decision(tmp_path: Path) -> None:
+    store = _open(tmp_path)
+    oid = _order(store)
+    sending = store.effects.begin(oid, TRIGGER_BUILD)
+    store.fail_to_needs_action(oid, reason_code="BUILD_TRIGGER_UNCERTAIN", reason_message="x")
+    store.manual_action(oid, action="rebuild", actor="demo-op", confirm=True)
+    assert store.effects.confirm(sending, "DEMO-BUILD-0001") is False
+    latest = store.effects.latest(oid, TRIGGER_BUILD)
+    assert latest is not None and latest.state == EffectState.ABANDONED
+
+
+def test_page_offers_to_carry_on_with_a_known_build(tmp_path: Path) -> None:
+    app = create_app(PilotConfig(data_dir=tmp_path))
+    services = app.state.services
+    client = TestClient(app)
+    client.post("/api/login", json={"username": "admin", "password": services.initial_admin_password})
+    oid = _order(services.orders)
+    # The sender stored the id, but the order had already been stopped as "unknown outcome".
+    services.orders.effects.confirm(services.orders.effects.begin(oid, TRIGGER_BUILD), "DEMO-BUILD-0007")
+    services.orders.fail_to_needs_action(oid, reason_code="BUILD_TRIGGER_UNCERTAIN", reason_message="x")
+    page = client.get(f"/orders/{oid}").text
+    assert "继续查构建 DEMO-BUILD-0007" in page and 'data-action="retry"' in page
+    assert "会丢弃构建 DEMO-BUILD-0007" in page
+    assert "rp-attach-build-btn" not in page
+
+
+def test_a_second_copy_stops_before_touching_the_running_one(tmp_path: Path) -> None:
+    app = create_app(PilotConfig(data_dir=tmp_path))
+    store = app.state.services.orders
+    oid = _order(store)
+    assert store.try_lease(oid, owner=host_owner_prefix() + "first", seconds=300)
+    second = [sys.executable, "-m", "pilot", "--data-dir", str(tmp_path), "--port", "1"]
+    root = Path(__file__).resolve().parents[1]
+    done = subprocess.run(second, cwd=root, capture_output=True, timeout=60, check=False)
+    assert done.returncode == 3
+    assert store.get_order(oid).stage == Stage.BUILD
+    assert not store.try_lease(oid, owner="other", seconds=300)  # still held by the first
+    app.state.services.shutdown()

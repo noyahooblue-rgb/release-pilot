@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 from pilot.core.audit import AuditLogger  # noqa: E402
 from pilot.core.config import PilotConfig  # noqa: E402
 from pilot.core.credential_provider import VaultCredentialProvider  # noqa: E402
-from pilot.core.credentials import CredentialStore  # noqa: E402
+from pilot.core.credentials import CredentialStore, current_account  # noqa: E402
 from pilot.core.db import Database  # noqa: E402
 from pilot.core.judge import JudgeService  # noqa: E402
 from pilot.core.sanitize import SecretRedactor  # noqa: E402
@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
             settings=cfg.judges,
             credentials=VaultCredentialProvider(CredentialStore(cfg.credentials_dir, redactor)),
         )
-        tally = service.examine(args.judge, args.model, cases, real_cases=args.real)
+        tally = service.examine(args.judge, args.model, cases, real_cases=args.real, actor=f"cli:{current_account()}")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         print(f"没有考完：{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

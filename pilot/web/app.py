@@ -20,7 +20,9 @@ from pilot.core.config import PilotConfig
 from pilot.core.credential_provider import VaultCredentialProvider
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
+from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
+from pilot.core.instance_lock import InstanceLock
 from pilot.core.judge import AlreadyAnsweredError, JudgeMode, JudgeService
 from pilot.core.pipeline import PipelineRunner
 from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
@@ -101,6 +103,8 @@ JUDGE_REASONS: dict[str, str] = {
     "RULE": "按报错规则判断的，判错了请在这里改。",
     "NO_INPUT": "没有读到日志，请到构建平台查看后选择。",
     "NO_MODEL": "没有配置模型，请选择。",
+    "MODEL_CHANGED": "模型服务换了型号，成绩要重新攒，请选择。",
+    "ENDPOINT_NOT_INTERNAL": "模型地址不在内网，日志没有发出，请选择并让管理员核对配置。",
     "DATA_NOT_ALLOWED": "配置的模型不允许接收内部数据，请选择。",
 }
 JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
@@ -129,6 +133,7 @@ class ApprovalSettingRequest(BaseModel):
 class ManualActionRequest(BaseModel):
     action: str
     confirm: bool = False
+    seen_attempt: int | None = None
 
 
 class AttachBuildRequest(BaseModel):
@@ -157,6 +162,8 @@ class PilotServices:
     def __init__(self, config: PilotConfig) -> None:
         self.config = config
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        # Before anything touches the database: a second copy must not disturb the running one.
+        self._instance_lock = InstanceLock(self.config.data_dir)
         self.redactor = SecretRedactor()
         self.redactor.register_server_dir(self.config.data_dir)
         self.db = Database(self.config.db_path)
@@ -210,6 +217,7 @@ class PilotServices:
         self.executor.shutdown(wait=False)
         self.pipeline.close()
         self.db.close()
+        self._instance_lock.release()
 
 
 def _is_same_origin(header_url: str, request: Request) -> bool:
@@ -352,6 +360,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             order=order,
             transitions=transitions,
             audit_events=audit_events,
+            build_effect=services.orders.effects.latest(order_id, TRIGGER_BUILD),
             decision=next(iter(services.judge.for_order(order_id)), None),
             judge_reasons=JUDGE_REASONS,
             judge_reason_fallback=JUDGE_REASON_FALLBACK,
@@ -480,7 +489,10 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         try:
             order = services.orders.manual_action(
-                order_id, action=body.action, actor=sess.username, confirm=body.confirm
+                order_id, action=body.action,
+                actor=sess.username,
+                confirm=body.confirm,
+                seen_attempt=body.seen_attempt,
             )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc

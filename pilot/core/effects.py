@@ -9,12 +9,14 @@ lead to a second request. So every such call is recorded first:
     CONFIRMED / REJECTED / UNKNOWN -> ABANDONED   a person decided to start over
 
 ``begin`` is the only way to obtain permission to send, and it refuses while an earlier attempt is
-PREPARED or UNKNOWN. A PREPARED row found by ``begin`` means its sender died or is still running;
+PREPARED or UNKNOWN, or while another order of the same version already holds one that was not
+settled by a person: cancelling an order does not stop the build it started. A PREPARED row found by ``begin`` means its sender died or is still running;
 either way sending again is not safe.
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,6 +25,9 @@ from pilot.core.audit import utc_now_iso
 from pilot.core.db import Database
 
 TRIGGER_BUILD = "trigger_build"
+
+#: What an id given by another system (or typed in by a person) may look like.
+EXTERNAL_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class EffectState(StrEnum):
@@ -55,6 +60,14 @@ class EffectUncertainError(RuntimeError):
         self.effect = effect
 
 
+class EffectElsewhereError(RuntimeError):
+    """Another order of the same version did, or may have done, this action already."""
+
+    def __init__(self, effect: Effect) -> None:
+        super().__init__(f"{effect.action} was already attempted by order {effect.order_id}")
+        self.effect = effect
+
+
 def _row(row: sqlite3.Row) -> Effect:
     return Effect(
         id=int(row["id"]),
@@ -73,6 +86,39 @@ def latest_in_tx(conn: sqlite3.Connection, order_id: str, action: str) -> Effect
         (order_id, action),
     ).fetchone()
     return None if row is None else _row(row)
+
+
+def elsewhere_in_tx(conn: sqlite3.Connection, order_id: str, action: str) -> list[Effect]:
+    """Unsettled or successful attempts of other orders for the same version, newest first."""
+    rows = conn.execute(
+        "SELECT e.* FROM effects e JOIN orders o ON o.id = e.order_id "
+        "WHERE e.action = ? AND e.order_id != ? AND e.state IN (?, ?, ?) "
+        "AND o.version_name = (SELECT version_name FROM orders WHERE id = ?) ORDER BY e.id DESC",
+        (
+            action,
+            order_id,
+            EffectState.PREPARED.value,
+            EffectState.UNKNOWN.value,
+            EffectState.CONFIRMED.value,
+            order_id,
+        ),
+    ).fetchall()
+    return [_row(r) for r in rows]
+
+
+def insert_in_tx(
+    conn: sqlite3.Connection, order_id: str, action: str, state: EffectState, external_ref: str = ""
+) -> Effect:
+    last = latest_in_tx(conn, order_id, action)
+    now = utc_now_iso()
+    conn.execute(
+        "INSERT INTO effects (order_id, action, attempt, state, external_ref, created_at, "
+        "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (order_id, action, 1 if last is None else last.attempt + 1, state.value, external_ref, now, now),
+    )
+    created = latest_in_tx(conn, order_id, action)
+    assert created is not None
+    return created
 
 
 def set_state_in_tx(
@@ -96,35 +142,35 @@ class EffectLog:
     def begin(self, order_id: str, action: str) -> Effect:
         """Return a fresh PREPARED effect (send now) or the CONFIRMED one (reuse its id).
 
-        Raises EffectUncertainError while an earlier attempt is unresolved. The row is committed
-        with synchronous=FULL before this returns, so it survives a power cut.
+        Raises EffectUncertainError while an earlier attempt is unresolved and EffectElsewhereError
+        when another order of this version has one. The row is committed with synchronous=FULL
+        before this returns, so it survives a power cut.
         """
-        now = utc_now_iso()
         with self._db.transaction() as conn:
             last = latest_in_tx(conn, order_id, action)
             if last is not None and last.state in UNRESOLVED:
                 raise EffectUncertainError(last)
             if last is not None and last.state == EffectState.CONFIRMED:
                 return last
-            attempt = 1 if last is None else last.attempt + 1
-            conn.execute(
-                "INSERT INTO effects (order_id, action, attempt, state, external_ref, created_at, "
-                "updated_at) VALUES (?, ?, ?, ?, '', ?, ?)",
-                (order_id, action, attempt, EffectState.PREPARED.value, now, now),
-            )
-            created = latest_in_tx(conn, order_id, action)
-        assert created is not None
-        return created
+            others = elsewhere_in_tx(conn, order_id, action)
+            if others:
+                raise EffectElsewhereError(others[0])
+            return insert_in_tx(conn, order_id, action, EffectState.PREPARED)
 
-    def confirm(self, effect: Effect, external_ref: str) -> None:
-        self._finish(effect, EffectState.CONFIRMED, external_ref)
+    def confirm(self, effect: Effect, external_ref: str) -> bool:
+        """False when a person settled this attempt meanwhile: the caller must leave the order alone."""
+        return self._finish(effect, EffectState.CONFIRMED, external_ref)
 
-    def reject(self, effect: Effect) -> None:
-        self._finish(effect, EffectState.REJECTED, None)
+    def reject(self, effect: Effect) -> bool:
+        return self._finish(effect, EffectState.REJECTED, None)
 
-    def mark_unknown(self, effect: Effect) -> None:
-        self._finish(effect, EffectState.UNKNOWN, None)
+    def mark_unknown(self, effect: Effect) -> bool:
+        return self._finish(effect, EffectState.UNKNOWN, None)
 
-    def _finish(self, effect: Effect, state: EffectState, external_ref: str | None) -> None:
+    def _finish(self, effect: Effect, state: EffectState, external_ref: str | None) -> bool:
         with self._db.transaction() as conn:
+            row = conn.execute("SELECT state FROM effects WHERE id = ?", (effect.id,)).fetchone()
+            if row is None or str(row["state"]) != EffectState.PREPARED.value:
+                return False
             set_state_in_tx(conn, effect.id, state, external_ref)
+            return True

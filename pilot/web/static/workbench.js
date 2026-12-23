@@ -83,6 +83,7 @@
         await postJson("/api/orders/" + encodeURIComponent(orderId) + "/action", {
           action,
           confirm: confirmText !== "",
+          seen_attempt: btn.dataset.seenAttempt ? Number(btn.dataset.seenAttempt) : null,
         });
         window.location.reload();
       } catch (err) {

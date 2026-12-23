@@ -46,14 +46,14 @@
 
     <section class="card">
       <h2>判断方式</h2>
-      <p class="order-meta">陪跑满 30 个真实案例且没有严重错误，“建议”才生效；满 100 个，“自动”才生效。不够时按陪跑处理。</p>
+      <p class="order-meta">陪跑满 30 个不同案例、每种答案至少 5 个、九成以上答对且没有严重错误，“建议”才生效；不够时按陪跑处理。</p>
       <div id="rp-judge-toast" class="toast"></div>
       {% for j in judges %}
         <form class="order-row rp-judge-form" data-judge-id="{{ j.id }}">
           <div style="flex:1;min-width:240px">
             <strong>{{ j.question }}</strong>
             {% for m in j.models %}
-              <div class="order-meta">{{ m.name }}（{{ "内网" if m.internal else "外网" }}）：{% if m.allowed %}案例 {{ m.cases }} 个，严重错误 {{ m.serious }} 个{% else %}不允许接收内部数据，不会被调用{% endif %}</div>
+              <div class="order-meta">{{ m.name }}（{{ "内网" if m.internal else "外网" }}）：{% if m.allowed %}案例 {{ m.cases }} 个（最少的一类 {{ m.rarest }} 个），答对 {{ m.right }} 个，严重错误 {{ m.serious }} 个{% else %}不允许接收内部数据，不会被调用{% endif %}</div>
             {% else %}
               <div class="order-meta">没有配置模型，都由人判断。</div>
             {% endfor %}

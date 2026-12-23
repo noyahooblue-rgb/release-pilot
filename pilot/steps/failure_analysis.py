@@ -59,7 +59,7 @@ FAILURE_RULES: tuple[FailureRule, ...] = (
         failure_type="env_timeout",
         category="env",
         label_zh="构建环境网络超时",
-        action_hint_zh="属于构建环境波动，建议稍后直接点击重试",
+        action_hint_zh="属于构建环境波动，环境恢复后点“重新构建”",
         patterns=(
             re.compile(r"Read timed out", re.IGNORECASE),
             re.compile(r"Connection timed out", re.IGNORECASE),
@@ -104,7 +104,8 @@ JUDGE_BUILD_FAILURE = JudgeSpec(
     },
     unsure="unsure",
     prompt_version="1",
-    max_mode=JudgeMode.AUTO,
+    # Automatic use would save one click; not worth it before a first field trial shows the need.
+    max_mode=JudgeMode.SUGGEST,
     # Either way round sends the wrong person to work.
     serious=frozenset({("code", "env"), ("env", "code")}),
 )

@@ -17,6 +17,7 @@ from pilot.core.credential_provider import (
     CredentialUnavailableError,
     auth_headers,
 )
+from pilot.core.effects import EXTERNAL_REF_RE
 
 
 class BuildPlatformError(RuntimeError):
@@ -203,9 +204,12 @@ class BuildPlatformClient:
             result = resp.json()
         except ValueError as exc:
             raise BuildOutcomeUnknownError("构建平台的应答无法识别") from exc
-        if not isinstance(result, dict) or not str(result.get("build_id", "")).strip():
+        build_id = result.get("build_id") if isinstance(result, dict) else None
+        if isinstance(build_id, bool) or not isinstance(build_id, (str, int)):
             raise BuildOutcomeUnknownError("构建平台未返回有效构建编号")
-        return result
+        if not EXTERNAL_REF_RE.fullmatch(str(build_id).strip()):
+            raise BuildOutcomeUnknownError("构建平台未返回有效构建编号")
+        return {**result, "build_id": str(build_id).strip()}
 
     def get_build_status(self, build_id: str) -> dict[str, Any]:
         resp = self._request("GET", f"/build/{build_id}")

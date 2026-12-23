@@ -14,6 +14,7 @@ from pilot.core.auth import VALID_ROLES, AuthManager
 from pilot.core.config import PilotConfig
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore, current_account
 from pilot.core.db import Database
+from pilot.core.instance_lock import DataDirBusyError
 from pilot.core.sanitize import SecretRedactor
 from pilot.web.app import create_app
 
@@ -68,11 +69,16 @@ def set_user_command(argv: list[str]) -> int:
     parser.add_argument("--username", required=True)
     parser.add_argument("--role", required=True, choices=sorted(VALID_ROLES))
     args = parser.parse_args(argv)
+    db_path = PilotConfig(data_dir=Path(args.data_dir)).db_path
+    if not db_path.is_file():
+        print(f"没有找到数据库 {db_path}：请核对 --data-dir，并先启动一次服务", file=sys.stderr)
+        return 2
     password = _read_secret("新密码（不回显）：")
+    if sys.stdin.isatty() and _read_secret("再输一遍：") != password:
+        print("两次输入不一致，未保存", file=sys.stderr)
+        return 2
     redactor = SecretRedactor()
-    data_dir = Path(args.data_dir)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    db = Database(PilotConfig(data_dir=data_dir).db_path)
+    db = Database(db_path)
     try:
         created = AuthManager(db, redactor, AuditLogger(db, redactor)).set_user(
             username=args.username, password=password, role=args.role, actor=f"cli:{current_account()}"
@@ -143,7 +149,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.data_dir:
         cfg.data_dir = Path(args.data_dir)
-    app = create_app(cfg)
+    try:
+        app = create_app(cfg)
+    except DataDirBusyError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
     uvicorn.run(app, host=bind_host, port=args.port or cfg.port)
     return 0
 
