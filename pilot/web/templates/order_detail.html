@@ -82,6 +82,33 @@
       </section>
     {% endif %}
 
+    {% if session and decision and order.stage.value == "NEEDS_ACTION" and order.failed_stage == "BUILD" and order.evidence.get("decision_id") == decision.id %}
+      <section class="card" id="rp-decision-card">
+        <h3>{{ decision.question }}</h3>
+        {% if decision.source == "human" %}
+          <p>{{ decision.human_actor }} 已判断：<strong>{{ decision.options.get(decision.choice, decision.choice) }}</strong></p>
+          {% if decision.suggestion %}
+            <p class="order-meta">模型的答案：{{ decision.options.get(decision.suggestion, decision.suggestion) }}</p>
+          {% endif %}
+        {% else %}
+          <p>{{ judge_reasons.get(decision.reason_code, judge_reason_fallback) }}</p>
+          {% if decision.choice or decision.suggestion %}
+            <p>{{ "当前判断" if decision.choice else "模型建议" }}：<strong>{{ decision.options.get(decision.choice or decision.suggestion) }}</strong></p>
+          {% endif %}
+        {% endif %}
+        {% for q in decision.quotes %}
+          <p class="order-meta">日志原文：<code>{{ q }}</code></p>
+        {% endfor %}
+        {% if decision.source != "human" %}
+          <div class="order-actions">
+            {% for key, text in decision.options.items() %}
+              <button class="btn btn-secondary rp-decision-btn" data-decision-id="{{ decision.id }}" data-choice="{{ key }}" type="button">{{ text.split("：")[0] }}</button>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </section>
+    {% endif %}
+
     {% if can_approve and order.stage.value == "PENDING_APPROVAL" %}
       <section class="card" id="rp-approval-card">
         <h3>审批放行（二次确认）</h3>

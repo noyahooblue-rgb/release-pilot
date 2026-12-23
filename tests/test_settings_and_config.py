@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -53,3 +55,34 @@ def test_config_file_cannot_open_the_service_to_the_network(
     path.write_text("host: 0.0.0.0\n", encoding="utf-8")
     assert cli.main(["--config", str(path)]) == 2
     assert "--allow-lan" in capsys.readouterr().err
+
+
+def test_settings_page_tells_configured_from_missing_credentials(tmp_path: Path) -> None:
+    app = create_app(PilotConfig(data_dir=tmp_path))
+    services = app.state.services
+    client = _login(app, "admin", services.initial_admin_password)
+    page = client.get("/settings").text
+    assert "已配置" not in page and "未配置" in page
+    services.credentials.set_credential("code_repo", secret="demo-secret-value", actor="admin")
+    assert client.get("/settings").text.count("已配置") == 1
+
+
+def test_set_user_makes_a_fresh_install_usable_and_ends_old_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def set_user(password: str, *extra: str) -> int:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
+        return cli.main(["set-user", "--data-dir", str(tmp_path), "--username", "admin", "--role", "admin", *extra])
+
+    app = create_app(PilotConfig(data_dir=tmp_path))
+    assert set_user("demo-first-pass") == 0
+    client = _login(app, "admin", "demo-first-pass")
+    assert client.get("/api/me").status_code == 200
+    assert set_user("demo-second-pass") == 0
+    assert client.get("/api/me").status_code == 401
+    assert _login(app, "admin", "demo-second-pass").get("/api/me").status_code == 200
+
+    assert set_user("short") == 2
+    assert set_user("", "--password=demo-visible-pass") == 2
+    out = capsys.readouterr()
+    assert "demo-" not in out.out + out.err

@@ -17,9 +17,16 @@ from pilot.adapters.build_platform import (
 )
 from pilot.adapters.code_repo import CodeRepoClient
 from pilot.core.effects import TRIGGER_BUILD, EffectState, EffectUncertainError
+from pilot.core.judge import JudgeService
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import Order, OrderStore, Stage
-from pilot.steps.failure_analysis import LLMAnalysisConfig, analyze_build_failure
+from pilot.steps.failure_analysis import (
+    CATEGORY_ADVICE,
+    JUDGE_BUILD_FAILURE,
+    LLMAnalysisConfig,
+    analyze_build_failure,
+    excerpt_log,
+)
 
 
 def run_build_step(
@@ -33,6 +40,7 @@ def run_build_step(
     actor: str = "system",
     code_repo: CodeRepoClient | None = None,
     llm_config: LLMAnalysisConfig | None = None,
+    judge: JudgeService | None = None,
     batch: str | None = None,
     region: str | None = None,
     build_type: str | None = None,
@@ -203,13 +211,28 @@ def run_build_step(
                 code_repo=code_repo,
                 llm_config=llm_config,
             )
-            reason_code = f"BUILD_FAILED_{analysis.category.upper()}"
+            category, label, advice = analysis.category, analysis.label_zh, analysis.action_hint_zh
             evidence = analysis.to_evidence()
             evidence["build_id"] = build_id
+            if judge is not None:
+                # Redact the whole log before cutting it: a cut could split a secret in two.
+                verdict = judge.decide(
+                    JUDGE_BUILD_FAILURE.id,
+                    excerpt_log(redactor.redact(log_text, scrub_paths=True)),
+                    rule_choice=category if category in CATEGORY_ADVICE else "",
+                    order_id=order_id,
+                )
+                evidence["decision_id"] = verdict.decision_id
+                if verdict.source == "model":
+                    # Only names the likely owner; whether to build again is still a person's call.
+                    category = verdict.choice
+                    label, advice = CATEGORY_ADVICE[category]
+                    evidence["category"] = category
+            reason_code = f"BUILD_FAILED_{category.upper()}"
             return store.fail_to_needs_action(
                 order_id,
                 reason_code=reason_code,
-                reason_message=f"构建失败（{analysis.label_zh}）：{analysis.action_hint_zh}",
+                reason_message=f"构建失败（{label}）：{advice}",
                 actor=actor,
                 evidence=evidence,
             )

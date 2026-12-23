@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from pilot.adapters.code_repo import CodeRepoClient, CodeRepoError
+from pilot.core.judge import JudgeMode, JudgeSpec
 from pilot.core.sanitize import SecretRedactor
 
 
@@ -50,7 +51,7 @@ FAILURE_RULES: tuple[FailureRule, ...] = (
         label_zh="单元测试失败",
         action_hint_zh="请联系提交责任人核对失败用例并修复代码",
         patterns=(
-            re.compile(r"AssertionError", re.IGNORECASE),
+            re.compile(r"\bAssertionError\b", re.IGNORECASE),
             re.compile(r"Tests failed|There are test failures", re.IGNORECASE),
         ),
     ),
@@ -86,6 +87,31 @@ FAILURE_RULES: tuple[FailureRule, ...] = (
         ),
     ),
 )
+
+#: category -> (label, advice) when only the category is known, not the exact failure type
+CATEGORY_ADVICE: dict[str, tuple[str, str]] = {
+    "code": ("代码问题", "请联系提交责任人看日志修复后重新构建"),
+    "env": ("环境问题", "请先确认构建环境恢复正常，再重新构建"),
+}
+
+JUDGE_BUILD_FAILURE = JudgeSpec(
+    id="build_failure",
+    question="这次构建失败是代码的问题，还是构建环境的问题？",
+    options={
+        "code": "代码问题：编译、语法、测试或依赖声明有错，要改代码才能过",
+        "env": "环境问题：网络、磁盘、节点或外部服务故障，不改代码、环境恢复后就能过",
+        "unsure": "看不出来，或两种都有",
+    },
+    unsure="unsure",
+    prompt_version="1",
+    max_mode=JudgeMode.AUTO,
+    # Either way round sends the wrong person to work.
+    serious=frozenset({("code", "env"), ("env", "code")}),
+)
+
+#: Lines a build log itself marks as harmless: a retried timeout is a warning, not the cause.
+QUIET_LINE_RE = re.compile(r"^[\[\]\d:.,TZ+\-/ ]*(?:INFO|WARN|WARNING|DEBUG|TRACE)\b", re.IGNORECASE)
+TROUBLE_RE = re.compile(r"error|fatal|exception|fail|denied|refused|timed out|失败|错误", re.IGNORECASE)
 
 FILE_LINE_RE = re.compile(r"(?P<file>[A-Za-z0-9_./-]+\.(?:java|py|ts|tsx|js|go|xml|sql)):(?P<line>\d+)")
 
@@ -130,18 +156,22 @@ class FailureAnalysis:
 
 
 def classify_build_log(log_text: str) -> tuple[str, str, str, str, str]:
-    """Return (failure_type, category, label_zh, action_hint_zh, matched_line)."""
+    """Return (failure_type, category, label_zh, action_hint_zh, matched_line).
+
+    The last matching line wins, because that is what stopped the build. Signs of both a code
+    and an environment problem are left as unknown rather than guessed.
+    """
     lines = log_text.splitlines()
-    for rule in FAILURE_RULES:
-        for line in lines:
-            if any(p.search(line) for p in rule.patterns):
-                return (
-                    rule.failure_type,
-                    rule.category,
-                    rule.label_zh,
-                    rule.action_hint_zh,
-                    line.strip(),
-                )
+    hits = [
+        (rule, line)
+        for line in lines
+        if not QUIET_LINE_RE.match(line)
+        for rule in FAILURE_RULES
+        if any(p.search(line) for p in rule.patterns)
+    ]
+    if hits and len({rule.category for rule, _ in hits}) == 1:
+        rule, line = hits[-1]
+        return (rule.failure_type, rule.category, rule.label_zh, rule.action_hint_zh, line.strip())
     fallback_line = next((ln.strip() for ln in lines if "[ERROR]" in ln), "")
     if not fallback_line and lines:
         fallback_line = lines[-1].strip()
@@ -152,6 +182,23 @@ def classify_build_log(log_text: str) -> tuple[str, str, str, str, str]:
         "请查看构建日志详情并人工定位原因",
         fallback_line,
     )
+
+
+def excerpt_log(log_text: str, max_chars: int = 8000) -> str:
+    """The part of a log worth reading: lines around trouble, and the end. Later lines win."""
+    lines = [ln[:500] for ln in log_text.splitlines()]
+    keep = set(range(max(0, len(lines) - 40), len(lines)))
+    for i, line in enumerate(lines):
+        if TROUBLE_RE.search(line) and not QUIET_LINE_RE.match(line):
+            keep.update(range(max(0, i - 2), min(len(lines), i + 3)))
+    picked: list[str] = []
+    size = 0
+    for i in sorted(keep, reverse=True):
+        size += len(lines[i]) + 1
+        if size > max_chars:
+            break
+        picked.append(lines[i])
+    return "\n".join(reversed(picked))
 
 
 def extract_file_line(log_text: str) -> tuple[str, int] | None:

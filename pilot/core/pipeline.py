@@ -19,11 +19,11 @@ from pilot.adapters.version_relay import VersionRelayClient
 from pilot.core.audit import AuditLogger
 from pilot.core.config import PilotConfig
 from pilot.core.credential_provider import CredentialProvider, CredentialUnavailableError
+from pilot.core.judge import JudgeService
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.check_materials import run_check_materials
 from pilot.steps.collect_plan import run_collect_plan
-from pilot.steps.failure_analysis import LLMAnalysisConfig
 from pilot.steps.ingest_and_publish import run_ingest_and_seal, run_publish_step
 from pilot.steps.package_release import load_package_template, run_package_step
 from pilot.steps.run_build import run_build_step
@@ -43,12 +43,14 @@ class PipelineRunner:
         credentials: CredentialProvider,
         redactor: SecretRedactor,
         audit: AuditLogger,
+        judge: JudgeService | None = None,
     ) -> None:
         self._cfg = config
         self._store = store
         self._creds = credentials
         self._redactor = redactor
         self._audit = audit
+        self._judge = judge
         self._lock = threading.Lock()
         self._relay: VersionRelayClient | None = None
         self._relay_endpoint = ""
@@ -184,11 +186,7 @@ class PipelineRunner:
                 redactor=self._redactor,
                 actor=actor,
                 code_repo=build_repo,
-                llm_config=LLMAnalysisConfig(
-                    enabled=cfg.llm_enabled,
-                    base_url=cfg.llm_endpoint,
-                    max_log_chars=cfg.llm_max_log_chars,
-                ),
+                judge=self._judge,
                 poll_interval_sec=cfg.poll_interval_sec,
                 timeout_sec=float(cfg.timeout_for(Stage.BUILD.value)),
             )

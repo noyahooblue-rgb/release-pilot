@@ -65,6 +65,31 @@ CREATE TABLE IF NOT EXISTS effects (
     FOREIGN KEY(order_id) REFERENCES orders(id)
 );
 
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL DEFAULT '',
+    judge_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    choice TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    reason_code TEXT NOT NULL DEFAULT '',
+    prompt_version TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    input_text TEXT NOT NULL DEFAULT '',
+    model_choice TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    model_key TEXT NOT NULL DEFAULT '',
+    quotes_json TEXT NOT NULL DEFAULT '[]',
+    calls_json TEXT NOT NULL DEFAULT '[]',
+    human_choice TEXT NOT NULL DEFAULT '',
+    human_actor TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    answered_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_order ON decisions(order_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_score ON decisions(judge_id, model_key);
+
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('operator', 'approver', 'admin')),
