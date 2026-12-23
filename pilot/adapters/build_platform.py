@@ -23,6 +23,14 @@ class BuildPlatformError(RuntimeError):
     """Base error for build platform operations."""
 
 
+class BuildNotSentError(BuildPlatformError):
+    """No connection was made, so the request certainly did not reach the build platform."""
+
+
+class BuildOutcomeUnknownError(BuildPlatformError):
+    """The trigger request may have reached the build platform; it must not be sent again."""
+
+
 class BuildDisabledError(BuildPlatformError):
     """Raised when the build platform execute button is disabled (HTTP 409)."""
 
@@ -153,6 +161,8 @@ class BuildPlatformClient:
         base, headers = self._resolve()
         try:
             return self._http().request(method, base + path, headers=headers, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise BuildNotSentError(f"连不上构建平台：{type(exc).__name__}") from exc
         except httpx.HTTPError as exc:
             raise BuildPlatformError(f"构建平台请求失败：{type(exc).__name__}") from exc
 
@@ -174,14 +184,27 @@ class BuildPlatformClient:
             label_config.field_type: build_type.strip(),
             label_config.field_joblist: joblist_text,
         }
-        resp = self._request("POST", "/build/trigger", data=form_data)
+        try:
+            resp = self._request("POST", "/build/trigger", data=form_data)
+        except (BuildCredentialError, BuildNotSentError):
+            raise
+        except BuildPlatformError as exc:
+            raise BuildOutcomeUnknownError(str(exc)) from exc
         if resp.status_code in (401, 403):
             raise BuildCredentialError(f"构建平台拒绝凭据（HTTP {resp.status_code}），请核对凭据")
         if resp.status_code == 409:
             raise BuildDisabledError("构建平台当前禁止执行构建（执行按钮不可用）")
+        # 408 and 5xx may come from a proxy after the platform already accepted the request.
+        if resp.status_code == 408 or resp.status_code >= 500 or 300 <= resp.status_code < 400:
+            raise BuildOutcomeUnknownError(f"触发构建没有得到明确结果（HTTP {resp.status_code}）")
         if resp.status_code >= 400:
             raise BuildPlatformError(f"触发构建失败（HTTP {resp.status_code}）")
-        result: dict[str, Any] = resp.json()
+        try:
+            result = resp.json()
+        except ValueError as exc:
+            raise BuildOutcomeUnknownError("构建平台的应答无法识别") from exc
+        if not isinstance(result, dict) or not str(result.get("build_id", "")).strip():
+            raise BuildOutcomeUnknownError("构建平台未返回有效构建编号")
         return result
 
     def get_build_status(self, build_id: str) -> dict[str, Any]:

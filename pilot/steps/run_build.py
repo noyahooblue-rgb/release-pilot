@@ -11,10 +11,12 @@ from pilot.adapters.build_platform import (
     BuildCredentialError,
     BuildDisabledError,
     BuildLabelConfig,
+    BuildOutcomeUnknownError,
     BuildPlatformClient,
     BuildPlatformError,
 )
 from pilot.adapters.code_repo import CodeRepoClient
+from pilot.core.effects import TRIGGER_BUILD, EffectState, EffectUncertainError
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.failure_analysis import LLMAnalysisConfig, analyze_build_failure
@@ -55,53 +57,57 @@ def run_build_step(
             evidence={"stage": Stage.BUILD.value},
         )
 
-    # Duplicate-trigger guard: reuse persisted external_ref if already triggered before crash/retry.
+    # Never trigger twice: reuse the stored id, else ask the effect log for permission to send.
     build_id = order.external_ref.strip()
     if not build_id:
-        try:
-            triggered = build_client.trigger_build(
-                version=order.version_name,
-                batch=batch or label_config.default_batch,
-                region=region or label_config.default_region,
-                build_type=build_type or label_config.default_type,
-                modules=modules,
-                label_config=label_config,
-            )
-        except BuildCredentialError as exc:
+        def uncertain(why: str) -> Order:
             return store.fail_to_needs_action(
                 order_id,
-                reason_code="BUILD_CREDENTIAL",
-                reason_message=str(exc),
+                reason_code="BUILD_TRIGGER_UNCERTAIN",
+                reason_message=(
+                    f"{why}。平台不会自动重新触发。请到构建平台查看：找到这次构建就回填构建编号；"
+                    "确认没有这次构建，再点“重新构建”"
+                ),
                 actor=actor,
-                evidence={"source": "build_platform"},
-            )
-        except BuildDisabledError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="BUILD_DISABLED",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"source": "build_platform"},
-            )
-        except BuildPlatformError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="BUILD_TRIGGER_FAILED",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"source": "build_platform"},
+                evidence={"source": "build_platform", "modules": modules},
             )
 
-        build_id = str(triggered.get("build_id", "")).strip()
-        if not build_id:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="BUILD_TRIGGER_FAILED",
-                reason_message="构建平台未返回有效构建编号",
-                actor=actor,
-                evidence={"source": "build_platform"},
-            )
-        # Persist external_ref immediately in WAL before polling so crash resume never double-triggers.
+        try:
+            effect = store.effects.begin(order_id, TRIGGER_BUILD)
+        except EffectUncertainError:
+            return uncertain("上一次触发构建后没有拿到结果，构建可能已经开始")
+        if effect.state == EffectState.CONFIRMED:
+            build_id = effect.external_ref
+        else:
+            try:
+                triggered = build_client.trigger_build(
+                    version=order.version_name,
+                    batch=batch or label_config.default_batch,
+                    region=region or label_config.default_region,
+                    build_type=build_type or label_config.default_type,
+                    modules=modules,
+                    label_config=label_config,
+                )
+            except BuildOutcomeUnknownError as exc:
+                store.effects.mark_unknown(effect)
+                return uncertain(str(exc))
+            except BuildPlatformError as exc:
+                store.effects.reject(effect)
+                reason_code = "BUILD_TRIGGER_FAILED"
+                if isinstance(exc, BuildCredentialError):
+                    reason_code = "BUILD_CREDENTIAL"
+                elif isinstance(exc, BuildDisabledError):
+                    reason_code = "BUILD_DISABLED"
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code=reason_code,
+                    reason_message=str(exc),
+                    actor=actor,
+                    evidence={"source": "build_platform"},
+                )
+            build_id = str(triggered["build_id"]).strip()
+            store.effects.confirm(effect, build_id)
+        # The effect log already holds the id; this copy is what polling and the pages read.
         order = store.update_checkpoint(
             order_id,
             checkpoint="BUILD_TRIGGERED",
@@ -129,6 +135,17 @@ def run_build_step(
                 reason_message=str(exc),
                 actor=actor,
                 evidence={"build_id": build_id},
+            )
+
+        labels = status_data.get("labels")
+        seen_version = str(labels.get("version", "")).strip() if isinstance(labels, dict) else ""
+        if seen_version and seen_version != order.version_name:
+            return store.fail_to_needs_action(
+                order_id,
+                reason_code="BUILD_VERSION_MISMATCH",
+                reason_message=f"构建 {build_id} 属于版本 {seen_version}，不是本单版本，已停止",
+                actor=actor,
+                evidence={"build_id": build_id, "build_version": seen_version},
             )
 
         status = str(status_data.get("status", "")).lower()

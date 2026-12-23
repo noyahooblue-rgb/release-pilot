@@ -106,6 +106,10 @@ class ManualActionRequest(BaseModel):
     confirm: bool = False
 
 
+class AttachBuildRequest(BaseModel):
+    build_id: str
+
+
 class SetCredentialRequest(BaseModel):
     system: str
     secret: str
@@ -434,6 +438,27 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)
+        return asdict(order)
+
+    @app.post("/api/orders/{order_id}/attach-build")
+    def api_attach_build(
+        order_id: str,
+        body: AttachBuildRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """Settle a build trigger with an unknown outcome by naming the build a person found."""
+        sess = require_session(rp_session)
+        try:
+            order = services.orders.attach_build(
+                order_id, build_id=body.build_id, actor=sess.username
+            )
+        except OrderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="发版单不存在") from exc
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
 
     @app.post("/api/orders/{order_id}/start", status_code=202)

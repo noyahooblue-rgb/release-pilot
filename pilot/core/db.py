@@ -52,6 +52,19 @@ CREATE TABLE IF NOT EXISTS order_transitions (
 
 CREATE INDEX IF NOT EXISTS idx_transitions_order_id ON order_transitions(order_id);
 
+CREATE TABLE IF NOT EXISTS effects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    external_ref TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(order_id, action, attempt),
+    FOREIGN KEY(order_id) REFERENCES orders(id)
+);
+
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('operator', 'approver', 'admin')),

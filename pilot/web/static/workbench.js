@@ -91,6 +91,23 @@
     });
   });
 
+  document.querySelectorAll(".rp-attach-build-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const toast = document.getElementById("rp-detail-toast");
+      const input = document.getElementById("rp-build-id");
+      btn.disabled = true;
+      try {
+        await postJson("/api/orders/" + encodeURIComponent(btn.dataset.orderId) + "/attach-build", {
+          build_id: input ? input.value : "",
+        });
+        window.location.reload();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(toast, err.message, true);
+      }
+    });
+  });
+
   document.querySelectorAll(".rp-start-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const toast = document.getElementById("rp-detail-toast");

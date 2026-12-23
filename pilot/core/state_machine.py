@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -13,6 +14,14 @@ from typing import Any, Protocol
 from pilot.core.audit import AuditLogger, utc_now_iso
 from pilot.core.config import PilotConfig
 from pilot.core.db import Database
+from pilot.core.effects import (
+    TRIGGER_BUILD,
+    UNRESOLVED,
+    EffectLog,
+    EffectState,
+    latest_in_tx,
+    set_state_in_tx,
+)
 from pilot.core.sanitize import SecretRedactor
 
 
@@ -85,6 +94,9 @@ NEXT_STAGE: dict[Stage, Stage] = {
     Stage.PACKAGE: Stage.INGEST,
     Stage.INGEST: Stage.PENDING_APPROVAL,
 }
+
+
+EXTERNAL_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class InvalidTransitionError(ValueError):
@@ -175,6 +187,7 @@ class OrderStore:
         self._config = config
         self._redactor = redactor
         self._audit = audit
+        self.effects = EffectLog(db)
 
     def _clean_text(self, text: str) -> str:
         return self._redactor.redact(text, scrub_paths=True)
@@ -429,6 +442,59 @@ class OrderStore:
             evidence=evidence,
         )
 
+    def attach_build(self, order_id: str, *, build_id: str, actor: str) -> Order:
+        """A person found the build whose trigger had no known outcome: poll that one."""
+        ref = build_id.strip()
+        if not EXTERNAL_REF_RE.fullmatch(ref):
+            raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                raise OrderNotFoundError(order_id)
+            cur = _row_to_order(row)
+            effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+            if (
+                cur.stage != Stage.NEEDS_ACTION
+                or cur.failed_stage != Stage.BUILD.value
+                or effect is None
+                or effect.state not in UNRESOLVED
+            ):
+                raise InvalidTransitionError("只有触发结果不明的构建可以回填构建编号")
+            used = conn.execute(
+                "SELECT order_id FROM effects WHERE action = ? AND external_ref = ? AND order_id != ?",
+                (TRIGGER_BUILD, ref, order_id),
+            ).fetchone()
+            if used is not None:
+                raise ValueError("这个构建编号已属于另一张发版单，请重新核对")
+            set_state_in_tx(conn, effect.id, EffectState.CONFIRMED, ref)
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                target_system="build_platform",
+                action="attach_build",
+                status_code=200,
+                detail={"build_id": ref, "attempt": effect.attempt},
+                conn=conn,
+            )
+        # A crash here is harmless: the confirmed id is picked up by the next retry.
+        return self.transition(
+            order_id,
+            Stage.BUILD,
+            actor=actor,
+            checkpoint="MANUAL_ATTACH_BUILD",
+            external_ref=ref,
+            evidence={"manual_action": "attach_build", "actor": actor},
+        )
+
+    def _abandon_build(self, order_id: str, *, include_unresolved: bool) -> None:
+        """Let the next BUILD run trigger again. An unresolved trigger needs an explicit decision."""
+        with self._db.transaction() as conn:
+            effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+            if effect is None or (effect.state in UNRESOLVED and not include_unresolved):
+                return
+            set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+
     def manual_action(
         self, order_id: str, *, action: str, actor: str, confirm: bool = False
     ) -> Order:
@@ -480,6 +546,12 @@ class OrderStore:
                 **({"dropped_external_ref": cur.external_ref} if action == "rebuild" else {}),
             },
         )
+        # Going back to or before BUILD on purpose means a new build. Rolling back does not settle
+        # a trigger with an unknown outcome; only the confirmed "rebuild" does.
+        if action == "rebuild" or (
+            action == "rollback" and failed in {Stage.BUILD, Stage.CHECK_MATERIALS, Stage.PACKAGE}
+        ):
+            self._abandon_build(order_id, include_unresolved=action == "rebuild")
         return self.transition(
             order_id,
             target,
