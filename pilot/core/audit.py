@@ -19,6 +19,7 @@ AUDIT_EVENT_TYPES = frozenset(
         "manual_action",
         "credential_change",
         "external_call",
+        "settings_change",
     }
 )
 
