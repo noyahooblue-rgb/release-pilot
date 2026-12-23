@@ -31,6 +31,12 @@ powershell -ExecutionPolicy Bypass -File packaging\build_offline_bundle.ps1 -Cre
    .\release-pilot-winsw.exe start
    ```
 4. 浏览器访问 `http://127.0.0.1:8088/health` 确认返回 `{"status":"ok"}`。
+5. 设置管理员密码（按提示输入，不回显；忘记密码也用这条命令重设）：
+   ```cmd
+   cd /d C:\ReleasePilot
+   venv\Scripts\python.exe -m pilot set-user --data-dir data --username admin --role admin
+   ```
+   双人放行默认开启，再用同一命令建一个放行人（`--role approver`）。
 
 ## 3. 安全基线提醒
 
