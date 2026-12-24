@@ -155,6 +155,12 @@ def why_not(done: Any, confirmed: Sequence[str]) -> str:
     return text + (f"。另外拦下了录制时没有确认过的请求：{_some(_shown(held))}" if held else "")
 
 
+def unexpected(exc: Exception) -> str:
+    first = str(exc).partition("\n")[0]
+    first = re.sub(r"(?:https?|wss?)://[^\s\"<>]+", lambda url: without_secrets(url[0]), first)
+    return f"浏览器出错：{type(exc).__name__}: {first}"
+
+
 def _shown(requests: Sequence[Any]) -> list[str]:
     return list(dict.fromkeys(f"{b.method} {without_secrets(b.target)}" for b in requests))
 
@@ -189,12 +195,7 @@ def _child(
     except (HelperError, ValueError) as exc:
         out.send((False, str(exc)))
     except Exception as exc:
-        out.send(
-            (
-                False,
-                f"浏览器出错：{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}",
-            )
-        )
+        out.send((False, unexpected(exc)))
 
 
 @contextmanager

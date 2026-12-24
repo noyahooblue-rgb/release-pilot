@@ -29,6 +29,7 @@ from pilot.helper_client import (
     choose_browser,
     only_one,
     parse_code,
+    unexpected,
     why_not,
 )
 
@@ -684,6 +685,11 @@ def test_no_key_in_an_address_gets_into_a_message(secret: str) -> None:
         text = failed(("POST", f"http://a:b@192.0.2.1/hook/{secret}/x", reason))
         assert secret not in text and "a:b" not in text and "FAKE" not in text
         assert f"POST {SITE}/hook/" in text and "/x" in text
+
+
+def test_an_unexpected_error_shows_no_ticket() -> None:
+    error = RuntimeError(f"net::ERR_ABORTED at {SITE}/login?a=b|'c&ticket=FAKE\nCall log: FAKE")
+    assert unexpected(error) == f"浏览器出错：RuntimeError: net::ERR_ABORTED at {SITE}/login"
 
 
 def test_an_answer_of_something_else_is_a_lost_connection(tmp_path: Path) -> None:
