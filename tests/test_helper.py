@@ -313,6 +313,16 @@ def test_a_flow_that_cannot_serve_every_order_is_never_kept(
         assert person.get("/helper").status_code == 200
 
 
+def test_a_button_in_the_row_of_the_version_is_enough(desk: Desk) -> None:
+    look = [{"strategy": "role", "role": "button", "name": "查看", "row": "{input.version}"}]
+    steps = [STEP, {"id": "s2", "intent": "点击 查看", "action": "click", "target": look}]
+    recording = desk.record(flow=flow_text(steps=steps))
+    assert desk.state(recording)["state"] == "DONE", desk.state(recording)
+    desk.check(recording)
+    desk.do({"rows": ROWS})
+    assert "点击 查看（在写着 {input.version} 的那一行）" in desk.boss.get("/helper").text
+
+
 def test_an_administrator_agrees_to_the_columns_too(desk: Desk) -> None:
     wrong = COLUMNS | {"branch": "仓库"}
     del wrong["repo"]

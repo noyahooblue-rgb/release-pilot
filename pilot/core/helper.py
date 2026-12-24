@@ -122,7 +122,7 @@ def _proof_ok(proof: Any) -> bool:
 def _named(target: Any) -> list[Any]:
     """The names by which a step finds its element."""
     found = [c for c in target if isinstance(c, dict)] if isinstance(target, list) else []
-    return [c.get(k) for c in found if c.get("strategy") != "css" for k in ("name", "value")]
+    return [c.get(k) for c in found if c.get("strategy") != "css" for k in ("name", "value", "row")]
 
 
 def unproven(flow: dict[str, Any]) -> bool:
