@@ -87,8 +87,11 @@ class Inbox:
 # ---- one checker per step ---------------------------------------------------------------
 
 
-def parse_entries(text: str) -> list[dict[str, Any]]:
-    """Rows pasted from a spreadsheet (tab-separated) or typed with "|" between the columns."""
+def parse_entries(text: str, *, sql_stated: bool = False) -> list[dict[str, Any]]:
+    """Rows pasted from a spreadsheet (tab-separated) or typed with "|" between the columns.
+
+    An empty last column means no SQL, unless ``sql_stated`` asks for the word in every row.
+    """
     rows: list[RawOrderEntry] = []
     for no, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
@@ -103,6 +106,8 @@ def parse_entries(text: str) -> list[dict[str, Any]]:
         if not _COMMIT_RE.fullmatch(cells[3]):
             raise ValueError(f"第 {no} 行的提交号不对：{cells[3]}")
         sql = cells[5].lower()
+        if sql_stated and not sql:
+            raise ValueError(f"第 {no} 行的“含 SQL”还空着：助手没查到，请写明是或否")
         if sql not in _YES | _NO:
             raise ValueError(f"第 {no} 行的“含 SQL”只能填是或否")
         if not has_safe_names({"module": cells[0], "manual_path": cells[4]}):
@@ -126,6 +131,43 @@ def parse_entries(text: str) -> list[dict[str, Any]]:
         modules = "、".join(sorted({str(c["module"]) for c in conflicts}))
         raise ValueError(f"模块 {modules} 出现多次，但提交号、分支或仓库不一样")
     return merged
+
+
+def _checked_draft(
+    draft: dict[str, Any] | None, data: dict[str, Any], entries: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """How the helper's draft was used, for the record; None when the person typed their own list.
+
+    Judged by the content, because a browser may bring the text back without the tick beside it.
+    """
+    if draft is None:
+        return None
+    mine = {str(e["module"]): e for e in entries}
+    found = {str(r["module"]): r for r in draft["entries"]}
+    same = [
+        m for m, r in found.items() if m in mine and r["commit"].lower() == mine[m]["commit"].lower()
+    ]
+    if not data.get("helper_job") and not same:
+        return None
+    if data.get("helper_checked") is not True:
+        raise ValueError("请对照网页核对助手查到的内容，再勾选确认")
+    parse_entries(str(data.get("entries", "")), sql_stated=True)
+    changed = sum(
+        (value.lower() in _YES) != mine[m]["sql_flag"]
+        if field == "sql_flag"
+        else value.lower() != str(mine[m][field]).lower()
+        for m, row in found.items()
+        if m in mine
+        for field, value in row.items()
+        if value
+    )
+    return {
+        "job_id": draft["job_id"],
+        "rows": draft["rows"],
+        "changed": changed,
+        "added": len(mine.keys() - found.keys()),
+        "removed": len(found.keys() - mine.keys()),
+    }
 
 
 def entries_text(entries: list[dict[str, Any]]) -> str:
@@ -204,32 +246,45 @@ class ManualResults:
         for partial in self._inbox_root.glob("*/.*.part"):
             partial.unlink(missing_ok=True)
 
-    def submit(self, order_id: str, *, step: str, actor: str, data: dict[str, Any]) -> Order:
+    def submit(
+        self,
+        order_id: str,
+        *,
+        step: str,
+        actor: str,
+        data: dict[str, Any],
+        draft: dict[str, Any] | None = None,
+    ) -> Order:
+        """``draft`` is what the browser helper found for this person at this step."""
         order = self._store.get_order(order_id)
         handlers = {
-            Stage.COLLECT_PLAN.value: self._collect,
             Stage.CHECK_MATERIALS.value: self._check,
             Stage.BUILD.value: self._build,
             Stage.INGEST.value: self._ingest,
             Stage.PUBLISHING.value: self._publish,
         }
-        if step not in handlers:
+        if step not in {Stage.COLLECT_PLAN.value, *handlers}:
             raise ValueError("这一步不能人工回填")
         if order.stage != Stage.NEEDS_ACTION or order.failed_stage != step:
             raise InvalidTransitionError("发版单已经不在这一步，请刷新页面")
         waiting = open_tasks(self._store.human_tasks, order.plan, step)
         if waiting:
             raise ValueError(f"请先完成“{waiting[0].name}”")
+        if step == Stage.COLLECT_PLAN.value:
+            return self._collect(order, actor, data, draft)
         return handlers[step](order, actor, data)
 
-    def _collect(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
+    def _collect(
+        self, order: Order, actor: str, data: dict[str, Any], draft: dict[str, Any] | None
+    ) -> Order:
         entries = parse_entries(str(data.get("entries", "")))
+        used = _checked_draft(draft, data, entries)
         return self._store.complete_by_hand(
             order,
             Stage.COLLECT_PLAN,
             actor=actor,
             plan={"entries": entries, "source_orders": []},
-            evidence={"entry_count": len(entries)},
+            evidence={"entry_count": len(entries)} | ({"helper_draft": used} if used else {}),
         )
 
     def _check(self, order: Order, actor: str, data: dict[str, Any]) -> Order:

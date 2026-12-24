@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Any
@@ -22,7 +21,8 @@ from pilot.core.helper import (
     SIGN_IN,
     HelperDesk,
     Job,
-    digest,
+    seal,
+    unproven,
 )
 from pilot.core.state_machine import OrderStore, Stage
 from pilot.steps.guide import STEP_NAMES
@@ -44,7 +44,6 @@ class RecordRequest(BaseModel):
 class CheckRequest(BaseModel):
     job_id: int
     columns: dict[str, str]
-    confirmed: list[str] = []
 
 
 class AdoptRequest(BaseModel):
@@ -65,16 +64,18 @@ def _public(job: Job | None) -> dict[str, Any] | None:
     return {"id": job.id, "kind": job.kind, "state": job.state, "message": job.message}
 
 
-def _summary(text: str) -> dict[str, Any]:
+def _summary(step: str, text: str, columns: dict[str, str]) -> dict[str, Any]:
     """A flow as an administrator reads it before adopting it."""
     flow = yaml.safe_load(text)
     return {
         "sites": flow.get("sites", []),
-        "query_posts": [json.dumps(q, ensure_ascii=False) for q in flow.get("query_posts", [])],
         "steps": [
-            s["intent"] + (f"：{s['value']}" if s.get("value") else "") for s in flow["steps"]
+            "：".join(str(s[k]) for k in ("intent", "url", "value") if s.get(k))
+            for s in flow["steps"]
         ],
-        "sha256": digest(text),
+        "columns": {name: columns.get(field, "") for field, name in FIELDS[step].items()},
+        "unproven": unproven(flow),
+        "seal": seal(text, columns),
         "text": text,
     }
 
@@ -97,7 +98,7 @@ def helper_router(
         job = desk.latest(sess.username, kinds=(SIGN_IN, RECORD, CHECK))
         recording = job if job is not None and job.kind == RECORD and job.state == DONE else None
         if job is not None and job.kind == CHECK and job.state != DONE and not job.open:
-            # A replay that failed for want of a confirmed request: choose again.
+            # A replay that failed: choose the columns again, or just repeat it.
             last = desk.latest(sess.username, kinds=(RECORD,))
             recording = last if last is not None and last.state == DONE else None
         return HTMLResponse(
@@ -111,8 +112,16 @@ def helper_router(
                 required=REQUIRED_FIELDS,
                 step_names=STEP_NAMES,
                 orders=[o for o in orders.list_orders(limit=20) if o.stage != Stage.CANCELLED],
-                flows={s: (f, _summary(f.text)) for s in FIELDS if (f := desk.flow(s)) is not None},
-                waiting=[(j, _summary(str(j.result["flow"]))) for j in desk.to_adopt()],
+                flows={
+                    s: (f, _summary(s, f.text, f.columns))
+                    for s in FIELDS
+                    if (f := desk.flow(s)) is not None
+                },
+                waiting=[
+                    (j, _summary(p["step"], p["recording"]["flow"], p["columns"]))
+                    for j in desk.to_adopt()
+                    if (p := j.payload)
+                ],
                 is_admin=sess.role == "admin",
             )
         )
@@ -140,11 +149,7 @@ def helper_router(
     @router.post("/api/helper/check", status_code=201)
     def check(body: CheckRequest, request: Request) -> dict[str, int]:
         with errors():
-            return {
-                "job_id": desk.check(
-                    me(request).username, body.job_id, body.columns, body.confirmed
-                )
-            }
+            return {"job_id": desk.check(me(request).username, body.job_id, body.columns)}
 
     @router.post("/api/helper/adopt")
     def adopt(body: AdoptRequest, request: Request) -> dict[str, bool]:

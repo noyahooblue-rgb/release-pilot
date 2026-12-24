@@ -3,6 +3,19 @@
   const { postJson, showToast } = window.rp;
   const toast = document.getElementById("rp-helper-toast");
 
+  const area = document.querySelector('#rp-manual-form [data-field="entries"]');
+  const kept = "rp-typed:" + window.location.pathname;
+
+  // A reload must not lose what the person has typed into the list.
+  function reload() {
+    if (area && area.value !== area.defaultValue) sessionStorage.setItem(kept, area.value);
+    window.location.reload();
+  }
+  if (area && sessionStorage.getItem(kept) !== null) {
+    area.value = sessionStorage.getItem(kept);
+    sessionStorage.removeItem(kept);
+  }
+
   // Every button and form here does one call and then shows the new state.
   function run(target, action, where) {
     target.addEventListener(target.tagName === "FORM" ? "submit" : "click", async (e) => {
@@ -10,7 +23,7 @@
       const button = target.tagName === "FORM" ? target.querySelector('button[type="submit"]') : target;
       button.disabled = true;
       try {
-        if ((await action()) !== false) window.location.reload();
+        if ((await action()) !== false) reload();
       } catch (err) {
         button.disabled = false;
         showToast(where || toast, err.message, true);
@@ -54,7 +67,6 @@
       return postJson("/api/helper/check", {
         job_id: Number(check.dataset.jobId),
         columns,
-        confirmed: [...check.querySelectorAll("[data-write]:checked")].map((el) => el.dataset.write),
       });
     }, document.getElementById("rp-check-toast"));
   }
@@ -66,13 +78,13 @@
 
   const fill = document.getElementById("rp-use-draft");
   if (fill) {
-    const area = document.querySelector('#rp-manual-form [data-field="entries"]');
     fill.addEventListener("click", () => {
       if (area.value.trim() && !window.confirm("表格里已有内容，用助手查到的替换吗？")) return;
       area.value = document.getElementById("rp-draft").value;
       const box = document.getElementById("rp-draft-check");
-      box.hidden = false;
-      box.querySelector("input[type=checkbox]").required = true;
+      const tick = box.querySelector("input[type=checkbox]");
+      tick.checked = false; // these rows have not been compared yet
+      tick.required = true;
       box.querySelector("input[type=hidden]").dataset.field = "helper_job";
       area.focus();
     });
@@ -86,7 +98,7 @@
         const resp = await fetch("/api/helper/jobs/" + open.dataset.job, { credentials: "same-origin" });
         if (resp.ok) {
           const { job, helper } = await resp.json();
-          if (job.state === "DONE" || job.state === "FAILED") return window.location.reload();
+          if (job.state === "DONE" || job.state === "FAILED") return reload();
           note.textContent = helper !== "online" ? "助手没有运行，请双击“启动助手.bat”"
             : job.state === "QUEUED" ? "等助手开始" : "助手正在做";
         }

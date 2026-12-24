@@ -1,6 +1,11 @@
 {% macro steps(flow) %}
         <ol>{% for s in flow.steps %}<li>{{ s }}</li>{% endfor %}</ol>
-        <p class="order-meta">只会访问：{{ flow.sites | join("、") }}{% if flow.query_posts %}<br>放行的查询请求：{{ flow.query_posts | join("、") }}{% endif %}</p>
+        <table class="data-table">
+          <thead><tr><th>发版单要填的</th><th>取网页的哪一列</th></tr></thead>
+          <tbody>{% for name, column in flow.columns.items() %}<tr><td>{{ name }}</td><td>{{ column or "网页没有，由人补填" }}</td></tr>{% endfor %}</tbody>
+        </table>
+        <p class="order-meta">只会访问：{{ flow.sites | join("、") }}</p>
+        {% if flow.unproven %}<div class="alert alert-warn">录制时没看到网页是用哪个请求取回表格的，助手判断不了表格有没有更新完。每次都要逐行对照网页。</div>{% endif %}
         <details><summary>流程文件原文</summary><pre style="white-space:pre-wrap">{{ flow.text }}</pre></details>
 {% endmacro %}
 <!DOCTYPE html>
@@ -78,14 +83,7 @@
             <thead><tr>{% for h in result.headers %}<th>{{ h }}</th>{% endfor %}</tr></thead>
             <tbody>{% for r in result.seen[:5] %}<tr>{% for h in result.headers %}<td>{{ r.get(h, "") }}</td>{% endfor %}</tr>{% endfor %}</tbody>
           </table></div>
-          {% if result.writes %}
-          <fieldset>
-            <legend>网页还发出过下面的请求。助手平时会拦住它们，只勾选你确定“只是查询”的；拿不准就不勾，先试一遍。灰色的不能放行</legend>
-            {% for w in result.writes %}
-            <label class="check"><input type="checkbox" data-write="{{ w }}"{% if w not in result.queries %} disabled{% endif %}> {{ w }}</label>
-            {% endfor %}
-          </fieldset>
-          {% endif %}
+          {% if result.writes %}<p class="order-meta">录制时网页还发出过这些请求，助手会拦住它们：{{ result.writes | join("、") }}。重做一遍如果因此失败，这个网页还不能用助手查，请照常手工填写。</p>{% endif %}
           <div><button class="btn" type="submit">让助手重做一遍核对</button></div>
         </form>
         <div id="rp-check-toast" class="toast"></div>
@@ -95,9 +93,9 @@
     {% for j, flow in waiting %}
       <section class="card">
         <h2>等待启用：{{ step_names[j.payload.step] }}</h2>
-        <p>{{ j.username }} 录制，重做一遍和录制时看到的一致，共 {{ j.result.rows }} 行。{{ "确认下面的步骤和网址没有问题再启用。" if is_admin else "请系统管理员来启用。" }}</p>
+        <p>{{ j.username }} 录制，重做一遍和录制时看到的一致，共 {{ j.result.rows }} 行。{{ "请确认下面的步骤、网址和列都对，网址里没有带某一张单的编号，再启用。" if is_admin else "请系统管理员来启用。" }}</p>
         {{ steps(flow) }}
-        {% if is_admin %}<button class="btn" type="button" data-adopt="{{ {"job_id": j.id, "recorded_by": j.username, "sha256": flow.sha256} | tojson | forceescape }}">启用</button>{% endif %}
+        {% if is_admin %}<button class="btn" type="button" data-adopt="{{ {"job_id": j.id, "recorded_by": j.username, "sha256": flow.seal} | tojson | forceescape }}">启用</button>{% endif %}
       </section>
     {% endfor %}
 

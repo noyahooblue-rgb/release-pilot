@@ -13,8 +13,8 @@ import yaml
 from fastapi.testclient import TestClient
 from test_manual_steps import ENTRIES, FEATURE, Site
 
-from pilot.core.helper import digest, order_inputs
-from pilot.helper_client import Helper, HelperError, parse_code
+from pilot.core.helper import digest, order_inputs, seal
+from pilot.helper_client import Helper, HelperError, only_one, parse_code
 
 AGENT = "/api/helper/agent/"
 HEADERS = ["模块名", "仓库", "提交"]
@@ -69,24 +69,23 @@ class Desk(Site):
             "flow": flow_text(),
             "headers": HEADERS,
             "seen": ROWS[:1],
-            "writes": [WRITE, "PUT https://demo.example.com/x"],
+            "writes": [WRITE],
         }
-        demo |= {"queries": {WRITE: {"url": "https://demo.example.com/api/list"}}}
         self.do(demo | changes)
         return int(made.json()["job_id"])
 
     def check(self, recording: int, **changes: Any) -> httpx.Response:
-        body = {"job_id": recording, "columns": COLUMNS, "confirmed": []} | changes
+        body = {"job_id": recording, "columns": COLUMNS} | changes
         return self.opener.post("/api/helper/check", json=body)
 
-    def adopt(self) -> None:
-        made = self.check(self.record())
+    def adopt(self, columns: dict[str, str] = COLUMNS) -> None:
+        made = self.check(self.record(), columns=columns)
         assert made.status_code == 201, made.text
-        self.do({"flow": flow_text(), "rows": ROWS})
+        self.do({"rows": ROWS})
         body = {
             "job_id": made.json()["job_id"],
             "recorded_by": "opener",
-            "sha256": digest(flow_text()),
+            "sha256": seal(flow_text(), columns),
         }
         assert self.opener.post("/api/helper/adopt", json=body).status_code == 403
         assert self.boss.post("/api/helper/adopt", json=body | {"sha256": "x"}).status_code == 409
@@ -96,6 +95,9 @@ class Desk(Site):
 
     def query(self, person: TestClient | None = None) -> httpx.Response:
         return (person or self.opener).post(f"/api/orders/{self.oid}/helper-query")
+
+    def typed(self, entries: str = ENTRIES, **data: Any) -> httpx.Response:
+        return self.fill(self.opener, self.oid, "COLLECT_PLAN", entries=entries, **data)
 
     def state(self, job_id: int) -> dict[str, Any]:
         job: dict[str, Any] = self.opener.get(f"/api/helper/jobs/{job_id}").json()["job"]
@@ -124,7 +126,7 @@ def test_from_the_recording_to_the_submitted_list(desk: Desk) -> None:
     order = desk.services.orders.get_order(desk.oid)
     assert order.failed_stage == "COLLECT_PLAN"
     page = desk.opener.get(f"/orders/{desk.oid}").text
-    assert "2 行" in page and "分支、手册路径、含 SQL" in page
+    assert "2 行" in page and "分支、手册路径、含 SQL" in page and "逐行对照" in page
     assert f"demo-core\tdemo-org/demo-core\t\t{'1' * 40}\t\t" in page
     # Another person does not see it as theirs.
     assert "rp-use-draft" not in desk.filler.get(f"/orders/{desk.oid}").text
@@ -141,8 +143,16 @@ def test_from_the_recording_to_the_submitted_list(desk: Desk) -> None:
         helper_checked=True,
     )
     assert done.status_code == 200, done.text
-    used = [e for e in desk.services.audit.query(limit=200) if e.action == "draft_used"]
-    assert [(e.actor, e.detail["rows"], e.detail["changed"]) for e in used] == [("opener", 2, True)]
+    # Filling in what the website did not show is no change of what it did show.
+    [used] = [e for e in desk.services.audit.query(limit=200) if "helper_draft" in e.detail]
+    assert (used.actor, used.action) == ("opener", "complete_by_hand")
+    assert used.detail["helper_draft"] == {
+        "job_id": int(job_id),
+        "rows": 2,
+        "changed": 0,
+        "added": 0,
+        "removed": 0,
+    }
 
 
 def test_the_code_of_a_helper_opens_nothing_else(desk: Desk) -> None:
@@ -229,7 +239,7 @@ def test_a_draft_from_before_the_order_went_back_is_not_offered(desk: Desk) -> N
     desk.adopt()
     asked = desk.query().json()["job_id"]
     desk.do({"rows": ROWS})
-    assert desk.fill(desk.opener, desk.oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 200
+    assert desk.typed(helper_checked=True).status_code == 200
     desk.wait(desk.oid, "CHECK_MATERIALS", "MANUAL_STEP")
     order = desk.services.orders.get_order(desk.oid)
     assert desk.services.helper.draft("opener", order) is None
@@ -258,16 +268,141 @@ def test_what_a_recording_must_have(desk: Desk) -> None:
         ({"columns": {"module": "模块名"}}, "提交号"),
         ({"columns": COLUMNS | {"branch": "提交"}}, "选两次"),
         ({"columns": COLUMNS | {"branch": "没有的列"}}, "对不上"),
-        ({"confirmed": ["PUT https://demo.example.com/x"]}, "不能确认"),
     ):
         reply = desk.check(recording, **changes)
         assert reply.status_code == 400 and why in reply.json()["detail"], reply.text
-    assert desk.check(recording, confirmed=[WRITE]).status_code == 201
-    payload = desk.do({"flow": flow_text(level="write"), "rows": ROWS})["payload"]
-    assert payload["confirmed"] == [WRITE]
-    # A flow that may write is never taken, whoever hands it in.
-    assert "只读" in desk.opener.get("/helper").text
-    assert "等待启用" not in desk.boss.get("/helper").text
+    # Whatever a replay hands back, only the recording itself can be adopted.
+    assert desk.check(recording).status_code == 201
+    desk.do({"flow": flow_text(sites=["other.example.com"]), "rows": ROWS})
+    page = desk.boss.get("/helper").text
+    assert "等待启用" in page and "other.example.com" not in page
+
+
+STEP = {
+    "id": "s1",
+    "intent": "打开起始页",
+    "action": "goto",
+    "url": "https://demo.example.com/1001",
+}
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        ({"level": "write"}, "只读"),
+        ({"steps": [1]}, "格式"),
+        ({"steps": [{"id": "a"}]}, "格式"),
+        ({"steps": [STEP]}, "版本号"),
+        # The page asked for this version by itself; the person never did.
+        ({"steps": [STEP | {"loaded_by": {"answers": ["{input.version}"]}}]}, "版本号"),
+        ({"steps": [STEP | {"url": "https://demo.example.com/{input.batch}"}]}, "版本号"),
+    ],
+)
+def test_a_flow_that_cannot_serve_every_order_is_never_kept(
+    desk: Desk, changes: dict[str, Any], why: str
+) -> None:
+    job = desk.state(desk.record(flow=flow_text(**changes)))
+    assert job["state"] == "FAILED" and why in job["message"]
+    for person in (desk.boss, desk.opener, desk.filler):
+        assert person.get("/helper").status_code == 200
+
+
+def test_an_administrator_agrees_to_the_columns_too(desk: Desk) -> None:
+    wrong = COLUMNS | {"branch": "仓库"}
+    del wrong["repo"]
+    desk.adopt(wrong)
+    made = desk.check(desk.record())
+    desk.do({"rows": ROWS})
+    page = desk.boss.get("/helper").text
+    waiting = page[page.index("等待启用") : page.index("登录要查的网站")]
+    assert "<td>仓库</td><td>仓库</td>" in waiting and "<td>分支</td><td>网页没有" in waiting
+    body = {"job_id": made.json()["job_id"], "recorded_by": "opener"}
+    for seen, status in ((seal(flow_text(), wrong), 409), (seal(flow_text(), COLUMNS), 200)):
+        reply = desk.boss.post("/api/helper/adopt", json=body | {"sha256": seen})
+        assert reply.status_code == status
+    flow = desk.services.helper.flow("COLLECT_PLAN")
+    assert flow is not None and flow.columns == COLUMNS
+
+
+def test_a_flow_without_proof_says_so(desk: Desk) -> None:
+    proven = {"id": "t", "intent": "读表格", "action": "read_table"}
+    steps = yaml.safe_load(flow_text())["steps"]
+    for answers, warned in (([], True), ([{"url": "https://demo.example.com/api"}], False)):
+        table = proven | {"loaded_by": {"after": "s1", "answers": answers}}
+        desk.check(desk.record(flow=flow_text(steps=[*steps, table])))
+        desk.do({"rows": ROWS})
+        assert ("判断不了表格有没有更新完" in desk.boss.get("/helper").text) is warned
+
+
+def test_what_the_helper_found_is_never_submitted_unchecked(desk: Desk) -> None:
+    """A browser may bring the filled-in text back without the tick and the number beside it."""
+    desk.adopt()
+    desk.query()
+    desk.do({"rows": ROWS})
+    refused = desk.typed()
+    assert refused.status_code == 400 and "勾选" in refused.json()["detail"]
+    # Somebody who types another list is not asked about a draft that they did not use.
+    own = "demo-new\tdemo-org/demo-new\trelease/b44\t" + "3" * 40 + "\tdocs/a.md\t"
+    assert desk.typed(own).status_code == 200
+    assert not [e for e in desk.services.audit.query(limit=200) if "helper_draft" in e.detail]
+
+
+def test_a_column_the_website_lacks_is_not_taken_as_no(desk: Desk) -> None:
+    desk.adopt()
+    job_id = str(desk.query().json()["job_id"])
+    desk.do({"rows": ROWS})
+    blank = ENTRIES.replace("\t否", "\t")
+    refused = desk.typed(blank, helper_job=job_id, helper_checked=True)
+    assert refused.status_code == 400 and "含 SQL" in refused.json()["detail"]
+    other = ENTRIES.replace("2" * 40, "4" * 40)
+    assert desk.typed(other, helper_job=job_id, helper_checked=True).status_code == 200
+    [used] = [e for e in desk.services.audit.query(limit=200) if "helper_draft" in e.detail]
+    assert used.detail["helper_draft"]["changed"] == 1
+
+
+def test_a_rollback_ends_drafts_and_queries(desk: Desk) -> None:
+    desk.adopt()
+
+    def there_and_back(**data: Any) -> None:
+        assert desk.typed(**data).status_code == 200
+        desk.wait(desk.oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        body = {"action": "rollback", "confirm": True}
+        assert desk.opener.post(f"/api/orders/{desk.oid}/action", json=body).status_code == 200
+        desk.wait(desk.oid, "COLLECT_PLAN", "MANUAL_STEP")
+
+    desk.query()
+    desk.do({"rows": ROWS})
+    there_and_back(helper_checked=True)
+    assert "rp-use-draft" not in desk.opener.get(f"/orders/{desk.oid}").text
+
+    running = desk.query().json()["job_id"]
+    desk.agent.post(AGENT + "claim")
+    there_and_back()
+    assert desk.agent.get(f"{AGENT}jobs/{running}").json() == {"open": False}
+    late = {"ok": True, "data": {"rows": ROWS}}
+    assert desk.agent.post(f"{AGENT}jobs/{running}/result", json=late).status_code == 409
+    assert "rp-use-draft" not in desk.opener.get(f"/orders/{desk.oid}").text
+
+
+def test_a_new_password_ends_the_helper(desk: Desk) -> None:
+    desk.adopt()
+    job_id = desk.query().json()["job_id"]
+    auth = desk.services.auth
+    auth.set_user(username="opener", password="DemoNewPass123!", role="operator", actor="boss")
+    assert desk.agent.post(AGENT + "claim").status_code == 401
+    assert "密码" in desk.services.helper.job(job_id, "opener").message
+
+
+def test_disconnecting_and_cancelling_leave_nothing_behind(desk: Desk) -> None:
+    desk.adopt()
+    waiting = desk.query().json()["job_id"]
+    desk.opener.post("/api/helper/disconnect")
+    assert desk.state(waiting)["state"] == "FAILED"
+    cancelled = desk.query().json()["job_id"]
+    for _ in range(2):  # the second one changes nothing and is not noted
+        desk.opener.post(f"/api/helper/jobs/{cancelled}/cancel")
+    noted = [e for e in desk.services.audit.query(limit=200) if e.action == "cancel"]
+    assert [(e.actor, e.detail) for e in noted] == [("opener", {"job_id": cancelled})]
 
 
 def test_addresses_with_a_password_are_refused(desk: Desk) -> None:
@@ -298,7 +433,12 @@ def crashes(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any]:
 
 
 def never_ends(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any]:
+    import tempfile
     import time
+
+    shot = Path(tempfile.mkdtemp()) / "shot.png"
+    shot.write_bytes(b"a screenshot")
+    (state / "started").write_text(str(shot), encoding="utf-8")
 
     time.sleep(600)
     return {}
@@ -323,12 +463,32 @@ def test_a_cancelled_job_ends_on_the_desktop_too(desk: Desk, tmp_path: Path) -> 
     wanted = helper._wanted
 
     def cancelled_meanwhile(job: int) -> bool:
+        if not (tmp_path / "started").exists():
+            return True
         desk.opener.post(f"/api/helper/jobs/{job_id}/cancel")
         return wanted(job)
 
     helper._wanted = cancelled_meanwhile  # type: ignore[method-assign]
     assert helper.once() is True
     assert desk.state(job_id)["message"] == "已取消"
+    shot = Path((tmp_path / "started").read_text(encoding="utf-8"))
+    assert not shot.exists() and not shot.parent.exists()
+
+
+def test_an_answer_of_something_else_is_a_lost_connection(tmp_path: Path) -> None:
+    gateway = httpx.MockTransport(lambda _: httpx.Response(200, text="<html>请登录</html>"))
+    http = httpx.Client(transport=gateway, base_url="http://192.0.2.1")
+    with http, pytest.raises(httpx.HTTPError):
+        Helper(http, tmp_path, looks_up).once()
+
+
+def test_only_one_helper_runs_at_a_time(tmp_path: Path) -> None:
+    first = only_one(tmp_path)
+    assert first is not None and only_one(tmp_path) is None
+    first.close()
+    again = only_one(tmp_path)
+    assert again is not None
+    again.close()
 
 
 def test_a_code_that_was_replaced_stops_the_helper(desk: Desk, tmp_path: Path) -> None:

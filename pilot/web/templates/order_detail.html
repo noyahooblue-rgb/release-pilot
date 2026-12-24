@@ -120,7 +120,7 @@
                 <button class="btn btn-secondary btn-sm" type="button" data-post="/api/helper/jobs/{{ helper_job.id }}/cancel">取消</button>
               {% else %}
                 {% if draft %}
-                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at[:19] | replace("T", " ") }} UTC），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}</div>
+                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at[:19] | replace("T", " ") }} UTC），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}{% if draft.unproven %}助手判断不了表格有没有更新完，请逐行对照网页。{% endif %}</div>
                   <textarea id="rp-draft" hidden>{{ draft.text }}</textarea>
                   <button class="btn btn-sm" type="button" id="rp-use-draft">填入下面的表格</button>
                 {% elif helper_job and helper_job.message %}
@@ -175,9 +175,9 @@
             <label class="check"><input type="checkbox" data-field="unverified_ok"> 读不到中转站时，未核对也继续（正式版不行）</label>
           {% endif %}
           {% if draft %}
-          <div id="rp-draft-check" hidden>
+          <div id="rp-draft-check">
             <input type="hidden" value="{{ draft.job_id }}">
-            <label class="check"><input type="checkbox" data-field="helper_checked"> 我已对照网页核对：共 {{ draft.rows }} 行，模块和提交号都对</label>
+            <label class="check"><input type="checkbox" data-field="helper_checked" autocomplete="off"> 助手查到的内容，我已对照网页核对：共 {{ draft.rows }} 行，模块和提交号都对</label>
           </div>
           {% endif %}
           <div><button class="btn" type="submit">核对并继续</button></div>

@@ -89,15 +89,38 @@ def order_inputs(order: Order) -> dict[str, str]:
 
 def check_flow(text: str) -> dict[str, Any]:
     flow = yaml.safe_load(text)
-    if not isinstance(flow, dict) or not isinstance(flow.get("steps"), list):
+    steps = flow.get("steps") if isinstance(flow, dict) else None
+    if (
+        not isinstance(flow, dict)
+        or not isinstance(steps, list)
+        or not all(isinstance(s, dict) and s.get("intent") and s.get("action") for s in steps)
+        or not isinstance(flow.get("sites", []), list)
+        or not isinstance(flow.get("inputs", {}), dict)
+    ):
         raise ValueError("流程文件格式不对")
     if flow.get("level") != "readonly":
         raise ValueError("助手只能运行只读流程")
+    # What a step does, without the proof that its data arrived.
+    done = [{k: v for k, v in s.items() if k != "loaded_by"} for s in steps]
+    if "{input.version" not in json.dumps(done):
+        raise ValueError(
+            "这次录制没有用到发版单的版本号，换一张单查到的还是同一份清单。请从搜索版本号开始重新录"
+        )
     return flow
+
+
+def unproven(flow: dict[str, Any]) -> bool:
+    """Nothing in the flow says which request brought the table."""
+    return not any((s.get("loaded_by") or {}).get("answers") for s in flow["steps"])
 
 
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def seal(text: str, columns: dict[str, str]) -> str:
+    """What an administrator agrees to: the flow and which column is which."""
+    return digest(json.dumps([text, columns], ensure_ascii=False, sort_keys=True))
 
 
 def _hash(token: str) -> str:
@@ -153,7 +176,7 @@ class HelperDesk:
     def disconnect(self, username: str) -> None:
         with self._db.transaction() as conn:
             conn.execute("DELETE FROM helpers WHERE username = ?", (username,))
-            self._end_running(conn, username, "助手已断开")
+            end_jobs(conn, username, "助手已断开", self._now())
             self._audit.record("helper", actor=username, action="disconnect", conn=conn)
 
     def owner(self, token: str) -> str | None:
@@ -215,6 +238,13 @@ class HelperDesk:
         return int(cur.lastrowid or 0)
 
     def _expire(self, conn: sqlite3.Connection) -> None:
+        """End the jobs that ran out of time, and the queries whose order has moved on."""
+        conn.execute(
+            "UPDATE helper_jobs SET state = ?, message = ?, finished_at = ? "
+            "WHERE state IN (?, ?) AND kind = ? AND json_extract(payload_json, '$.round') IS NOT "
+            f"({_ROUND.format('helper_jobs.order_id')})",
+            (FAILED, "发版单已经离开这一步，这次查询作废", self._now(), QUEUED, RUNNING, QUERY),
+        )
         conn.execute(
             "UPDATE helper_jobs SET state = ?, message = ?, finished_at = ? "
             "WHERE state IN (?, ?) AND deadline <= ?",
@@ -226,12 +256,6 @@ class HelperDesk:
                 RUNNING,
                 self._now(),
             ),
-        )
-
-    def _end_running(self, conn: sqlite3.Connection, username: str, why: str) -> None:
-        conn.execute(
-            "UPDATE helper_jobs SET state = ?, message = ?, finished_at = ? WHERE username = ? AND state = ?",
-            (FAILED, why, self._now(), username, RUNNING),
         )
 
     def sign_in(self, username: str, url: str) -> int:
@@ -246,10 +270,8 @@ class HelperDesk:
         with self._db.transaction() as conn:
             return self._add(conn, RECORD, username, payload, order.id)
 
-    def check(
-        self, username: str, job_id: int, columns: dict[str, str], confirmed: list[str]
-    ) -> int:
-        """Replay a recording, with the requests that the person confirmed to be queries."""
+    def check(self, username: str, job_id: int, columns: dict[str, str]) -> int:
+        """Replay a recording and compare it with what the person saw."""
         job = self.job(job_id, username)
         if job.kind != RECORD or job.state != DONE:
             raise InvalidTransitionError("这次录制还没有完成")
@@ -263,15 +285,10 @@ class HelperDesk:
                 raise ValueError(f"请选择“{fields[f]}”是表格里的哪一列")
         if len(set(chosen.values())) != len(chosen):
             raise ValueError("同一列不能选两次")
-        if not set(confirmed) <= set(job.result["queries"]):
-            raise ValueError("要放行的请求不在这次录制里，或者不能确认为查询")
         payload = {
             "step": job.payload["step"],
             "inputs": job.payload["inputs"],
-            "recording": {
-                k: job.result[k] for k in ("flow", "headers", "seen", "writes", "queries")
-            },
-            "confirmed": confirmed,
+            "recording": job.result,
             "columns": chosen,
         }
         with self._db.transaction() as conn:
@@ -289,24 +306,28 @@ class HelperDesk:
         missing = [k for k in wanted if k not in inputs]
         if missing:
             raise ValueError(f"录制用到了这张单没有的内容（{'、'.join(missing)}），请手工填写")
-        payload = {
+        payload: dict[str, Any] = {
             "step": step,
             "flow": flow.text,
             "sha256": flow.sha256,
             "inputs": {k: inputs[k] for k in wanted},
             "columns": flow.columns,
-            "round": _round(order),
         }
         with self._db.transaction() as conn:
+            payload["round"] = _round(conn, order.id)
             return self._add(conn, QUERY, username, payload, order.id)
 
     def cancel(self, username: str, job_id: int) -> None:
         with self._db.transaction() as conn:
-            conn.execute(
+            ended = conn.execute(
                 "UPDATE helper_jobs SET state = ?, message = ?, finished_at = ? "
                 "WHERE id = ? AND username = ? AND state IN (?, ?)",
                 (FAILED, "已取消", self._now(), job_id, username, QUEUED, RUNNING),
-            )
+            ).rowcount
+            if ended:
+                self._audit.record(
+                    "helper", actor=username, action="cancel", detail={"job_id": job_id}, conn=conn
+                )
 
     def job(self, job_id: int, username: str) -> Job:
         with self._db.transaction(durable=False) as conn:
@@ -339,7 +360,7 @@ class HelperDesk:
             conn.execute(
                 "UPDATE helpers SET seen_at = ? WHERE username = ?", (self._now(), username)
             )
-            self._end_running(conn, username, "助手中途重启了，请重试")
+            end_jobs(conn, username, "助手中途重启了，请重试", self._now(), states=(RUNNING,))
             self._expire(conn)
             row = conn.execute(
                 "SELECT * FROM helper_jobs WHERE username = ? AND state = ? ORDER BY id LIMIT 1",
@@ -395,8 +416,9 @@ class HelperDesk:
         job = self.job(job_id, recorded_by)
         if job.kind != CHECK or job.state != DONE:
             raise InvalidTransitionError("这次录制还没有核对通过")
-        text = str(job.result["flow"])
-        if digest(text) != seen_sha256:
+        text = str(job.payload["recording"]["flow"])
+        check_flow(text)
+        if seal(text, job.payload["columns"]) != seen_sha256:
             raise InvalidTransitionError("录制内容变了，请刷新页面重看")
         with self._db.transaction() as conn:
             conn.execute(
@@ -419,6 +441,7 @@ class HelperDesk:
                 detail={
                     "step": job.payload["step"],
                     "sha256": digest(text),
+                    "columns": job.payload["columns"],
                     "recorded_by": recorded_by,
                 },
                 conn=conn,
@@ -457,7 +480,10 @@ class HelperDesk:
             j
             for step, j in newest.items()
             if (f := used[step]) is None
-            or (f.sha256 != digest(j.result["flow"]) and f.adopted_at < j.finished_at)
+            or (
+                (f.text, f.columns) != (j.payload["recording"]["flow"], j.payload["columns"])
+                and f.adopted_at <= j.finished_at
+            )
         ]
 
     def draft(self, username: str, order: Order) -> dict[str, Any] | None:
@@ -465,24 +491,45 @@ class HelperDesk:
         job = self.latest(username, order_id=order.id, kinds=(QUERY,))
         if job is None or job.state != DONE or job.payload["step"] != order.failed_stage:
             return None
-        if job.payload["round"] != _round(order):
-            return None  # the order went back and came here again
+        with self._db.read() as conn:
+            if job.payload["round"] != _round(conn, order.id):
+                return None  # the order went on and came here again
         fields = FIELDS[job.payload["step"]]
         rows = [
-            [r.get(job.payload["columns"].get(f, ""), "") for f in fields]
+            {f: " ".join(r.get(job.payload["columns"].get(f, ""), "").split()) for f in fields}
             for r in job.result["rows"]
         ]
         return {
             "job_id": job.id,
             "rows": len(rows),
-            "text": "\n".join("\t".join(" ".join(c.split()) for c in r) for r in rows),
+            "entries": rows,
+            "text": "\n".join("\t".join(r.values()) for r in rows),
             "missing": [name for f, name in fields.items() if f not in job.payload["columns"]],
+            "unproven": unproven(check_flow(job.payload["flow"])),
             "at": job.finished_at,
         }
 
 
-def _round(order: Order) -> int:
-    return int(order.plan.get("sent_back", 0))
+#: Changes whenever an order enters or leaves a step, whichever way it does.
+_ROUND = "SELECT MAX(id) FROM order_transitions WHERE order_id = {} AND from_stage != to_stage"
+
+
+def _round(conn: sqlite3.Connection, order_id: str) -> int:
+    return int(conn.execute(_ROUND.format("?"), (order_id,)).fetchone()[0])
+
+
+def end_jobs(
+    conn: sqlite3.Connection,
+    username: str,
+    why: str,
+    now: str,
+    *,
+    states: tuple[str, ...] = (QUEUED, RUNNING),
+) -> None:
+    conn.executemany(
+        "UPDATE helper_jobs SET state = ?, message = ?, finished_at = ? WHERE username = ? AND state = ?",
+        [(FAILED, why, now, username, state) for state in states],
+    )
 
 
 def _web_address(url: str) -> str:
@@ -518,14 +565,13 @@ def _checked_result(job: Job, result: dict[str, Any]) -> dict[str, Any]:
         if lost:
             raise ValueError(f"表格里没有这些列了：{'、'.join(lost)}。网页可能改版了，请重新录制")
         return {"rows": rows}
+    if job.kind == CHECK:
+        return {"rows": len(_rows(result.get("rows")))}
     text = str(result.get("flow", ""))
     check_flow(text)
-    if job.kind == CHECK:
-        return {"flow": text, "rows": len(_rows(result.get("rows")))}
     return {
         "flow": text,
         "headers": [str(h) for h in result.get("headers") or []],
         "seen": _rows(result.get("seen")),
         "writes": [str(w) for w in result.get("writes") or []],
-        "queries": dict(result.get("queries") or {}),
     }

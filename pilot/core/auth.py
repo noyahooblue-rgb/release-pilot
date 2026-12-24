@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from pilot.core.audit import AuditLogger, utc_now_iso
 from pilot.core.db import Database
+from pilot.core.helper import end_jobs
 from pilot.core.sanitize import SESSION_TOKEN_PREFIX, SecretRedactor
 
 VALID_ROLES = frozenset({"operator", "approver", "admin"})
@@ -108,7 +109,7 @@ class AuthManager:
     def set_user(self, *, username: str, password: str, role: str, actor: str) -> bool:
         """Create a user, or give an existing one a new password and role. True when created.
 
-        An existing user's sessions and lockouts end with the old password.
+        An existing user's sessions, browser helper and lockouts end with the old password.
         """
         uname = username.strip()
         if not uname or role not in VALID_ROLES or len(password) < 6:
@@ -133,6 +134,8 @@ class AuthManager:
             )
             conn.execute("DELETE FROM sessions WHERE username = ?", (uname,))
             conn.execute("DELETE FROM login_failures WHERE username = ?", (uname,))
+            conn.execute("DELETE FROM helpers WHERE username = ?", (uname,))
+            end_jobs(conn, uname, "密码重设过，请重新连接助手", now)
             self._audit.record(
                 "credential_change",
                 actor=actor,

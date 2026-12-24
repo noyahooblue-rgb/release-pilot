@@ -672,14 +672,11 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         return asdict(order)
 
     def helper_draft(order_id: str, username: str, data: dict[str, Any]) -> dict[str, Any] | None:
-        """The helper's draft behind this submission; its reader must say that they checked it."""
-        if not data.get("helper_job"):
-            return None
+        """What the helper found for this person at this step, whether they use it or not."""
         draft = services.helper.draft(username, services.orders.get_order(order_id))
-        if draft is None or str(draft["job_id"]) != str(data["helper_job"]):
+        used = str(data.get("helper_job") or "")
+        if used and (draft is None or str(draft["job_id"]) != used):
             raise InvalidTransitionError("助手查到的内容已经过期，请刷新页面")
-        if data.get("helper_checked") is not True:
-            raise ValueError("请对照网页核对助手查到的内容，再勾选确认")
         return draft
 
     @app.post("/api/orders/{order_id}/manual-result")
@@ -693,16 +690,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         with order_errors():
             draft = helper_draft(order_id, sess.username, body.data)
             order = services.pipeline.manual.submit(
-                order_id, step=body.step, actor=sess.username, data=body.data
-            )
-        if draft is not None:
-            changed = draft["text"].split() != str(body.data.get("entries", "")).split()
-            services.audit.record(
-                "helper",
-                actor=sess.username,
-                order_id=order_id,
-                action="draft_used",
-                detail={"job_id": draft["job_id"], "rows": draft["rows"], "changed": changed},
+                order_id, step=body.step, actor=sess.username, data=body.data, draft=draft
             )
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)

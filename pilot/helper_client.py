@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import httpx
 import yaml
@@ -65,7 +65,6 @@ def perform(
     from web_pilot.demonstrate import (  # type: ignore
         Demonstration,
         DemonstrationError,
-        allow_queries,
         demonstrate,
         sign_in,
         verify,
@@ -88,11 +87,10 @@ def perform(
                 headless=headless,
             )
             return asdict(demo) | {"flow": _dump(demo.flow)}
-        with tempfile.TemporaryDirectory() as workdir:  # screenshots are not kept
+        with tempfile.TemporaryDirectory() as workdir:
             if kind == CHECK:
                 raw = payload["recording"]
                 demo = Demonstration(**(raw | {"flow": check_flow(raw["flow"])}))
-                demo = allow_queries(demo, payload["confirmed"])
                 done = verify(
                     demo,
                     payload["inputs"],
@@ -101,7 +99,7 @@ def perform(
                     vault_ttl_seconds=SIGN_IN_SECONDS,
                     headless=headless,
                 )
-                return {"flow": _dump(demo.flow), "rows": done.outputs["rows"]}
+                return {"rows": done.outputs["rows"]}
             if kind != QUERY:
                 raise HelperError("助手版本太旧，不认识这个任务")
             if digest(payload["flow"]) != payload["sha256"]:
@@ -130,7 +128,10 @@ def _dump(flow: dict[str, Any]) -> str:
 Performer = Callable[[str, dict[str, Any], Path], dict[str, Any]]
 
 
-def _child(out: Connection, do: Performer, kind: str, payload: dict[str, Any], state: Path) -> None:
+def _child(
+    out: Connection, do: Performer, kind: str, payload: dict[str, Any], state: Path, scratch: str
+) -> None:
+    tempfile.tempdir = scratch  # the parent removes it, even when this process is ended
     try:
         out.send((True, do(kind, payload, state)))
     except (HelperError, ValueError) as exc:
@@ -158,7 +159,12 @@ class Helper:
         if reply.status_code == 401:
             raise HelperError("连接码无效或已过期，请在“浏览器助手”页重新生成")
         reply.raise_for_status()
-        data: dict[str, Any] = reply.json()
+        try:
+            data = reply.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):  # a proxy or a gateway answered instead
+            raise httpx.DecodingError("not the platform's answer", request=reply.request)
         return data
 
     def _wanted(self, job_id: int) -> bool:
@@ -173,11 +179,16 @@ class Helper:
         if job is None:
             return False
         print(f"开始{DOING.get(job['kind'], '任务')}")
+        # Screenshots are not kept. A browser that is just closing may hold a file for a moment.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+            return self._run(job, scratch)
+
+    def _run(self, job: dict[str, Any], scratch: str) -> bool:
         spawn = multiprocessing.get_context("spawn")
         out, into = spawn.Pipe(duplex=False)
         child = spawn.Process(
             target=_child,
-            args=(into, self._do, job["kind"], job["payload"], self._state),
+            args=(into, self._do, job["kind"], job["payload"], self._state, scratch),
             daemon=True,
         )
         child.start()
@@ -209,7 +220,7 @@ class Helper:
                 if exc.response.status_code < 500:
                     print("发版平台没有收下结果，任务可能已经取消或超时")
                     return
-            except httpx.TransportError:
+            except httpx.RequestError:
                 pass
             time.sleep(wait)
         print("连不上发版平台，结果没有交回，请重新查一次")
@@ -231,6 +242,27 @@ class Helper:
 
 
 # ---- starting ---------------------------------------------------------------------------------
+
+
+def only_one(state: Path) -> IO[str] | None:
+    """A lock for as long as the file stays open; None when another helper has it.
+
+    Two helpers of one person would take each other's jobs for interrupted ones.
+    """
+    lock = open(state / "running.lock", "w")  # noqa: SIM115
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return None
+    return lock
 
 
 def parse_code(text: str) -> tuple[str, str]:
@@ -273,6 +305,10 @@ def main() -> int:
 
     state = home()
     state.mkdir(parents=True, exist_ok=True)
+    lock = only_one(state)
+    if lock is None:
+        print("助手已经在另一个窗口里运行，这个窗口可以关掉。")
+        return 1
     if policies := forbidden_by():
         print(
             f"这台电脑的 Edge 策略（{'、'.join(policies)}）不允许程序操作浏览器，助手很可能用不了。"
