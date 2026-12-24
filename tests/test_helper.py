@@ -692,6 +692,18 @@ def test_an_unexpected_error_shows_no_ticket() -> None:
     assert unexpected(error) == f"浏览器出错：RuntimeError: net::ERR_ABORTED at {SITE}/login"
 
 
+@pytest.mark.parametrize(
+    ("address", "shown"),
+    [
+        ("HTTPS://demo.example.com/login?ticket=FAKE", "https://demo.example.com/login"),
+        ("http://[demo/login?ticket=FAKE", "…"),
+        ("[https://demo.example.com]?ticket=FAKE", "[…"),
+    ],
+)
+def test_odd_addresses_in_an_error(address: str, shown: str) -> None:
+    assert unexpected(OSError(f"at {address} x")) == f"浏览器出错：OSError: at {shown} x"
+
+
 def test_an_answer_of_something_else_is_a_lost_connection(tmp_path: Path) -> None:
     gateway = httpx.MockTransport(lambda _: httpx.Response(200, text="<html>请登录</html>"))
     http = httpx.Client(transport=gateway, base_url="http://192.0.2.1")

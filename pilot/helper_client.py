@@ -155,10 +155,14 @@ def why_not(done: Any, confirmed: Sequence[str]) -> str:
     return text + (f"。另外拦下了录制时没有确认过的请求：{_some(_shown(held))}" if held else "")
 
 
+def _clean(text: str) -> str:
+    """An error without the tickets that an address in it may hold."""
+    pattern = r"(?i)(?:https?|wss?)://[^\s\"<>]+"
+    return re.sub(pattern, lambda url: without_secrets(url[0]), text)
+
+
 def unexpected(exc: Exception) -> str:
-    first = str(exc).partition("\n")[0]
-    first = re.sub(r"(?:https?|wss?)://[^\s\"<>]+", lambda url: without_secrets(url[0]), first)
-    return f"浏览器出错：{type(exc).__name__}: {first}"
+    return _clean(f"浏览器出错：{type(exc).__name__}: {str(exc).partition(chr(10))[0]}")
 
 
 def _shown(requests: Sequence[Any]) -> list[str]:
@@ -171,7 +175,10 @@ def _some(names: Sequence[str]) -> str:
 
 def without_secrets(address: str) -> str:
     """Site and path; a part of the path that looks like a key or a token is left out."""
-    url = urlsplit(address)
+    try:
+        url = urlsplit(address)
+    except ValueError:  # not an address after all
+        return "…"
     parts = [
         "…" if len(part) >= 16 and re.search(r"\d|eyJ|%", part) else part
         for part in (part.partition(";")[0] for part in url.path.split("/"))
@@ -193,7 +200,7 @@ def _child(
     try:
         out.send((True, do(kind, payload, state)))
     except (HelperError, ValueError) as exc:
-        out.send((False, str(exc)))
+        out.send((False, _clean(str(exc))))
     except Exception as exc:
         out.send((False, unexpected(exc)))
 
