@@ -437,7 +437,15 @@ def _make_package(
         warnings += [
             {"code": "PIPELINE_NOT_USED", "message": f"这次没有“{p.name}”的产物，请确认确实不需要"}
             for p in template.shape.pipelines
-            if p.id not in used
+            if p.id not in used and not p.kind  # with a kind, the tickets decided it already
+        ]
+        build = order.plan.get("build", {})
+        warnings += [
+            {
+                "code": "VERSION_NOT_CONCERNED",
+                "message": f"{build.get('filled_by', '')} 写明 {x['letter']} 不涉及“{x['name']}”，包里没有这部分文件",
+            }
+            for x in build.get("without", [])
         ]
     taken = {str(path).casefold() for path in known}
     for root in roots.values():

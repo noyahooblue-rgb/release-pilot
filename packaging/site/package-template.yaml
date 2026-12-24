@@ -28,7 +28,7 @@ packaging:
   # zip 里的目录原样放进每个子版本的 03_doc。删掉这一节，就回到逐个模块填提交号和手册的旧做法。
   # 下面写的是文件名或目录名里必须出现的字。缺了会提示，写明原因才能继续，放行人看得到原因。
   documents:
-    manuals: [安装, 维护, 应急]      # 整个版本要有的手册
+    manuals: [安装手册, 维护手册, 应急手册] # 整个版本要有的手册，任务自己的文档不算
     task: []                          # 每个任务都要有的文档。任务号本身一定会核对
     task_formal: [测试报告, 验收报告] # 正式版每个任务另外要有的
 
@@ -64,7 +64,7 @@ packaging:
     - pipeline: script
       from: ""
       to: "02_sql"
-      only: [Y]
+      only: [Y] # 待确认：Y 是不是亚太、不出 Y 时 SQL 放哪里，都还没有核实
     - pipeline: config
       from: ""
       to: "04_config"

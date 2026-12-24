@@ -167,7 +167,11 @@
             files[picker.dataset.letter] = name;
           }
           data.builds = data.builds || {};
-          data.builds[group.dataset.pipeline] = { build_id: (group.querySelector("[data-build-id]") || { value: "" }).value, files };
+          data.builds[group.dataset.pipeline] = {
+            build_id: (group.querySelector("[data-build-id]") || { value: "" }).value,
+            files,
+            without: [...group.querySelectorAll("[data-without]:checked")].map((el) => el.dataset.without),
+          };
         }
         const picker = data.builds ? null : manualForm.querySelector('input[type="file"]');
         for (const file of picker ? picker.files : []) {

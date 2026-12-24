@@ -320,7 +320,7 @@ class ManualResults:
         assert template.documents is not None
         if not order.plan.get("tickets"):
             raise ValueError("这张单是按旧的模块清单开的，请退回“汇总模块清单”，粘贴汇总单后再继续")
-        source, _ = self.inbox(order.id).existing(str(data.get("file", "")).strip(), order.plan)
+        source, uploader = self.inbox(order.id).existing(str(data.get("file", "")).strip(), order.plan)
         self._artifacts.mkdir(parents=True, exist_ok=True)
         copy = self._artifacts / f"{order.id}_docs_{uuid.uuid4().hex[:8]}.zip"
         try:
@@ -347,6 +347,7 @@ class ManualResults:
                         "checked_count": len(tasks),
                         "filled_by": actor,
                         "documents": copy.name,
+                        "documents_by": uploader,
                         "document_count": len(names),
                         "sha256": sha256_stream(copy)[1],
                         "lacking": lacking,
@@ -459,6 +460,7 @@ class ManualResults:
         inbox = self.inbox(order.id)
         ids: dict[str, str] = {}
         wanted: list[tuple[str, str, Path, str, str]] = []
+        without: list[dict[str, str]] = []
         for p in shape.pipelines:
             item = given.get(p.id) or {}
             build_id = str(item.get("build_id", "")).strip()
@@ -474,10 +476,18 @@ class ManualResults:
                 if not build_id:
                     raise ValueError(f"请填写{p.name}的构建编号")
                 ids[p.id] = build_id
+            # Files of one kind may concern only some of the versions; a person has to say so.
+            unconcerned = {str(x) for x in item.get("without") or []} if p.each and p.kind else set()
             for letter in [v.letter for v in versions] if p.each else [""]:
                 label = f"{p.name}{f' {letter} ' if letter else ''}"
+                if letter in unconcerned:
+                    if files.get(letter):
+                        raise ValueError(f"{label}选了产物，又勾了不涉及，请只留一个")
+                    without.append({"name": p.name, "letter": letter})
+                    continue
                 if not files.get(letter):
-                    raise ValueError(f"还缺{label}的产物")
+                    hint = "；确实不涉及就勾上“不涉及”" if p.each and p.kind else ""
+                    raise ValueError(f"还缺{label}的产物{hint}")
                 source, uploader = inbox.existing(files[letter], order.plan)
                 if not zipfile.is_zipfile(source):
                     raise ValueError(f"{label}的产物必须是完整的 zip 文件")
@@ -516,6 +526,7 @@ class ManualResults:
                         "modules": [str(e["module"]) for e in order.plan.get("entries", [])],
                         "filled_by": actor,
                         "parts": parts,
+                        "without": without,
                     },
                     "files": {k: v for k, v in order.plan["files"].items() if k not in used},
                 },

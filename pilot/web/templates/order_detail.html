@@ -178,6 +178,7 @@
                 </select>
               </label>
               {% endif %}
+              {% if x and p.kind %}<label class="check"><input type="checkbox" data-without="{{ x }}"> {{ x }} 版不涉及（放行人会看到）</label>{% endif %}
               {% endfor %}
             </fieldset>
             {% endfor %}
@@ -320,7 +321,7 @@
             <thead><tr><th>备单号</th><th>类型</th><th>模块</th><th>文件</th></tr></thead>
             <tbody>
               {% for t in order.plan.tickets %}
-                <tr><td><strong>{{ t.number }}</strong></td><td>{{ t.kinds | join("、") }}</td><td>{{ t.modules | join("、") }}</td><td>{{ t.files | join("、") or "-" }}</td></tr>
+                <tr><td><strong>{{ t.number }}</strong></td><td>{{ t.kinds | join("、") }}</td><td>{{ t.modules | join("、") or "-" }}</td><td>{{ t.files | join("、") or "-" }}</td></tr>
               {% endfor %}
             </tbody>
           </table>

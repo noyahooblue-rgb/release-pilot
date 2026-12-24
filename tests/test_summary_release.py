@@ -11,7 +11,7 @@ from test_manual_steps import Site
 from test_sub_versions import BASE, LAYER, SOURCE, VM, VO, VY, Relay, zipped
 
 from pilot.core.config import PilotConfig
-from pilot.core.human_steps import MANUAL_STEPS, HumanTask, is_uploaded
+from pilot.core.human_steps import MANUAL_STEPS, HumanTask, is_uploaded, result_fillers
 from pilot.steps.package_release import load_package_template, zip_names
 from pilot.steps.summary_plan import DocumentRules, missing_documents, summary_result, tickets_text
 
@@ -147,6 +147,7 @@ def test_the_summary_must_say_everything_the_packages_depend_on() -> None:
     head = "备单号\t类型\t模块\n"
     for text, tasks, why in (
         (head + "DEMO-1\t普通\t\n", TASKS, "没有填模块"),
+        (head + "DEMO-1\t数据库\t\n", TASKS, "没有一个模块"),
         (head + "DEMO-1\t\tdemo-core\n", TASKS, "没有写类型"),
         (head + "DEMO-1\t配置文件\tdemo-core\n", TASKS, "没有对应的规则"),
         (CODE_ONLY, " \n", "本次的任务"),
@@ -165,6 +166,10 @@ def test_a_formal_version_needs_more_documents() -> None:
     names = ["安装手册.docx", "DEMO-T1/说明.docx"]
     assert missing_documents(names, ["DEMO-T1 示例"], rules, formal=False) == []
     assert missing_documents(names, ["DEMO-T1 示例"], rules, formal=True) == ["DEMO-T1 的测试报告"]
+    ten = ["安装手册.docx", "DEMO-T10/说明.docx", "DEMO-T10/测试报告.docx"]
+    assert missing_documents(ten, ["DEMO-T1"], rules, formal=True) == ["DEMO-T1 的任务文档"]
+    of_a_task = ["DEMO-T1/安装说明.docx"]
+    assert missing_documents(of_a_task, ["DEMO-T1"], rules, formal=False) == ["安装"]
     assert missing_documents([], ["DEMO-T1"], rules, formal=False) == ["安装", "DEMO-T1 的任务文档"]
 
 
@@ -270,6 +275,43 @@ def test_changing_the_rules_does_not_mix_two_kinds_of_orders(release: SummaryRel
     release.site.wait(oid, "PACKAGE", "CONFIG_CHANGED")
 
 
+def test_configuration_may_concern_only_some_versions(release: SummaryRelease) -> None:
+    oid = release.open()
+    # Only code tickets have to name modules.
+    release.to_build(oid, SUMMARY.replace("配置文件\tdemo-core", "配置文件\t"))
+    page = release.site.opener.get(f"/orders/{oid}").text
+    assert page.count("data-without") == 3
+    builds = release.builds(oid)
+    builds["config"]["files"] = {"Y": "conf_Y.zip"}
+    assert "不涉及" in release.refused(oid, "BUILD", builds=builds)
+    both = {**builds, "config": {**builds["config"], "without": ["Y", "O", "M"]}}
+    assert "只留一个" in release.refused(oid, "BUILD", builds=both)
+    nobody = {**builds, "config": {"files": {}, "without": ["Y", "O", "M"]}}
+    assert "DEMO-3" in release.refused(oid, "BUILD", builds=nobody)
+    builds["config"]["without"] = ["O", "M"]
+    release.fill(oid, "BUILD", builds=builds)
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    package = release.store.get_order(oid).plan["package"]
+    has = {
+        p["folder"]: "04_config/a.yml" in {f["rel"] for f in p["files"]}
+        for p in package["versions"]
+    }
+    assert has == {VY: True, VO: False, VM: False}
+    assert [w["message"].split(" ")[2] for w in package["warnings"]] == ["O", "M"]
+
+
+def test_who_hands_over_or_waives_documents_may_not_approve(release: SummaryRelease) -> None:
+    oid = release.open()
+    release.fill(oid, "COLLECT_PLAN", summary=SUMMARY, release_tasks=TASKS)
+    release.site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    release.site.upload(release.site.approver, oid, "docs.zip", zipped({"DEMO-T1/说明.docx": b"c"}))
+    waived = release.site.fill(
+        release.site.filler, oid, "CHECK_MATERIALS", file="docs.zip", reason="沿用"
+    )
+    assert waived.status_code == 200, waived.text
+    assert result_fillers(release.store.get_order(oid).plan) == {"approver", "filler"}
+
+
 # ---- checked by people before sealing ----------------------------------------------
 
 
@@ -315,8 +357,34 @@ def test_a_rejected_round_must_leave_the_relay_first(release: SummaryRelease) ->
     release.retry(oid)
     release.site.wait(oid, "INGEST", "HUMAN_TASK")
     plan = release.store.get_order(oid).plan
-    assert "relay_leftover" not in plan
+    assert not plan["relay_leftover"]
     assert not plan.get("tasks"), "what was checked before was another package"
+
+
+def test_an_interrupted_second_round_goes_on_where_it_stopped(release: SummaryRelease) -> None:
+    oid = release.to_uploaded()
+    relay = release.relay
+    assert (
+        release.site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code
+        == 200
+    )
+    again = release.builds(oid)
+    again["source"]["build_id"], again["script"]["build_id"] = "91", "92"
+    release.fill(oid, "BUILD", builds=again)
+    release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
+    relay.stored.clear()
+    relay.fail_upload = VO
+    release.retry(oid)
+    for _ in range(400):
+        if release.store.get_order(oid).reason_code not in ("", "RELAY_OLD_CONTENT"):
+            break
+        time.sleep(0.01)
+    assert set(relay.stored) == {f"{LAYER}/{VY}"}
+
+    relay.fail_upload = ""
+    release.retry(oid)
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert len(relay.stored) == 3
 
 
 def test_another_order_still_being_checked_is_not_sealed_along(release: SummaryRelease) -> None:

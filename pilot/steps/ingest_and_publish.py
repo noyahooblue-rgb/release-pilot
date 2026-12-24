@@ -183,6 +183,11 @@ def run_ingest_and_seal(
             client_ref = ""
         if order.plan.get("relay_leftover"):
             _refuse_leftovers(relay_client, parts)
+            # From here on, what is there under these names is what this round sends.
+            plan = dict(store.get_order(order_id).plan)
+            mine = {part["target_path"] for part in parts}
+            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p not in mine]
+            store.update_plan(order_id, plan=plan, actor=actor)
 
         with relay_client.ingest_slot():
             for part in parts:
@@ -224,7 +229,7 @@ def run_ingest_and_seal(
 
             waiting = open_tasks(store.human_tasks, order.plan, BEFORE_SEAL)
             if waiting:
-                plan = {k: v for k, v in store.get_order(order_id).plan.items() if k != "relay_leftover"}
+                plan = dict(store.get_order(order_id).plan)
                 plan["ingest"] = {"uploaded": True, "target_path": target_path, "layer_path": layer_path}
                 store.update_plan(order_id, plan=plan, actor=actor)
                 return store.fail_to_needs_action(

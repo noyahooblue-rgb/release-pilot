@@ -171,6 +171,10 @@ def result_fillers(plan: dict[str, Any]) -> set[str]:
     build, ingest = plan.get("build", {}), plan.get("ingest", {})
     fillers = {str(build.get("filled_by", ""))}
     fillers |= {str(part.get("artifact_by", "")) for part in build.get("parts") or [build]}
+    documents = plan.get("material_check", {})
+    fillers.add(str(documents.get("documents_by", "")))
+    if documents.get("reason"):
+        fillers.add(str(documents.get("filled_by", "")))
     if not ingest.get("verified", True):
         fillers.add(str(ingest.get("filled_by", "")))
     return fillers - {""}

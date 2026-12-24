@@ -6,6 +6,7 @@ commits or manuals, so the checks here are about what the tickets promise and wh
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,12 +54,14 @@ def summary_result(text: str, tasks_text: str, kinds: set[str]) -> dict[str, Any
         if unknown:
             known = "、".join([CODE_KIND, *sorted(kinds)])
             raise ValueError(f"备单 {t.number} 的类型“{'、'.join(unknown)}”没有对应的规则，认识的有：{known}")
-    without = sorted(t.number for t in tickets.values() if not t.modules)
-    if without:
-        raise ValueError(f"备单 {'、'.join(without)} 没有填模块")
     untold = sorted(t.number for t in tickets.values() if not t.kinds)
     if untold:
         raise ValueError(f"备单 {'、'.join(untold)} 没有写类型，分不清有没有 SQL 和配置文件")
+    without = sorted(t.number for t in tickets.values() if CODE_KIND in t.kinds and not t.modules)
+    if without:
+        raise ValueError(f"{CODE_KIND}备单 {'、'.join(without)} 没有填模块")
+    if not any(t.modules for t in tickets.values()):
+        raise ValueError("整张汇总单没有一个模块。只改 SQL 或配置文件时要不要出模块还没有确认，请先手工发版")
     tasks = list(dict.fromkeys(line.strip() for line in tasks_text.splitlines() if line.strip()))
     if not tasks:
         raise ValueError("请填写本次的任务，每行一个")
@@ -106,10 +109,16 @@ def build_parameters(plan: dict[str, Any]) -> list[tuple[str, str]]:
 
 def missing_documents(names: list[str], tasks: list[str], rules: DocumentRules, *, formal: bool) -> list[str]:
     """What the documents lack, in words. A task is known by its first word, normally its number."""
-    lacking = [word for word in rules.manuals if not any(word in n for n in names)]
-    for task in tasks:
-        key = task.split()[0]
-        mine = [n for n in names if key in n]
+    # DEMO-T10 is not DEMO-T1.
+    keys = {task.split()[0]: None for task in tasks}
+    of_task = {
+        key: [n for n in names if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", n)]
+        for key in keys
+    }
+    # The notes of a task about its installation are not the manual of the release.
+    general = [n for n in names if not any(n in mine for mine in of_task.values())]
+    lacking = [word for word in rules.manuals if not any(word in n for n in general)]
+    for key, mine in of_task.items():
         if not mine:
             lacking.append(f"{key} 的任务文档")
             continue
