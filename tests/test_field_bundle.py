@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -237,6 +238,55 @@ def test_an_interrupted_upgrade_goes_back(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(setup, "use_version", full)
     with pytest.raises(setup.SetupError, match="现在是停着的"):
         setup.upgrade(root)
+
+
+def test_an_interrupted_installation_says_how_to_clean_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "site"
+    FakeMachine(monkeypatch, root)
+    monkeypatch.setattr(setup, "HERE", make_bundle(tmp_path, "v1"))
+    monkeypatch.setattr(setup, "service_directory", lambda name: None)
+    for trouble in (OSError("disk full"), KeyboardInterrupt()):
+
+        def copy(*_args: object, error: BaseException = trouble) -> None:
+            raise error
+
+        monkeypatch.setattr(setup, "copy_version", copy)
+        with pytest.raises(setup.SetupError, match="安装停在一半"):
+            setup.install(root, name="Demo", port=8088, lan=False)
+        shutil.rmtree(root)
+
+
+def test_ctrl_c_while_stopping_or_going_back_says_what_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "site"
+    setup.copy_version(make_bundle(tmp_path, "v1"), root, "v1")
+    setup.use_version(root, "v1", name="Demo", lan=False)
+    machine = FakeMachine(monkeypatch, root)
+
+    def interrupted(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(setup, "stop", interrupted)
+    monkeypatch.setattr(setup, "HERE", make_bundle(tmp_path, "v2"))
+    with pytest.raises(setup.SetupError, match="已换回 v1"):
+        setup.upgrade(root)
+    assert machine.started == ["v1"]
+    monkeypatch.setattr(setup, "start", interrupted)
+    with pytest.raises(setup.SetupError, match="现在是停着的"):
+        setup.upgrade(root)
+
+
+def test_a_configuration_that_was_broken_before_says_the_service_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Editing(tmp_path, monkeypatch, ["8099"])
+    site.config.write_text("oops", encoding="utf-8")
+    site.machine.broken = {"v1"}
+    with pytest.raises(setup.SetupError, match="打不开\n(.|\n)*现在是停着的"):
+        setup.configure(site.root)
 
 
 def test_downloads_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -91,6 +91,7 @@ class IngestSession:
 class VersionRecord:
     path: str
     files: dict[str, str] = field(default_factory=dict)  # rel -> sha256
+    file_sizes: dict[str, int] = field(default_factory=dict)  # rel -> size in bytes
     sealed: bool = False
     manifest_sha256: str = ""
     publish_job_id: str = ""
@@ -115,6 +116,16 @@ def _compute_manifest_sha256(files: dict[str, str]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _compute_folder_digest(files: dict[str, str], file_sizes: dict[str, int]) -> str:
+    """Folder digest, same algorithm as the relay's seal Digest: one line per file,
+    "rel\\0size\\0sha256hex", sorted by rel byte order, joined with "\\n", sha256 of the whole."""
+    lines = [
+        f"{rel}\x00{file_sizes.get(rel, 0)}\x00{files[rel]}"
+        for rel in sorted(files, key=lambda r: r.encode("utf-8"))
+    ]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 def create_version_relay_app() -> FastAPI:
     app = FastAPI(title="FakeVersionRelayAPIv1", version="0.9.0")
     state = RelayState()
@@ -136,8 +147,14 @@ def create_version_relay_app() -> FastAPI:
         files = {
             f"{p[len(prefix):]}/{rel}": sha for p, v in sorted(members.items()) for rel, sha in v.files.items()
         }
-        if files != rec.files:  # a version added to the layer changes the layer digest
+        sizes = {
+            f"{p[len(prefix):]}/{rel}": size
+            for p, v in sorted(members.items())
+            for rel, size in v.file_sizes.items()
+        }
+        if files != rec.files or sizes != rec.file_sizes:  # a version added changes the layer digest
             rec.files = files
+            rec.file_sizes = sizes
             rec.manifest_sha256 = _compute_manifest_sha256(files)
         state.versions[layer] = rec
         return rec
@@ -384,6 +401,7 @@ def create_version_relay_app() -> FastAPI:
             ver = VersionRecord(path=sess.target_path)
             state.versions[sess.target_path] = ver
         ver.files.update(committed)
+        ver.file_sizes.update({rel: spec.size for rel, spec in sess.specs.items()})
         ver.manifest_sha256 = _compute_manifest_sha256(ver.files)
         state.audit_log.append({"endpoint": "POST /api/v1/ingest/complete", "target_path": sess.target_path})
         return JSONResponse(
@@ -488,21 +506,27 @@ def create_version_relay_app() -> FastAPI:
         if ver is None:
             return _err(404, "NOT_FOUND", "版本不存在")
         job = state.jobs.get(ver.publish_job_id, {})
-        return JSONResponse(
-            status_code=200,
-            content={
-                "path": ver.path,
-                "status": ver.publish_state,
-                "file_count": len(ver.files),
-                "sealed": ver.sealed,
-                "manifest_sha256": ver.manifest_sha256,
-                "publish_state": ver.publish_state,
-                "job_id": ver.publish_job_id,
-                "reason_code": job.get("reason_code", ""),
-                "reason_message": job.get("reason_message", ""),
-                "files": ver.files,
-            },
-        )
+        content: dict[str, Any] = {
+            "path": ver.path,
+            "status": ver.publish_state,
+            "file_count": len(ver.files),
+            "sealed": ver.sealed,
+            "manifest_sha256": ver.manifest_sha256,
+            "publish_state": ver.publish_state,
+            "job_id": ver.publish_job_id,
+            "reason_code": job.get("reason_code", ""),
+            "reason_message": job.get("reason_message", ""),
+            "files": ver.files,
+        }
+        if target.count("/") == 3:
+            # 4-level version query: folder{name, digest}; digest only once sealed
+            # (the version itself, or the type layer it was sealed with).
+            folder: dict[str, Any] = {"name": target.rsplit("/", 1)[1]}
+            layer = state.versions.get(target.rsplit("/", 1)[0])
+            if ver.sealed or (layer is not None and layer.sealed):
+                folder["digest"] = _compute_folder_digest(ver.files, ver.file_sizes)
+            content["folder"] = folder
+        return JSONResponse(status_code=200, content=content)
 
     @app.get("/api/v1/status")
     def relay_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:

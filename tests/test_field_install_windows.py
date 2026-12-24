@@ -8,11 +8,12 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +32,11 @@ URL = f"http://127.0.0.1:{PORT}"
 SECRET = "demo-relay-token-0123456789"
 
 
-def talk(command: list[str], answers: list[tuple[str, str]], cwd: Path) -> tuple[int, str]:
-    """Run a program that asks questions: wait for each text, then type the answer."""
+Answer = tuple[str, str | Callable[[], str]]
+
+
+def talk(command: list[str], answers: list[Answer], cwd: Path) -> tuple[int, str]:
+    """Run a program that asks questions: wait for each text, then type (or work out) the answer."""
     process = subprocess.Popen(
         command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
@@ -47,7 +51,9 @@ def talk(command: list[str], answers: list[tuple[str, str]], cwd: Path) -> tuple
             said += chunk
             while waiting and (at := said.find(waiting[0][0].encode(), seen)) >= 0:
                 seen = at + 1
-                process.stdin.write(waiting.pop(0)[1].encode() + b"\r\n")
+                answer = waiting.pop(0)[1]
+                typed = answer if isinstance(answer, str) else answer()
+                process.stdin.write(typed.encode() + b"\r\n")
                 process.stdin.flush()
             if not waiting and not process.stdin.closed:
                 with contextlib.suppress(OSError):
@@ -57,9 +63,7 @@ def talk(command: list[str], answers: list[tuple[str, str]], cwd: Path) -> tuple
         watchdog.cancel()
 
 
-def tool(
-    where: Path, *arguments: str, answers: list[tuple[str, str]] | None = None
-) -> tuple[int, str]:
+def tool(where: Path, *arguments: str, answers: list[Answer] | None = None) -> tuple[int, str]:
     python = [str(where / "python" / "python.exe"), "-I", "-u", "-X", "utf8"]
     code, said = talk(
         [*python, str(where / "tools" / "field_setup.py"), *arguments], answers or [], where
@@ -103,7 +107,7 @@ def bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def root(bundle: Path) -> Iterator[Path]:
     where = Path(os.environ["SYSTEMDRIVE"] + "\\") / "发版 平台 test"
     options = ["--dir", str(where), "--name", NAME, "--port", str(PORT), "--lan", "no"]
-    answers = [
+    answers: list[Answer] = [
         ("给 admin 设置密码", PASSWORD),
         ("放行人的登录名", "approver1"),
         ("给 approver1 设置密码", PASSWORD),
@@ -151,14 +155,22 @@ def token_can_be_read(note: str) -> bool:
 
 def test_installed_service_has_few_rights_and_keeps_its_token(root: Path) -> None:
     assert runs_as_its_own_account()
-    rights = output("icacls", str(root))
-    assert "BUILTIN\\Users" not in rights and "Everyone" not in rights, rights
-    assert f"NT SERVICE\\{NAME}:(OI)(CI)(RX)" in rights, rights
+    for part, right in (("", "RX"), ("data", "M"), ("logs", "M")):
+        rights = output("icacls", str(root / part))
+        assert f"NT SERVICE\\{NAME}:(OI)(CI)({right})" in rights, rights
+        accounts = {"SERVICE", "Administrators:", "SYSTEM:"}
+        granted = [line for line in rights.splitlines() if ":(" in line]
+        assert granted and all(any(a in line for a in accounts) for line in granted), rights
     with admin() as client:
         body = {"system": "version_relay", "secret": SECRET, "endpoint": "http://127.0.0.1:9"}
         assert client.post("/api/settings/credentials", json=body).status_code == 200
     output("sc.exe", "stop", NAME)
-    time.sleep(8)
+    for _ in range(30):
+        if "STOPPED" in output("sc.exe", "query", NAME):
+            break
+        time.sleep(1)
+    with pytest.raises(httpx.ConnectError):
+        httpx.get(URL, trust_env=False)
     output("sc.exe", "start", NAME)
     code, said = tool(current(root), "status", "--dir", str(root))
     assert code == 0 and "页面：正常" in said
@@ -168,6 +180,45 @@ def test_installed_service_has_few_rights_and_keeps_its_token(root: Path) -> Non
 def test_double_clicked_file_finds_the_installed_version(root: Path) -> None:
     code, said = talk(["cmd.exe", "/c", str(root / "查看状态.bat")], [], root)
     assert code == 0 and str(PORT) in said, said
+
+
+def test_configuration_is_changed_and_a_port_in_use_is_refused(root: Path) -> None:
+    config = root / "site" / "pilot.yaml"
+    # Windows looks beside python.exe first: this "Notepad" closes at once, the test edits the file.
+    shutil.copyfile(
+        Path(os.environ["SYSTEMROOT"]) / "System32" / "where.exe",
+        current(root) / "python" / "notepad.exe",
+    )
+
+    def port(new: int) -> Callable[[], str]:
+        def change() -> str:
+            text = config.read_text(encoding="utf-8")
+            line = next(x for x in text.splitlines() if x.startswith("port:"))
+            config.write_text(text.replace(line, f"port: {new}"), encoding="utf-8")
+            return ""
+
+        return change
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        used = taken.getsockname()[1]
+        answers: list[Answer] = [
+            ("在记事本里改 pilot.yaml", port(used)),
+            ("在记事本里改 package-template.yaml", ""),
+            (f"端口 {used} 已被别的程序占用", ""),
+            ("在记事本里改 pilot.yaml", port(PORT + 2)),
+            ("在记事本里改 package-template.yaml", ""),
+        ]
+        code, said = tool(current(root), "configure", "--dir", str(root), answers=answers)
+    assert code == 0 and f"配置已生效：http://127.0.0.1:{PORT + 2}" in said, said
+    answers = [
+        ("在记事本里改 pilot.yaml", port(PORT)),
+        ("在记事本里改 package-template.yaml", ""),
+    ]
+    code, said = tool(current(root), "configure", "--dir", str(root), answers=answers)
+    assert code == 0, said
+    assert token_can_be_read("after-configure")
 
 
 def test_a_second_installation_leaves_the_first_alone(
@@ -208,7 +259,11 @@ def test_upgrade_failed_upgrade_and_rollback(root: Path, bundle: Path) -> None:
 
 
 def test_a_reset_password_works_at_once(root: Path) -> None:
-    answers = [("登录名", "opener1"), ("角色", "1"), ("给 opener1 设置密码", PASSWORD)]
+    answers: list[Answer] = [
+        ("登录名", "opener1"),
+        ("角色", "1"),
+        ("给 opener1 设置密码", PASSWORD),
+    ]
     code, said = tool(current(root), "password", "--dir", str(root), answers=answers)
     assert code == 0, said
     login = httpx.post(

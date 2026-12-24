@@ -59,6 +59,7 @@
       const verInput = document.getElementById("rp-version-name");
       const version_name = verInput.value.trim();
       const batch = document.getElementById("rp-batch").value.trim();
+      const letters = createForm.querySelectorAll('input[name="letter"]');
       if (!version_name) {
         showToast(toast, "请输入目标版本号", true);
         return;
@@ -67,6 +68,7 @@
         const order = await postJson("/api/orders", {
           version_name,
           plan: batch ? { batch } : {},
+          letters: letters.length ? [...letters].filter((x) => x.checked).map((x) => x.value) : null,
         });
         showToast(toast, "已创建发版单：" + order.id, false);
         window.location.href = "/orders/" + encodeURIComponent(order.id);
@@ -113,10 +115,10 @@
     });
   });
 
-  function uploadFile(orderId, file, onProgress) {
+  function uploadFile(orderId, file, onProgress, name) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest(); // fetch() cannot report upload progress
-      xhr.open("PUT", "/api/orders/" + encodeURIComponent(orderId) + "/files/" + encodeURIComponent(file.name));
+      xhr.open("PUT", "/api/orders/" + encodeURIComponent(orderId) + "/files/" + encodeURIComponent(name || file.name));
       xhr.setRequestHeader("X-CSRF-Token", csrfToken());
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) onProgress(Math.floor((e.loaded / e.total) * 100));
@@ -148,7 +150,24 @@
       });
       button.disabled = true;
       try {
-        const picker = manualForm.querySelector('input[type="file"]');
+        for (const group of manualForm.querySelectorAll("[data-pipeline]")) {
+          const files = {};
+          group.querySelectorAll("select").forEach((el) => {
+            files[el.dataset.letter] = el.value;
+          });
+          for (const picker of group.querySelectorAll('input[type="file"]')) {
+            const file = picker.files[0];
+            if (!file) continue;
+            // The archives of two sub-versions often have the same file name.
+            const name = [group.dataset.pipeline, picker.dataset.letter, file.name].filter(Boolean).join("_");
+            await uploadFile(manualForm.dataset.orderId, file, (pct) =>
+              showToast(toast, "正在上传 " + file.name + "：" + pct + "%", false), name);
+            files[picker.dataset.letter] = name;
+          }
+          data.builds = data.builds || {};
+          data.builds[group.dataset.pipeline] = { build_id: group.querySelector("[data-build-id]").value, files };
+        }
+        const picker = data.builds ? null : manualForm.querySelector('input[type="file"]');
         for (const file of picker ? picker.files : []) {
           await uploadFile(manualForm.dataset.orderId, file, (pct) =>
             showToast(toast, "正在上传 " + file.name + "：" + pct + "%", false));

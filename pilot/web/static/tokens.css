@@ -202,6 +202,11 @@ table.data-table th { color: var(--ink-soft); font-weight: 600; background: var(
 .manual-form label { display: grid; gap: 6px; font-size: 13px; color: var(--ink-soft); }
 .manual-form label.check { display: flex; align-items: center; color: var(--ink); }
 .manual-form textarea.input { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+.manual-form fieldset { display: grid; gap: 12px; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.manual-form legend { padding: 0 6px; font-weight: 600; }
+.letters { display: flex; gap: 12px; align-items: center; margin: 0; padding: 0; border: 0; }
+.letters legend { float: left; padding: 0; color: var(--ink-soft); }
+.letters .check { display: flex; gap: 6px; align-items: center; }
 .guide { margin: 0; padding-left: 22px; display: grid; gap: 10px; }
 .guide li.next { color: var(--ink-soft); }
 summary { cursor: pointer; }

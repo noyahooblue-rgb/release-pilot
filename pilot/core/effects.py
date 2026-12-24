@@ -88,6 +88,21 @@ def latest_in_tx(conn: sqlite3.Connection, order_id: str, action: str) -> Effect
     return None if row is None else _row(row)
 
 
+def builds_in_tx(conn: sqlite3.Connection, order_id: str) -> list[Effect]:
+    """The latest build of each pipeline; a release of one build has the plain action only."""
+    rows = conn.execute(
+        "SELECT DISTINCT action FROM effects WHERE order_id = ? AND (action = ? OR action LIKE ?) "
+        "ORDER BY action",
+        (order_id, TRIGGER_BUILD, f"{TRIGGER_BUILD}:%"),
+    ).fetchall()
+    return [e for r in rows if (e := latest_in_tx(conn, order_id, str(r["action"]))) is not None]
+
+
+def build_key(action: str, external_ref: str) -> str:
+    """Names one build across pipelines, which may use the same numbers."""
+    return external_ref if action == TRIGGER_BUILD else f"{action.removeprefix(f'{TRIGGER_BUILD}:')}:{external_ref}"
+
+
 def elsewhere_in_tx(conn: sqlite3.Connection, order_id: str, action: str) -> list[Effect]:
     """Unsettled or successful attempts of other orders for the same version, newest first."""
     rows = conn.execute(

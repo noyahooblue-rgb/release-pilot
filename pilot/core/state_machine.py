@@ -21,6 +21,8 @@ from pilot.core.effects import (
     Effect,
     EffectLog,
     EffectState,
+    build_key,
+    builds_in_tx,
     elsewhere_in_tx,
     insert_in_tx,
     latest_in_tx,
@@ -114,20 +116,23 @@ NEXT_STAGE: dict[Stage, Stage] = {
 }
 
 
-def _build_marks(plan: dict[str, Any], effect: Effect | None, target: Stage) -> dict[str, Any]:
+def _build_marks(plan: dict[str, Any], builds: list[Effect], target: Stage) -> dict[str, Any]:
     """Going back before the build: remember which build belongs to the list that may now change.
 
     A build of unknown outcome cannot be named, so its attempt is not taken at all. A known one may
     be taken again only while the list is still the one it was made from.
     """
-    if effect is None or target not in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS):
-        return {}
-    if effect.state in UNRESOLVED:
-        return {"stale_build": effect.attempt}
-    if effect.state == EffectState.CONFIRMED:
-        dropped = {effect.external_ref: list_digest(plan), **plan.get("dropped_builds", {})}
-        return {"dropped_builds": dropped}
-    return {}
+    marks: dict[str, Any] = {}
+    if target not in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS):
+        return marks
+    for effect in builds:
+        if effect.state in UNRESOLVED:  # only the program leaves one, and it knows a single pipeline
+            marks["stale_build"] = effect.attempt
+        elif effect.state == EffectState.CONFIRMED:
+            dropped = marks.get("dropped_builds", plan.get("dropped_builds", {}))
+            key = build_key(effect.action, effect.external_ref)
+            marks["dropped_builds"] = {key: list_digest(plan), **dropped}
+    return marks
 
 
 def is_stale_build(order: Order, effect: Effect | None) -> bool:
@@ -548,24 +553,26 @@ class OrderStore:
         return self.get_order(order_id)
 
     @staticmethod
-    def _adopt_build_in_tx(conn: sqlite3.Connection, order: Order, ref: str) -> None:
-        """Make ``ref`` this order's one confirmed build."""
+    def _adopt_build_in_tx(
+        conn: sqlite3.Connection, order: Order, ref: str, action: str = TRIGGER_BUILD
+    ) -> None:
+        """Make ``ref`` this order's one confirmed build of that pipeline."""
         if not EXTERNAL_REF_RE.fullmatch(ref):
             raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
-        made_from = order.plan.get("dropped_builds", {}).get(ref)
+        made_from = order.plan.get("dropped_builds", {}).get(build_key(action, ref))
         if made_from is not None and made_from != list_digest(order.plan):
             raise ValueError(f"构建 {ref} 是按旧清单出的，清单改过以后不能再用，请按新清单重新构建")
         # Orders of this very version may hand the build on, however often it changed hands.
         owner = conn.execute(
             "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
             "WHERE e.action = ? AND e.external_ref = ? AND o.version_name != ?",
-            (TRIGGER_BUILD, ref, order.version_name),
+            (action, ref, order.version_name),
         ).fetchone()
         if owner is not None:
-            raise ValueError("这个构建编号已属于另一张发版单，请重新核对")
-        for other in elsewhere_in_tx(conn, order.id, TRIGGER_BUILD):
+            raise ValueError(f"构建编号 {ref} 已属于另一张发版单，请重新核对")
+        for other in elsewhere_in_tx(conn, order.id, action):
             set_state_in_tx(conn, other.id, EffectState.ABANDONED)
-        effect = latest_in_tx(conn, order.id, TRIGGER_BUILD)
+        effect = latest_in_tx(conn, order.id, action)
         stale = is_stale_build(order, effect)
         if effect is not None and effect.state in UNRESOLVED and not stale:
             set_state_in_tx(conn, effect.id, EffectState.CONFIRMED, ref)
@@ -574,7 +581,7 @@ class OrderStore:
             if effect.external_ref == ref:
                 return
             set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
-        insert_in_tx(conn, order.id, TRIGGER_BUILD, EffectState.CONFIRMED, ref)
+        insert_in_tx(conn, order.id, action, EffectState.CONFIRMED, ref)
 
     # ---- work done by people -----------------------------------------------------------
 
@@ -589,13 +596,17 @@ class OrderStore:
                 evidence={"task": waiting[0].id},
             )
         # A build or job that already started is followed to its end, whoever started it.
-        if order.stage.value in self._config.manual_steps and not order.external_ref:
+        if self._by_hand(order.plan, order.stage.value) and not order.external_ref:
             return self.fail_to_needs_action(
                 order.id,
                 reason_code=MANUAL_STEP,
                 reason_message="这一步设为人工完成，做完后在这里回填结果",
             )
         return None
+
+    def _by_hand(self, plan: dict[str, Any], step: str) -> bool:
+        """The program can drive one pipeline; the builds of several sub-versions come from people."""
+        return step in self._config.manual_steps or (step == Stage.BUILD.value and bool(plan.get("sub_versions")))
 
     def complete_by_hand(
         self,
@@ -606,11 +617,13 @@ class OrderStore:
         plan: dict[str, Any],
         evidence: dict[str, Any],
         build_id: str = "",
+        builds: dict[str, str] | None = None,
     ) -> Order:
         """Store a checked result from a person and move on, in one transaction.
 
         ``seen`` is the order that the result was checked against. Checking takes time (a big file,
         another system), and a result must not land on content that changed meanwhile.
+        ``builds`` (effect action -> build id) replaces ``build_id`` when there are several pipelines.
         """
         order_id = seen.id
         with self._db.transaction() as conn:
@@ -622,7 +635,8 @@ class OrderStore:
             if step == Stage.PUBLISHING and not cur.plan.get("approval", {}).get("approved_by"):
                 raise InvalidTransitionError("这张单还没有放行，不能标为已发布")
             if step == Stage.BUILD:
-                self._adopt_build_in_tx(conn, cur, build_id)
+                for action, ref in (builds or {TRIGGER_BUILD: build_id}).items():
+                    self._adopt_build_in_tx(conn, cur, ref, action)
             self._save_plan_in_tx(conn, order_id, {**cur.plan, **plan})
             self._audit.record(
                 "manual_action",
@@ -656,16 +670,13 @@ class OrderStore:
             waiting = cur.stage in (Stage.NEEDS_ACTION, Stage.PENDING_APPROVAL)
             if not waiting or step not in steps_before(at):
                 raise InvalidTransitionError("现在不能退回到这一步，请刷新页面")
-            effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+            builds = builds_in_tx(conn, order_id)
+            kept = [b.external_ref for b in builds if b.state == EffectState.CONFIRMED]
             dropped = ""
-            if (
-                step in (Stage.COLLECT_PLAN.value, Stage.CHECK_MATERIALS.value)
-                and effect is not None
-                and effect.state == EffectState.CONFIRMED
-            ):
-                set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
-                dropped = effect.external_ref
-            plan = {**plan_sent_back(self.human_tasks, cur.plan, step), **_build_marks(cur.plan, effect, Stage(step))}
+            if step in (Stage.COLLECT_PLAN.value, Stage.CHECK_MATERIALS.value):
+                self._abandon_in_tx(conn, builds)
+                kept, dropped = [], "、".join(kept)
+            plan = {**plan_sent_back(self.human_tasks, cur.plan, step), **_build_marks(cur.plan, builds, Stage(step))}
             self._save_plan_in_tx(conn, order_id, plan)
             self._audit.record(
                 "manual_action",
@@ -676,10 +687,10 @@ class OrderStore:
                 detail={"from": at, "to": step, "dropped_build": dropped},
                 conn=conn,
             )
-            by_hand = step in self._config.manual_steps
+            by_hand = self._by_hand(cur.plan, step)
             advice = "可以重试，让程序再做一遍；也可以改成人工完成"
-            if step == Stage.BUILD.value and effect is not None and effect.state == EffectState.CONFIRMED:
-                advice = f"现在用的是构建 {effect.external_ref}；要换一次构建，点“重新构建”"
+            if step == Stage.BUILD.value and kept:
+                advice = f"现在用的是构建 {'、'.join(kept)}；要换一次构建，点“重新构建”"
             moves: list[tuple[Stage, str, str]] = [
                 (Stage(step), "", ""),
                 (
@@ -705,6 +716,13 @@ class OrderStore:
                     evidence={"from": at},
                 )
         return self.get_order(order_id)
+
+    @staticmethod
+    def _abandon_in_tx(conn: sqlite3.Connection, builds: list[Effect]) -> None:
+        """Give up the known builds. One of unknown outcome stays: only "rebuild" settles that."""
+        for build in builds:
+            if build.state == EffectState.CONFIRMED:
+                set_state_in_tx(conn, build.id, EffectState.ABANDONED)
 
     def check_file_name(self, order: Order, name: str, *, actor: str) -> None:
         """Whether ``actor`` may hand over a file of this name now.
@@ -873,30 +891,34 @@ class OrderStore:
             raise ValueError(f"unknown manual action: {action}")
 
         effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+        builds = builds_in_tx(conn, order_id)
+        known = [b.external_ref for b in builds if b.state == EffectState.CONFIRMED]
         if action == "rebuild":
             attempt = effect.attempt if effect is not None else 0
             if seen_attempt is not None and seen_attempt != attempt:
                 raise InvalidTransitionError("这张单在你打开页面后又构建过，请刷新页面再决定")
-            if effect is not None:
-                set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+            for build in builds:
+                set_state_in_tx(conn, build.id, EffectState.ABANDONED)
             for other in elsewhere_in_tx(conn, order_id, TRIGGER_BUILD):
                 set_state_in_tx(conn, other.id, EffectState.ABANDONED)
         elif (
             action == "rollback"
             and failed in {Stage.BUILD, Stage.CHECK_MATERIALS, Stage.PACKAGE}
-            and effect is not None
-            and effect.state == EffectState.CONFIRMED
+            and known
         ):
             # Going back past BUILD means a new build. An unknown outcome is left as it is: only
             # "rebuild" settles that.
             if not confirm:
                 raise ValueError(
-                    f"退回后会重新触发一次构建（现有构建 {effect.external_ref}），需要确认（confirm=true）"
+                    f"退回后会重新触发一次构建（现有构建 {'、'.join(known)}），需要确认（confirm=true）"
                 )
-            set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+            self._abandon_in_tx(conn, builds)
 
         if action == "rollback":
-            plan = {**cur.plan, **_build_marks(cur.plan, effect, target)}
+            plan = {**cur.plan, **_build_marks(cur.plan, builds, target)}
+            if plan.get("package"):
+                # The relay answers a repeated attempt with the finished session of the old content.
+                plan["relay_attempt_no"] = int(plan.get("relay_attempt_no", 1) or 1) + 1
             if plan.get("tasks"):
                 # What people confirmed for the later steps was about content that may now change.
                 keep = tasks_before(self.human_tasks, target.value)

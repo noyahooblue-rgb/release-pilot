@@ -15,6 +15,14 @@ import yaml
 
 from pilot.adapters.code_repo import CodeRepoClient, CodeRepoError
 from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.steps.sub_versions import (
+    LayoutError,
+    ReleaseShape,
+    SubVersion,
+    load_shape,
+    order_versions,
+    place_files,
+)
 
 #: One relay path segment: no separators, no dot-segments, no control characters.
 _SEGMENT_RE = re.compile(r"[^/\\\x00-\x1f:*?\"<>|]{1,128}")
@@ -38,6 +46,8 @@ class PackageTemplate:
     app_subdir: str = "01_app"
     sql_subdir: str = "02_sql"
     doc_subdir: str = "03_doc"
+    #: How a release of several sub-versions is made up; None: one version, one build.
+    shape: ReleaseShape | None = None
 
     def resolve_bucket(self, version_name: str) -> tuple[str, bool]:
         """Return (bucket_name, matched_known_prefix)."""
@@ -79,6 +89,7 @@ def load_package_template(path: Path | str) -> PackageTemplate:
         app_subdir=str(subdirs.get("app", "01_app")),
         sql_subdir=str(subdirs.get("sql", "02_sql")),
         doc_subdir=str(subdirs.get("doc", "03_doc")),
+        shape=load_shape(section),
     )
 
 
@@ -267,6 +278,15 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
     return [dest_dir / rel for rel in safe_extract_zip(zip_path, dest_dir)]
 
 
+class _PackagingError(Exception):
+    """Packaging cannot go on; carries what the order shows to the person."""
+
+    def __init__(self, reason_code: str, message: str, evidence: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.evidence = evidence
+
+
 def run_package_step(
     store: OrderStore,
     order_id: str,
@@ -279,63 +299,64 @@ def run_package_step(
     relay_project: str = "",
     batch: str = "",
 ) -> Order:
-    """Package verified build artifact + read-only manuals into 3-directory layout with manifest SHA-256.
+    """Package the verified build output and the manuals into one 3-directory layout per version.
 
     Without ``code_repo`` the change manuals are the copies made when a person checked them.
     """
     order = store.get_order(order_id)
     if order.stage != Stage.PACKAGE:
         raise ValueError(f"expected order in PACKAGE, got {order.stage.value}")
-
-    build_info = order.plan.get("build", {})
-    artifact_file = str(build_info.get("artifact_file", "")).strip()
-    if not artifact_file:
+    try:
+        package = _make_package(
+            order,
+            template=template,
+            artifacts_dir=artifacts_dir,
+            work_root=work_root,
+            code_repo=code_repo,
+            relay_project=relay_project.strip(),
+            batch=(batch or str(order.plan.get("batch", ""))).strip(),
+        )
+    except _PackagingError as exc:
         return store.fail_to_needs_action(
             order_id,
-            reason_code="MISSING_BUILD_ARTIFACT",
-            reason_message="缺少构建产物记录，请先完成构建步骤",
+            reason_code=exc.reason_code,
+            reason_message=str(exc),
             actor=actor,
-            evidence={"stage": Stage.PACKAGE.value},
+            evidence=exc.evidence,
         )
+    store.update_plan(order_id, plan={**order.plan, "package": package}, actor=actor)
+    return store.transition(
+        order_id,
+        Stage.INGEST,
+        actor=actor,
+        checkpoint="PACKAGE_READY",
+        evidence={
+            k: package[k] for k in ("bucket", "target_path", "file_count", "manifest_sha256", "warnings")
+        },
+    )
 
-    artifact_path = artifacts_dir / Path(artifact_file).name
-    if not artifact_path.is_file():
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="MISSING_BUILD_ARTIFACT",
-            reason_message="构建产物文件不存在，请重新下载或重试构建",
-            actor=actor,
-            evidence={"artifact_file": Path(artifact_file).name},
-        )
 
+def _make_package(
+    order: Order,
+    *,
+    template: PackageTemplate,
+    artifacts_dir: Path,
+    work_root: Path,
+    code_repo: CodeRepoClient | None,
+    relay_project: str,
+    batch: str,
+) -> dict[str, Any]:
+    archives = _archives(order, artifacts_dir)
     bucket, matched_prefix = template.resolve_bucket(order.version_name)
-    # RB4 (overall design: project / batch / type layer / sub-version). The project comes from
-    # site config, the batch from the order, the type layer from the template. Without a
-    # project configured the legacy 2-level path is kept (offline demo only).
-    if relay_project.strip():
-        batch_name = (batch or str(order.plan.get("batch", ""))).strip()
-        bad = [
-            n
-            for n, v in (("项目", relay_project.strip()), ("批次", batch_name), ("版本", order.version_name))
-            if not is_safe_segment(v)
-        ]
-        if not batch_name or bad:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="INVALID_TARGET_PATH",
-                reason_message=(
-                    "发版单缺少批次，无法确定中转站目标路径（项目/批次/类型层/版本）"
-                    if not batch_name
-                    else f"中转站目标路径的{'、'.join(bad)}含非法字符"
-                ),
-                actor=actor,
-                evidence={"stage": Stage.PACKAGE.value},
-            )
-        layer_path = f"{relay_project.strip()}/{batch_name}/{bucket}"
-        target_path = f"{layer_path}/{order.version_name}"
-    else:
-        target_path = f"{bucket}/{order.version_name}"
-        layer_path = target_path
+    versions = order_versions(order.plan)
+    names = [v.name for v in versions] or [order.version_name]
+    layer_path = _layer_path(relay_project, batch, bucket, names)
+    if versions and not relay_project:
+        raise _PackagingError(
+            "INVALID_TARGET_PATH",
+            "几个子版本合成一张单时，配置里必须写中转站的项目目录名（relay_project）",
+            {"stage": Stage.PACKAGE.value},
+        )
     warnings: list[dict[str, Any]] = []
     if not matched_prefix:
         warnings.append(
@@ -348,131 +369,272 @@ def run_package_step(
 
     order_rel_dir = f"pkg_{order.id}"
     pkg_dir = _ensure_within(work_root, work_root / order_rel_dir)
-    if pkg_dir.exists():
-        safe_cleanup_workdir(work_root, order_rel_dir)
+    safe_cleanup_workdir(work_root, order_rel_dir)
+    roots = {name: pkg_dir / name if versions else pkg_dir for name in names}
+    for root in roots.values():
+        for sub in (template.app_subdir, template.sql_subdir, template.doc_subdir):
+            (root / sub).mkdir(parents=True, exist_ok=True)
 
-    app_dir = pkg_dir / template.app_subdir
-    sql_dir = pkg_dir / template.sql_subdir
-    doc_dir = pkg_dir / template.doc_subdir
-    app_dir.mkdir(parents=True, exist_ok=True)
-    sql_dir.mkdir(parents=True, exist_ok=True)
-    doc_dir.mkdir(parents=True, exist_ok=True)
+    known: dict[Path, tuple[int, str]] = {}
+    for build, archive in archives:
+        try:
+            if versions:
+                warnings += _spread(
+                    order, build, archive, template, versions, roots, pkg_dir / ".unpacked", known
+                )
+            else:
+                app_dir = pkg_dir / template.app_subdir
+                known.update(
+                    {(app_dir / rel).resolve(): h for rel, h in safe_extract_zip(archive, app_dir).items()}
+                )
+        except LayoutError as exc:
+            raise _PackagingError(
+                "ARTIFACT_LAYOUT_MISMATCH",
+                f"{_archive_label(template, build)}的产物和配置里的对应规则对不上：{exc}。请核对产物，或请管理员改 contents 规则后重试",
+                {"build_id": build["build_id"]},
+            ) from exc
+        except (zipfile.BadZipFile, PathTraversalError) as exc:
+            raise _PackagingError(
+                "PACKAGE_EXTRACT_FAILED", f"解包构建产物失败：{exc}", {"artifact_file": archive.name}
+            ) from exc
 
-    try:
-        extracted = safe_extract_zip(artifact_path, app_dir)
-    except (zipfile.BadZipFile, PathTraversalError) as exc:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="PACKAGE_EXTRACT_FAILED",
-            reason_message=f"解包构建产物失败：{exc}",
-            actor=actor,
-            evidence={"artifact_file": Path(artifact_file).name},
+    if versions and template.shape is not None:
+        used = {build["pipeline"] for build, _ in archives}
+        warnings += [
+            {"code": "PIPELINE_NOT_USED", "message": f"这次没有“{p.name}”的产物，请确认确实不需要"}
+            for p in template.shape.pipelines
+            if p.id not in used
+        ]
+    taken = {str(path).casefold() for path in known}
+    for root in roots.values():
+        _refuse_taken(root / "manifest.json", root, taken)
+        _add_documents(order, root, template, artifacts_dir, code_repo, taken)
+
+    def part(name: str) -> dict[str, Any]:
+        target = f"{layer_path}/{name}"
+        files, manifest_sha256 = _inventory(roots[name], known)
+        doc = {
+            "order_id": order.id,
+            "version_name": name,
+            "bucket": bucket,
+            "target_path": target,
+            "manifest_sha256": manifest_sha256,
+            "files": files,
+            "warnings": warnings,
+        }
+        (roots[name] / "manifest.json").write_text(
+            json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        return {
+            "order_rel_dir": f"{order_rel_dir}/{name}" if versions else order_rel_dir,
+            "bucket": bucket,
+            "target_path": target,
+            # Without a project the version is its own layer (offline demo only).
+            "layer_path": layer_path if relay_project else target,
+            "folder": name,
+            "file_count": len(files),
+            "files": files,
+            "manifest_sha256": manifest_sha256,
+        }
+
+    parts = [part(name) for name in names]
+    if not versions:
+        return {**parts[0], "warnings": warnings}
+    warnings += _same_content(parts, template)
+    return {
+        "order_rel_dir": order_rel_dir,
+        "bucket": bucket,
+        "target_path": layer_path,
+        "layer_path": layer_path,
+        "file_count": sum(p["file_count"] for p in parts),
+        "manifest_sha256": compute_manifest_sha256({p["folder"]: p["manifest_sha256"] for p in parts}),
+        "warnings": warnings,
+        "versions": parts,
+    }
+
+
+def _refuse_taken(path: Path, root: Path, taken: set[str]) -> None:
+    """The platform writes this file itself; the build output must not have brought one like it."""
+    if str(path.resolve()).casefold() in taken:
+        raise _PackagingError(
+            "ARTIFACT_LAYOUT_MISMATCH",
+            f"产物里的 {path.relative_to(root).as_posix()} 和平台要写的文件重名，请核对产物，或请管理员改 contents 规则后重试",
+            {"file": path.relative_to(root).as_posix()},
         )
 
+
+def _archives(order: Order, artifacts_dir: Path) -> list[tuple[dict[str, Any], Path]]:
+    """Every archive of the build with the record that names its pipeline and sub-version."""
+    build = order.plan.get("build", {})
+    found = []
+    for item in build.get("parts") or [build]:
+        name = Path(str(item.get("artifact_file", "")).strip()).name
+        if not name:
+            raise _PackagingError(
+                "MISSING_BUILD_ARTIFACT",
+                "缺少构建产物记录，请先完成构建步骤",
+                {"stage": Stage.PACKAGE.value},
+            )
+        if not (artifacts_dir / name).is_file():
+            raise _PackagingError(
+                "MISSING_BUILD_ARTIFACT",
+                "构建产物文件不存在，请重新下载或重试构建",
+                {"artifact_file": name},
+            )
+        found.append((item, artifacts_dir / name))
+    return found
+
+
+def _layer_path(project: str, batch: str, bucket: str, names: list[str]) -> str:
+    """RB4: project / batch / type layer. Project from the site, batch from the order, layer from the template.
+
+    Without a project the legacy 2-level path is kept (offline demo only).
+    """
+    if not project:
+        return bucket
+    checked = [("项目", project), ("批次", batch), *(("版本", name) for name in names)]
+    bad = dict.fromkeys(what for what, value in checked if not is_safe_segment(value))
+    if not batch or bad:
+        raise _PackagingError(
+            "INVALID_TARGET_PATH",
+            "发版单缺少批次，无法确定中转站目标路径（项目/批次/类型层/版本）"
+            if not batch
+            else f"中转站目标路径的{'、'.join(bad)}含非法字符",
+            {"stage": Stage.PACKAGE.value},
+        )
+    return f"{project}/{batch}/{bucket}"
+
+
+def _archive_label(template: PackageTemplate, build: dict[str, Any]) -> str:
+    assert template.shape is not None
+    return template.shape.pipeline(build["pipeline"]).name + (f" {build['letter']} " if build["letter"] else "")
+
+
+def _spread(
+    order: Order,
+    build: dict[str, Any],
+    archive: Path,
+    template: PackageTemplate,
+    versions: list[SubVersion],
+    roots: dict[str, Path],
+    scratch: Path,
+    known: dict[Path, tuple[int, str]],
+) -> list[dict[str, Any]]:
+    """Unpack one archive and give every file to the sub-versions that it belongs to.
+
+    Returns what the approver should know: files of sub-versions that this order leaves out.
+    """
+    try:
+        if template.shape is None or build["pipeline"] not in {p.id for p in template.shape.pipelines}:
+            raise ValueError
+        every = template.shape.names(order.version_name)
+    except ValueError:
+        raise _PackagingError(
+            "CONFIG_CHANGED",
+            "开单之后配置里的子版本或流水线改过，这张单的构建对不上了，请退回构建重新回填",
+            {"stage": Stage.PACKAGE.value},
+        ) from None
+    rules = [r for r in template.shape.contents if r.pipeline == build["pipeline"]]
+    mine = [v for v in versions if build["letter"] in ("", v.letter)]
+    others = [v for v in every if v not in mine]
+    try:
+        unpacked = safe_extract_zip(archive, scratch)
+        placed, left_out = place_files(sorted(unpacked), rules, order.version_name, mine, others)
+        if build["letter"] and left_out:
+            raise LayoutError(f"{build['letter']} 的压缩包里有 {'、'.join(sorted(left_out))} 的文件")
+        taken = {str(p).casefold() for p in known}
+        for rel, homes in placed.items():
+            for v, target in homes:
+                dest = _ensure_within(roots[v.name], roots[v.name] / target)
+                if str(dest).casefold() in taken:
+                    raise LayoutError(f"{v.name} 里有两个文件要放到同一个位置：{target}")
+                taken.add(str(dest).casefold())
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if len(homes) == 1:
+                    (scratch / rel).replace(dest)
+                else:
+                    shutil.copyfile(scratch / rel, dest)
+                known[dest] = unpacked[rel]
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return [
+        {"code": "NOT_SELECTED", "message": f"这张单没有勾选 {name}，产物里它的 {n} 个文件没有带上"}
+        for name, n in sorted(left_out.items())
+    ]
+
+
+def _add_documents(
+    order: Order,
+    root: Path,
+    template: PackageTemplate,
+    artifacts_dir: Path,
+    code_repo: CodeRepoClient | None,
+    taken: set[str],
+) -> None:
+    """The change manual of every module, and a marker for each one with SQL."""
     entries = order.plan.get("entries", [])
     odd = [str(e["module"]) for e in entries if not has_safe_names(e)]
     if odd:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="INVALID_MODULE_NAME",
-            reason_message=f"模块名或手册文件名含不支持的字符：{'、'.join(odd)}，请改正模块清单",
-            actor=actor,
-            evidence={"modules": odd},
+        raise _PackagingError(
+            "INVALID_MODULE_NAME",
+            f"模块名或手册文件名含不支持的字符：{'、'.join(odd)}，请改正模块清单",
+            {"modules": odd},
         )
+    doc_dir, sql_dir = root / template.doc_subdir, root / template.sql_subdir
     handed_over = order.plan.get("material_check", {}).get("manuals", {})
-    try:
-        for entry in entries:
-            module = str(entry["module"])
-            repo = str(entry["repo"])
-            manual_path = str(entry["manual_path"])
-            manual_name = f"{module}_{Path(manual_path).name}"
-            copy = artifacts_dir / Path(str(handed_over.get(module, {}).get("file", ""))).name
+    for entry in entries:
+        module = str(entry["module"])
+        repo = str(entry["repo"])
+        manual_path = str(entry["manual_path"])
+        manual_name = f"{module}_{Path(manual_path).name}"
+        _refuse_taken(doc_dir / manual_name, root, taken)
+        copy = artifacts_dir / Path(str(handed_over.get(module, {}).get("file", ""))).name
+        try:
             manual_text = code_repo.get_file_text(repo, manual_path) if code_repo is not None else None
-            if code_repo is None and copy.is_file():
-                shutil.copyfile(copy, doc_dir / manual_name)
-            elif manual_text is not None:
-                (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
-            else:
-                return store.fail_to_needs_action(
-                    order_id,
-                    reason_code="MANUAL_FETCH_FAILED",
-                    reason_message=(
-                        f"拉取模块 {module} 变更手册失败：{manual_path}"
-                        if code_repo is not None
-                        else f"模块 {module} 核对过的变更手册不在了，请中止后重新开单"
-                    ),
-                    actor=actor,
-                    evidence={"module": module, "manual_path": manual_path},
-                )
-            if bool(entry.get("sql_flag", False)):
-                # Record SQL manifest marker (read-only metadata; actual scripts stay in repo/zip).
-                marker = (
-                    f"-- module: {module}\n"
-                    f"-- repo: {repo}\n"
-                    f"-- commit: {entry['commit']}\n"
-                )
-                (sql_dir / f"{module}_sql_manifest.txt").write_text(marker, encoding="utf-8")
-    except CodeRepoError as exc:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="MANUAL_FETCH_FAILED",
-            reason_message=str(exc),
-            actor=actor,
-            evidence={"source": "code_repo"},
-        )
-
-    # Collect deterministic file inventory (excluding manifest.json itself from the relay file hash map).
-    known_hashes = {(app_dir / rel).resolve(): sh for rel, sh in extracted.items()}
-    files_spec: list[dict[str, Any]] = []
-    file_hashes: dict[str, str] = {}
-    for file_path in sorted(p for p in pkg_dir.rglob("*") if p.is_file()):
-        rel_posix = file_path.relative_to(pkg_dir).as_posix()
-        known = known_hashes.get(file_path.resolve())
-        if known is not None and known[0] == file_path.stat().st_size:
-            size, sha = known  # hashed while it was extracted
+        except CodeRepoError as exc:
+            raise _PackagingError("MANUAL_FETCH_FAILED", str(exc), {"source": "code_repo"}) from exc
+        if code_repo is None and copy.is_file():
+            shutil.copyfile(copy, doc_dir / manual_name)
+        elif manual_text is not None:
+            (doc_dir / manual_name).write_text(manual_text, encoding="utf-8")
         else:
-            size, sha = sha256_stream(file_path)
-        file_hashes[rel_posix] = sha
-        files_spec.append({"rel": rel_posix, "size": size, "sha256": sha})
+            raise _PackagingError(
+                "MANUAL_FETCH_FAILED",
+                f"拉取模块 {module} 变更手册失败：{manual_path}"
+                if code_repo is not None
+                else f"模块 {module} 核对过的变更手册不在了，请中止后重新开单",
+                {"module": module, "manual_path": manual_path},
+            )
+        if bool(entry.get("sql_flag", False)):
+            # Record SQL manifest marker (read-only metadata; actual scripts stay in repo/zip).
+            marker = f"-- module: {module}\n-- repo: {repo}\n-- commit: {entry['commit']}\n"
+            _refuse_taken(sql_dir / f"{module}_sql_manifest.txt", root, taken)
+            (sql_dir / f"{module}_sql_manifest.txt").write_text(marker, encoding="utf-8")
 
-    manifest_sha256 = compute_manifest_sha256(file_hashes)
-    manifest_doc = {
-        "order_id": order.id,
-        "version_name": order.version_name,
-        "bucket": bucket,
-        "target_path": target_path,
-        "manifest_sha256": manifest_sha256,
-        "files": files_spec,
-        "warnings": warnings,
-    }
-    (pkg_dir / "manifest.json").write_text(
-        json.dumps(manifest_doc, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
 
-    updated_plan = dict(order.plan)
-    updated_plan["package"] = {
-        "order_rel_dir": order_rel_dir,
-        "bucket": bucket,
-        "target_path": target_path,
-        "layer_path": layer_path,
-        "folder": order.version_name,
-        "file_count": len(files_spec),
-        "files": files_spec,
-        "manifest_sha256": manifest_sha256,
-        "warnings": warnings,
-    }
-    store.update_plan(order_id, plan=updated_plan, actor=actor)
-    return store.transition(
-        order_id,
-        Stage.INGEST,
-        actor=actor,
-        checkpoint="PACKAGE_READY",
-        evidence={
-            "bucket": bucket,
-            "target_path": target_path,
-            "file_count": len(files_spec),
-            "manifest_sha256": manifest_sha256,
-            "warnings": warnings,
-        },
-    )
+def _inventory(root: Path, known: dict[Path, tuple[int, str]]) -> tuple[list[dict[str, Any]], str]:
+    """Every file of one version with size and SHA-256 (manifest.json is not part of it yet)."""
+    files: list[dict[str, Any]] = []
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        hashed = known.get(path.resolve())
+        if hashed is None or hashed[0] != path.stat().st_size:  # else hashed while it was extracted
+            hashed = sha256_stream(path)
+        files.append({"rel": path.relative_to(root).as_posix(), "size": hashed[0], "sha256": hashed[1]})
+    return files, compute_manifest_sha256({f["rel"]: f["sha256"] for f in files})
+
+
+def _same_content(parts: list[dict[str, Any]], template: PackageTemplate) -> list[dict[str, Any]]:
+    """Two sub-versions with the same application files: most likely one archive was given twice."""
+    seen: dict[str, str] = {}
+    warnings = []
+    for p in parts:
+        app = {f["rel"]: f["sha256"] for f in p["files"] if f["rel"].startswith(f"{template.app_subdir}/")}
+        twin = seen.setdefault(compute_manifest_sha256(app), p["folder"])
+        if app and twin != p["folder"]:
+            warnings.append(
+                {
+                    "code": "SAME_CONTENT",
+                    "message": f"{p['folder']} 和 {twin} 的应用文件完全一样，请确认没有传错产物",
+                }
+            )
+    return warnings
