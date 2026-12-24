@@ -100,7 +100,9 @@ def check_flow(text: str) -> dict[str, Any]:
         raise ValueError("流程文件格式不对")
     if flow.get("level") != "readonly":
         raise ValueError("助手只能运行只读流程")
-    if not all(_proof_ok(s.get("loaded_by")) for s in steps):
+    if not all(_proof_ok(s.get("loaded_by")) for s in steps) or any(
+        "shows" in s and s["action"] != "read_table" for s in steps
+    ):
         raise ValueError("流程文件格式不对")
     # Only what leads the way counts, not the description or the proof that the data arrived.
     done = [[s.get("url"), s.get("value"), *_named(s.get("target"))] for s in steps]
@@ -117,11 +119,10 @@ def check_flow(text: str) -> dict[str, Any]:
 
 
 def _names_version(shows: Any) -> bool:
-    return (
-        isinstance(shows, dict)
-        and str(shows.get("input", "")).startswith("version")
-        and bool(shows.get("column") or (shows.get("at") and shows.get("text")))
-    )
+    if not isinstance(shows, dict) or not str(shows.get("input", "")).startswith("version"):
+        return False
+    named = f"{{input.{shows['input']}}}" in str(shows.get("text", ""))
+    return bool(shows.get("column") or (shows.get("at") and named))
 
 
 def checks(flow: dict[str, Any]) -> list[str]:
