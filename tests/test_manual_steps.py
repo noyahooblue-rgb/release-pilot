@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import io
 import threading
 import time
@@ -85,12 +86,16 @@ class Site:
         return oid
 
     def wait(self, oid: str, step: str, reason: str) -> None:
-        for _ in range(400):
+        # Generous: writing the packages can stall for seconds on a busy Windows machine.
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
             o = self.services.orders.get_order(oid)
             if (o.failed_stage or o.stage.value, o.reason_code) == (step, reason):
                 return
             time.sleep(0.01)
-        raise AssertionError(f"{o.stage} {o.failed_stage} {o.reason_code} {o.reason_message}")
+        faulthandler.dump_traceback(all_threads=True)  # tells a slow step from one that never ran
+        idle = self.services.executor.is_idle()
+        raise AssertionError(f"{o.stage} {o.failed_stage} {o.reason_code} {o.reason_message} idle={idle}")
 
     def fill(self, client: TestClient, oid: str, step: str, **data: Any) -> httpx.Response:
         return client.post(f"/api/orders/{oid}/manual-result", json={"step": step, "data": data})
