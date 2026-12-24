@@ -29,9 +29,12 @@ from pilot.web.helper_routes import AGENT_PREFIX
 #: The website itself usually ends a session earlier; this is only the upper limit.
 SIGN_IN_SECONDS = 72 * 3600.0
 IDLE_SECONDS = 2.0
-EDGE = r"Microsoft\Edge\Application\msedge.exe"
-EDGE_POLICY = r"SOFTWARE\Policies\Microsoft\Edge"
-#: Values of company policies under which no program may drive Edge.
+#: Name, program and company policies of the browsers that the helper can use, the best first.
+BROWSERS = (
+    ("Chrome", "Google/Chrome/Application/chrome.exe", r"SOFTWARE\Policies\Google\Chrome"),
+    ("Edge", "Microsoft/Edge/Application/msedge.exe", r"SOFTWARE\Policies\Microsoft\Edge"),
+)
+#: Values of these policies under which no program may drive the browser.
 FORBIDDING = {"RemoteDebuggingAllowed": 0, "DeveloperToolsAvailability": 2}
 DOING = {SIGN_IN: "登录网站", RECORD: "录制", CHECK: "核对录制", QUERY: "查询"}
 REASONS = {
@@ -274,17 +277,17 @@ def parse_code(text: str) -> tuple[str, str]:
     return address, code
 
 
-def find_edge() -> str | None:
-    for name in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+def installed(program: str) -> str | None:
+    for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
         if base := os.environ.get(name):
-            path = Path(base) / EDGE
+            path = Path(base) / program
             if path.is_file():
                 return str(path)
     return None
 
 
-def forbidden_by() -> list[str]:
-    """Company policies of this computer that keep programs from driving Edge."""
+def forbidden_by(policy: str) -> list[str]:
+    """Company policies of this computer that keep programs from driving a browser."""
     if sys.platform != "win32":
         return []
     import winreg
@@ -293,12 +296,22 @@ def forbidden_by() -> list[str]:
     for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         for name, value in FORBIDDING.items():
             try:
-                with winreg.OpenKey(root, EDGE_POLICY) as key:
+                with winreg.OpenKey(root, policy) as key:
                     if winreg.QueryValueEx(key, name)[0] == value:
                         found.append(name)
             except OSError:
                 continue
     return sorted(set(found))
+
+
+def choose_browser() -> tuple[str, str, list[str]] | None:
+    """Name, program and forbidding policies of the browser to use: the first that is allowed."""
+    found = [
+        (name, path, forbidden_by(policy))
+        for name, program, policy in BROWSERS
+        if (path := installed(program)) is not None
+    ]
+    return min(found, key=lambda browser: bool(browser[2]), default=None)
 
 
 def main() -> int:
@@ -310,18 +323,19 @@ def main() -> int:
     if lock is None:
         print("助手已经在另一个窗口里运行，这个窗口可以关掉。")
         return 1
-    if policies := forbidden_by():
-        print(
-            f"这台电脑的 Edge 策略（{'、'.join(policies)}）不允许程序操作浏览器，助手很可能用不了。"
-        )
-        print("请照常手工填写，不要自己改策略。")
-    browser = "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"
-    if browser not in os.environ:
-        edge = find_edge()
-        if edge is None:
-            print("这台电脑上没有找到 Edge 浏览器，助手不能用，请照常手工填写。")
+    program = "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"
+    if program not in os.environ:
+        browser = choose_browser()
+        if browser is None:
+            print("这台电脑上没有找到 Chrome 或 Edge 浏览器，助手不能用，请照常手工填写。")
             return 1
-        os.environ[browser] = edge
+        name, os.environ[program], policies = browser
+        print(f"助手会用 {name} 打开网页，和你平时开着的窗口互不影响。")
+        if policies:
+            print(
+                f"这台电脑的 {name} 策略（{'、'.join(policies)}）不允许程序操作浏览器，助手很可能用不了。"
+            )
+            print("请照常手工填写，不要自己改策略。")
     kept = EncryptedStorageStateVault(state / "connection.bin", ttl_seconds=-1)
     saved = kept.load()
     while True:

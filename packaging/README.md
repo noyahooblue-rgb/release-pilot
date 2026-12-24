@@ -20,7 +20,7 @@ python packaging\build_bundle.py
 python packaging\build_bundle.py --helper ..\web-pilot
 ```
 
-装进去的 web-pilot 是 `build_bundle.py` 里 `WEB_PILOT` 写定的提交，不看那个目录当前检出了什么；换新版要改这个值。助手自己多用的依赖在 `requirements-helper-windows.txt`。它解压就能用，不装服务，也不要管理员权限；浏览器用电脑自带的 Edge。
+装进去的 web-pilot 是 `build_bundle.py` 里 `WEB_PILOT` 写定的提交，不看那个目录当前检出了什么；换新版要改这个值。助手自己多用的依赖在 `requirements-helper-windows.txt`。它解压就能用，不装服务，也不要管理员权限；浏览器用电脑上装好的 Chrome，没有就用 Edge。
 
 ## 装好以后的目录
 

@@ -13,8 +13,9 @@ import yaml
 from fastapi.testclient import TestClient
 from test_manual_steps import ENTRIES, FEATURE, Site
 
+from pilot import helper_client
 from pilot.core.helper import digest, order_inputs, seal
-from pilot.helper_client import Helper, HelperError, only_one, parse_code
+from pilot.helper_client import Helper, HelperError, choose_browser, only_one, parse_code
 
 AGENT = "/api/helper/agent/"
 HEADERS = ["模块名", "仓库", "提交"]
@@ -564,3 +565,36 @@ def test_the_connection_code() -> None:
             parse_code(text)
     page = (Path(__file__).parents[1] / "pilot/web/static/helper.js").read_text(encoding="utf-8")
     assert re.search(r'origin \+ "#" \+ code', page)
+
+
+@pytest.mark.parametrize(
+    ("there", "forbidden", "chosen"),
+    [
+        (("Chrome", "Edge"), (), "Chrome"),
+        (("Edge",), (), "Edge"),
+        (("Chrome", "Edge"), ("Chrome",), "Edge"),
+        (("Chrome", "Edge"), ("Chrome", "Edge"), "Chrome"),
+        ((), (), None),
+    ],
+)
+def test_the_browser_that_the_company_uses_comes_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    there: tuple[str, ...],
+    forbidden: tuple[str, ...],
+    chosen: str | None,
+) -> None:
+    for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path))
+    for name, program, _ in helper_client.BROWSERS:
+        if name in there:
+            (tmp_path / program).parent.mkdir(parents=True)
+            (tmp_path / program).touch()
+    monkeypatch.setattr(
+        helper_client,
+        "forbidden_by",
+        lambda policy: [n for n in forbidden if policy.endswith(n)],
+    )
+    found = choose_browser()
+    assert (found and found[0]) == chosen
+    assert found is None or found[2] == [n for n in forbidden if n == chosen]
