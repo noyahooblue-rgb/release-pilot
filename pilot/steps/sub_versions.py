@@ -157,7 +157,8 @@ def place_files(
 
     The most specific directory decides, never two of them. A file without a place, or a version
     without a file of its own, stops the release: guessing here would put one sub-version's files
-    into another. ``unselected`` are the sub-versions of this site that this order does not release.
+    into another. ``unselected`` are the sub-versions of this site that this order does not release; one
+    counted with 0 files should have had some, and they may be among those that several versions share.
     """
     wanted = {v.name for v in versions}
     #: Directory in the archive -> (sub-version, directory in its package, whether it is only its own).
@@ -170,6 +171,7 @@ def place_files(
     placed: dict[str, list[tuple[SubVersion, str]]] = {}
     left_out: dict[str, int] = {}
     served: set[str] = set()
+    shared = False
     lost = []
     for rel in rels:
         parts = rel.split("/")
@@ -187,6 +189,7 @@ def place_files(
             continue
         placed[rel] = [(v, f"{target}/{rest}" if target else rest) for v, target, _ in mine]
         served |= {v.name for v, _, own in mine if own}
+        shared = shared or not all(own for _, _, own in mine)
     if lost:
         raise LayoutError(f"有 {len(lost)} 个文件没有归到任何子版本，例如 {'、'.join(sorted(lost)[:3])}")
     if not any("{version}" in r.source or "{letter}" in r.source for r in rules):
@@ -194,4 +197,9 @@ def place_files(
     empty = [v.name for v in versions if v.name not in served]
     if empty:
         raise LayoutError(f"{'、'.join(empty)} 没有拿到自己的文件")
+    if shared:
+        own_dirs = {v.name for homes_ in dirs.values() for v, _, own in homes_ if own}
+        for v in unselected or []:
+            if v.name in own_dirs:
+                left_out.setdefault(v.name, 0)
     return placed, left_out

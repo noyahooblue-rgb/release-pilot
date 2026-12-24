@@ -320,6 +320,10 @@ def test_the_most_specific_directory_decides() -> None:
     # What everybody gets is not a file of its own, even when there is only one sub-version.
     with pytest.raises(LayoutError, match="V1Y"):
         place_files(["x/a", "M/a"], list(shape.contents), "V1", [y], [m])
+    # M's directory is spelled differently: its files went to Y like the common ones, so say it (0 found).
+    placed, left_out = place_files(["Y/a", "m/a"], list(shape.contents), "V1", [y], [m])
+    assert placed["m/a"] == [(y, "all/m/a")] and left_out == {"V1M": 0}
+    assert place_files(["Y/a"], list(shape.contents), "V1", [y], [m])[1] == {}
 
 
 def test_a_sub_version_that_was_not_chosen_stays_out_and_the_approver_is_told(release: Release) -> None:
