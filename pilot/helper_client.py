@@ -150,7 +150,7 @@ def why_not(done: Any, confirmed: Sequence[str]) -> str:
     if changed:
         return (
             f"{text}。拦下了网页发出的请求：{_some(_shown(changed))}，它和录制时确认过的不一样。"
-            "请重新录制；这一次先手工填写"
+            "先重新登录再查；还是这样就重新录制，这一次手工填写"
         )
     return text + (f"。另外拦下了录制时没有确认过的请求：{_some(_shown(held))}" if held else "")
 
