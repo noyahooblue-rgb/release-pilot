@@ -117,7 +117,7 @@ def test_recorded_once_and_then_looked_up(tmp_path: Path, path: str) -> None:
         assert ("/ask" if path else "/list") in text
         page = desk.boss.get("/helper").text
         assert "判断不了表格有没有更新完" not in page
-        assert ("内容 op = list" in page) is bool(path)
+        assert ("&#34;op&#34;: &#34;list&#34;" in page) is bool(path)
         assert result["writes"] == []
         body = {"job_id": checked["id"], "recorded_by": "opener", "sha256": seal(text, columns)}
         assert desk.boss.post("/api/helper/adopt", json=body).status_code == 200

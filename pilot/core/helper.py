@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 from collections.abc import Callable
@@ -96,6 +97,7 @@ def check_flow(text: str) -> dict[str, Any]:
         or not all(isinstance(s, dict) and s.get("intent") and s.get("action") for s in steps)
         or not isinstance(flow.get("sites", []), list)
         or not isinstance(flow.get("inputs", {}), dict)
+        or not _plain(flow)
     ):
         raise ValueError("流程文件格式不对")
     if flow.get("level") != "readonly":
@@ -155,12 +157,20 @@ def _proof_ok(proof: Any) -> bool:
 
 #: What a value that may differ is called; web-pilot writes the marks and compares all the rest.
 _MARKS = {
-    "{page}": "页码",
-    "{time}": "时间",
-    "{number}": "每次不同的数字",
-    "{uuid}": "每次不同的编号",
-    "{any}": "不核对，录制时像密钥或编号",
+    "page": "页码",
+    "time": "时间",
+    "number": "每次不同的数字",
+    "uuid": "每次不同的编号",
+    "any": "不核对，录制时像密钥或编号",
 }
+
+
+def _plain(value: Any) -> bool:
+    """Only what JSON can say: no dates, sets, bytes or loops, which YAML allows."""
+    try:
+        return bool(json.loads(json.dumps(value)) == value)
+    except (TypeError, ValueError, RecursionError):
+        return False
 
 
 def _post_ok(post: Any) -> bool:
@@ -180,34 +190,31 @@ def _post_ok(post: Any) -> bool:
     )
 
 
-def posts(flow: dict[str, Any]) -> list[dict[str, Any]]:
+def _exactly(value: Any) -> str:
+    """As JSON, so that 7 and "7" differ, with every character that nobody would see spelled out."""
+    text = "".join(
+        c if c in " \n" or c.isprintable() else f"\\u{ord(c):04x}"
+        for c in json.dumps(value, ensure_ascii=False, indent=2)
+    )
+    # A mark is a whole value: in quotes that are not a part of a longer text, and no name.
+    mark = rf'(?<!\\)"\{{({"|".join(_MARKS)})(?::int)?\}}"(?!:)'
+    return re.sub(mark, lambda m: f"〔{_MARKS[m.group(1)]}〕", text)
+
+
+def posts(flow: dict[str, Any]) -> list[str]:
     """The POST requests that the helper lets out, whole, for an administrator to judge."""
-
-    def text(value: Any) -> str:
-        if isinstance(value, str):
-            mark = _MARKS.get(value.replace(":int}", "}"))
-            return f"（{mark}）" if mark else value or "（空）"
-        return json.dumps(value, ensure_ascii=False)
-
-    def fields(name: str, value: Any) -> list[str]:
-        if isinstance(value, dict) and value:
-            return [line for k, v in value.items() for line in fields(f"{name}.{k}".strip("."), v)]
-        if isinstance(value, list) and value:
-            return [line for v in value for line in fields(name, v)]
-        return [f"内容 {name} = {text(value)}"]
-
-    return [
-        {
-            "url": post["url"],
-            "lines": [
-                *(f"网址参数 {k} = {text(v)}" for k, v in post.get("query", [])),
-                *(f"请求头 {k} = {text(v)}" for k, v in post.get("headers", [])),
-                *(f"内容 {k} = {text(v)}" for k, v in post.get("form", [])),
-                *(fields("", post["json"]) if "json" in post else []),
-            ],
-        }
-        for post in flow.get("query_posts", [])
-    ]
+    shown = []
+    for post in flow.get("query_posts", []):
+        lines = [
+            f"POST {_exactly(post['url'])[1:-1]}",
+            f"内容类型：{_exactly(post['content_type'])}",
+        ]
+        for key, name in (("query", "网址参数"), ("headers", "请求头"), ("form", "内容")):
+            lines += [f"{name} {_exactly(k)} = {_exactly(v)}" for k, v in post.get(key, [])]
+        if "json" in post:
+            lines.append(f"内容：\n{_exactly(post['json'])}")
+        shown.append("\n".join(lines))
+    return shown
 
 
 def _named(target: Any) -> list[Any]:
