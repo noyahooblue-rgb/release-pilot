@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
-from pilot.precheck.inputs import Layout, PrecheckError, Ticket
+from pilot.precheck.inputs import CONFIG_KIND, SQL_KIND, Layout, PrecheckError, Ticket
 from pilot.precheck.repo import Clone, Commit
 
 
@@ -89,6 +89,17 @@ def _why_no_ticket(commit: Commit, tickets: dict[str, Ticket]) -> str:
     return "提交信息开头没有这次汇总单里的备单号"
 
 
+def _why_not_taken(commit: Commit, tickets: dict[str, Ticket], kind: str) -> str:
+    """Why the build does not pick a SQL or configuration file of this commit."""
+    number = ticket_at_start(commit.message, tickets)
+    return f"{number} 不是{kind}备单" if number else _why_no_ticket(commit, tickets)
+
+
+def _same_file(path: str, named: str) -> bool:
+    """The summary may name the file with less of its path than the repository does."""
+    return path == named or path.endswith(f"/{named}")
+
+
 def _line(commit: Commit) -> str:
     return f"{commit.sha[:10]} {commit.author} {commit.date} {commit.title}"
 
@@ -152,6 +163,8 @@ def run_check(
 
     by_ticket: dict[str, list[Commit]] = {}
     loose_files: dict[str, list[Commit]] = {}
+    taken: dict[str, set[str]] = {}
+    untyped: dict[tuple[str, str], list[Commit]] = {}
     not_built: dict[str, list[Commit]] = {}
     extra: dict[tuple[str, str], list[Commit]] = {}
     wrong_module: dict[tuple[str, str], list[Commit]] = {}
@@ -171,8 +184,14 @@ def run_check(
             if _matches(path, layout.ignore):
                 continue
             if _matches(path, (*layout.sql, *layout.config)):
-                # A file that is gone by now cannot be missing from the release.
-                if not number and path in files:
+                kind = SQL_KIND if _matches(path, layout.sql) else CONFIG_KIND
+                if number and tickets[number].is_kind(kind):
+                    taken.setdefault(number, set()).add(path)
+                elif path not in files:
+                    pass  # a file that is gone by now cannot be missing from the release
+                elif number and not tickets[number].kinds:
+                    add(untyped, (number, path), commit)
+                else:
                     add(loose_files, path, commit)
                 continue
             module = modules.of(path)
@@ -191,6 +210,16 @@ def run_check(
     def lines(found: list[Commit]) -> tuple[str, ...]:
         return tuple(_line(c) for c in found)
 
+    files_named = any(t.files for t in tickets.values())
+    if not files_named and any(t.is_kind(SQL_KIND) or t.is_kind(CONFIG_KIND) for t in tickets.values()):
+        result.unknown.append(
+            Finding("没有按文件核对", "汇总单里没有认出写文件的那一列，或者整列是空的。列名要带“文件”或“路径”")
+        )
+    for (number, path), found in sorted(untyped.items()):
+        result.unknown.append(
+            Finding("不知道文件会不会进包", f"{path}：汇总单里没有写备单 {number} 的类型", lines(found))
+        )
+
     for number, ticket in sorted(tickets.items()):
         if number not in by_ticket:
             hint = _mentions("\n".join(c.message for c in commits), [number])
@@ -203,23 +232,37 @@ def run_check(
             continue
         touched = {f for c in by_ticket[number] for f in c.files}
         for path in sorted(ticket.files):
-            # The summary may name the file with less of its path than the repository does.
-            if not any(f == path or f.endswith(f"/{path}") for f in touched):
+            if not any(_same_file(f, path) for f in touched):
                 result.missing.append(
                     Finding(f"备单 {number} 登记的文件没有找到", f"{path}：这个备单号的提交里没有改过它")
                 )
-            elif not any(f == path or f.endswith(f"/{path}") for f in files):
+            elif not any(_same_file(f, path) for f in files):
                 result.missing.append(Finding(f"备单 {number} 登记的文件已经被删掉", path))
+        mine = taken.get(number, set())
+        for kind, patterns in ((SQL_KIND, layout.sql), (CONFIG_KIND, layout.config)):
+            if patterns and ticket.is_kind(kind) and not any(_matches(f, patterns) for f in mine):
+                result.unknown.append(
+                    Finding(f"{kind}备单 {number} 的提交里没有{kind}的文件", "请核对是不是用错了备单号")
+                )
+        if files_named:
+            extra_files = sorted(f for f in mine & files if not any(_same_file(f, p) for p in ticket.files))
+            if extra_files:
+                result.unknown.append(
+                    Finding(f"备单 {number} 提交了没有登记的文件", "、".join(extra_files))
+                )
     for path, found in sorted(loose_files.items()):
         kind = "SQL" if _matches(path, layout.sql) else "配置文件"
-        # Once more under a ticket is enough: the build then takes the whole file.
-        if any(path in c.files for cs in by_ticket.values() for c in cs):
+        why = _why_not_taken(found[0], tickets, SQL_KIND if kind == "SQL" else CONFIG_KIND)
+        # Once more under a ticket of its kind is enough: the build then takes the whole file.
+        if any(path in paths for paths in taken.values()):
             result.unknown.append(
-                Finding(f"{kind} 有一部分提交没写备单号", f"{path}：请核对出来的内容是不是最新的", lines(found))
+                Finding(
+                    f"{kind} 有一部分提交没用对备单号", f"{path}：{why}。请核对出来的内容是不是最新的", lines(found)
+                )
             )
         else:
             result.missing.append(
-                Finding(f"{kind} 不会进包", f"{path}：{_why_no_ticket(found[0], tickets)}", lines(found))
+                Finding(f"{kind} 不会进包", f"{path}：{why}", lines(found))
             )
     for module, found in sorted(not_built.items()):
         needed = "、".join(sorted(modules.carriers[module]))
