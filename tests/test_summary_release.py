@@ -387,6 +387,27 @@ def test_an_interrupted_second_round_goes_on_where_it_stopped(release: SummaryRe
     assert len(relay.stored) == 3
 
 
+def test_old_content_that_was_sealed_and_opened_again_is_still_refused(release: SummaryRelease) -> None:
+    oid = release.to_uploaded()
+    relay = release.relay
+    assert release.site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code == 200
+    relay.sealed |= set(relay.stored)  # by somebody else, for the whole layer
+    again = release.builds(oid)
+    again["source"]["build_id"], again["script"]["build_id"] = "91", "92"
+    release.site.upload(release.site.filler, oid, "new.zip", zipped({k: v + b"2" for k, v in SOURCE.items()}))
+    again["source"]["files"] = {"": "new.zip"}
+    release.fill(oid, "BUILD", builds=again)
+    for _ in range(400):
+        stopped = release.store.get_order(oid)
+        if stopped.failed_stage == "INGEST":
+            break
+        time.sleep(0.01)
+    assert stopped.reason_code != "HUMAN_TASK"
+    relay.sealed.clear()
+    release.retry(oid)
+    release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
+
+
 def test_another_order_still_being_checked_is_not_sealed_along(release: SummaryRelease) -> None:
     first = release.to_uploaded()
     second = release.to_uploaded("DEMO-ABC-APP_V01.2_B44")

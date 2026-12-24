@@ -82,13 +82,19 @@ def _checked(relay: VersionRelayClient, part: dict[str, Any], reason_code: str) 
     return folder
 
 
-def _is_unsealed(relay: VersionRelayClient, path: str) -> bool:
-    """The relay has this version, and it can still be changed."""
+def _folder(relay: VersionRelayClient, path: str) -> dict[str, Any] | None:
+    """What the relay has under this name, or None."""
     try:
         folder = relay.get_version_status(path).get("folder")
     except RelayNotFoundError:
-        return False
-    return isinstance(folder, dict) and not folder.get("digest")
+        return None
+    return folder if isinstance(folder, dict) else None
+
+
+def _is_unsealed(relay: VersionRelayClient, path: str) -> bool:
+    """The relay has this version, and it can still be changed."""
+    folder = _folder(relay, path)
+    return folder is not None and not folder.get("digest")
 
 
 def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) -> None:
@@ -183,10 +189,11 @@ def run_ingest_and_seal(
             client_ref = ""
         if order.plan.get("relay_leftover"):
             _refuse_leftovers(relay_client, parts)
-            # From here on, what is there under these names is what this round sends.
+            # A name that is free now only gets what this round sends. A sealed one stays marked:
+            # an administrator may open it again, with the old files still in it.
             plan = dict(store.get_order(order_id).plan)
-            mine = {part["target_path"] for part in parts}
-            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p not in mine]
+            free = {p["target_path"] for p in parts if _folder(relay_client, p["target_path"]) is None}
+            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p not in free]
             store.update_plan(order_id, plan=plan, actor=actor)
 
         with relay_client.ingest_slot():
