@@ -39,8 +39,11 @@ SERVICE = "release-pilot-service"
 #: Double-clicked files. Contents stay ASCII because cmd reads them in the machine's own code page.
 ELEVATE = (
     "@echo off\r\n"
-    "net session >nul 2>&1 || (powershell -NoProfile -Command "
-    "\"Start-Process -FilePath '%~f0' -Verb RunAs\" & exit /b)\r\n"
+    "fltmc >nul 2>&1 && goto ready\r\n"
+    'if "%1"=="elevated" goto ready\r\n'
+    "powershell -NoProfile -Command \"Start-Process -FilePath '%~f0' -ArgumentList elevated -Verb RunAs\"\r\n"
+    "exit /b\r\n"
+    ":ready\r\n"
     'cd /d "%~dp0"\r\n'
 )
 IN_BUNDLE = ELEVATE + "python\\python.exe -I tools\\field_setup.py {command}\r\npause\r\n"

@@ -257,8 +257,10 @@ def install(root: Path, *, name: str, port: int, lan: bool) -> None:
     require_admin()
     print("[1/5] 核对安装包……")
     version = verify(HERE)
-    if root.exists() and any(root.iterdir()):
-        raise SetupError(f"{root} 不是空目录。升级请用“升级.bat”；重新安装请换一个目录")
+    if root.exists():
+        if any(root.iterdir()):
+            raise SetupError(f"{root} 不是空目录。升级请用“升级.bat”；重新安装请换一个目录")
+        root.rmdir()  # made anew below, so that rights somebody gave to the old one are gone
     if service_directory(name) is not None:
         raise SetupError(f"这台机器上已有名为 {name} 的服务，没有动它。要装第二套请换一个服务名")
     if port_open(port):
@@ -302,6 +304,15 @@ def _install(root: Path, version: str, *, name: str, port: int, lan: bool) -> No
 
     print("[3/5] 注册并启动服务……")
     service(root, "install")
+    # Its own account, which exists only for this service, instead of the all-powerful LocalSystem.
+    account = rf"NT SERVICE\{name}"
+    if run("sc.exe", "config", name, "obj=", account) != 0:
+        raise SetupError("没能给服务换成专用账户")
+    grants = [(root, "RX"), (root / "data", "M"), (root / "logs", "M")]
+    if any(
+        run("icacls", path, "/grant", f"{account}:(OI)(CI){right}") != 0 for path, right in grants
+    ):
+        raise SetupError("没能给服务账户授权")
     start(root, port)
 
     print("[4/5] 设置账号。默认双人放行：开单的人不能自己放行，所以要两个账号。")
@@ -321,26 +332,35 @@ def _install(root: Path, version: str, *, name: str, port: int, lan: bool) -> No
     print(f"下一步：运行 {root} 里的“改配置.bat”，填上中转站的项目目录名。")
 
 
+def start_again(root: Path, port: int, why: object) -> None:
+    """Bring the former state back up; say plainly when even that does not work."""
+    try:
+        start(root, port)
+    except SetupError as exc:
+        raise SetupError(
+            f"{why}\n换回之后也没有启动成功，发版平台现在是停着的：{exc}\n"
+            "急着发版就先照导出的手工步骤做，并把 logs 目录里的日志发给 Claude"
+        ) from exc
+
+
 def switch(root: Path, version: str) -> None:
-    """Move the running service to another version; go back by itself when the new one will not start."""
+    """Move the running service to another version; whatever goes wrong, the old one runs again."""
     name, lan = installed(root)
     if not own_service(root, name):
         raise SetupError(f"服务 {name} 没有注册，不能切换版本")
     port = check_port(root)
     old = read(root / "current.txt")
     stop(root)
-    print(f"已备份到 {backup(root)}")
-    use_version(root, version, name=name, lan=lan)
     try:
+        print(f"已备份到 {backup(root)}")
+        use_version(root, version, name=name, lan=lan)
         start(root, port)
-    except SetupError:
-        print("新版本没有启动成功，正在换回原来的版本……")
+    except Exception as exc:
+        print("没有换成，正在换回原来的版本……")
         run(root / f"{SERVICE}.exe", "stopwait")
         use_version(root, old, name=name, lan=lan)
-        start(root, port)
-        raise SetupError(
-            f"已换回 {old}，发版平台仍可使用。请把 {root / 'logs'} 里的日志发给 Claude"
-        ) from None
+        start_again(root, port, exc)
+        raise SetupError(f"{exc}\n已换回 {old}，发版平台仍可使用") from exc
     write(root / "previous.txt", old)
     print(f"已从 {old} 换到 {version}，页面能打开。")
 
@@ -367,15 +387,41 @@ def rollback(root: Path) -> None:
 def configure(root: Path) -> None:
     require_admin()
     name, _ = installed(root)
-    for filename in ("pilot.yaml", "package-template.yaml"):
-        print(f"正在用记事本打开 {filename}，改完保存并关掉记事本……")
-        run("notepad.exe", root / "site" / filename)
+    files = [root / "site" / filename for filename in ("pilot.yaml", "package-template.yaml")]
+    before = {path: path.read_bytes() for path in files}
+    old_port = check_port(root) if healthy_config(root) else None
+    for path in files:
+        run("notepad.exe", path)
+        # Some versions of Notepad return at once, so closing the window is not a reliable sign.
+        input(f"在记事本里改 {path.name}，保存后回到这里按回车……")
     port = check_port(root)
     if not own_service(root, name):
         raise SetupError(f"配置没有问题，但服务 {name} 没有注册")
+    if port != old_port and port_open(port):
+        raise SetupError(f"端口 {port} 已被别的程序占用，请换一个再运行一次。现在的服务没有动")
     run(root / f"{SERVICE}.exe", "stopwait")
-    start(root, port)
+    try:
+        start(root, port)
+    except SetupError as exc:
+        if old_port is None:
+            raise
+        for path, content in before.items():
+            path.with_name(path.name + ".failed").write_bytes(path.read_bytes())
+            path.write_bytes(content)
+        run(root / f"{SERVICE}.exe", "stopwait")
+        start_again(root, old_port, exc)
+        raise SetupError(
+            f"{exc}\n已换回改之前的配置，你改的内容存在 site 目录的 .failed 文件里"
+        ) from exc
     print(f"配置已生效：http://127.0.0.1:{port}")
+
+
+def healthy_config(root: Path) -> bool:
+    try:
+        check_port(root)
+    except SetupError:
+        return False
+    return True
 
 
 def password(root: Path) -> None:
@@ -447,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
             install(root, name=name, port=port, lan=lan == "yes")
         else:
             commands[args.command](root)
-    except (SetupError, OSError, ValueError) as exc:
+    except (SetupError, OSError, ValueError, sqlite3.Error) as exc:
         print(f"\n没有完成：{exc}", file=sys.stderr)
         return 1
     except (KeyboardInterrupt, EOFError):

@@ -8,6 +8,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -18,8 +19,10 @@ from pilot.adapters.asset_platform import RawOrderEntry, ScrapedOrder
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayError
 from pilot.core.config import PilotConfig
 from pilot.core.effects import TRIGGER_BUILD
+from pilot.core.executor import StepExecutor
 from pilot.core.human_steps import MANUAL_STEPS, HumanTask, load_human_tasks, load_manual_steps
 from pilot.core.state_machine import Stage
+from pilot.steps.collect_plan import run_collect_plan
 from pilot.steps.manual_results import (
     entries_text,
     parse_entries,
@@ -680,3 +683,74 @@ def test_going_back_gives_the_relay_a_new_attempt(tmp_path: Path) -> None:
     oid = _ready_to_approve(site)
     site.services.orders.send_back(oid, "INGEST", actor="x")
     assert site.services.orders.get_order(oid).plan["relay_attempt_no"] == 2
+
+
+def test_a_known_build_is_taken_again_only_for_the_same_list(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+
+    def build_again(entries: str) -> httpx.Response:
+        site.services.orders.send_back(oid, "COLLECT_PLAN", actor="x")
+        assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=entries).status_code == 200
+        site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+        site.wait(oid, "BUILD", "MANUAL_STEP")
+        assert site.upload(site.filler, oid, "out.zip", a_zip()).status_code == 201
+        return site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+
+    again = build_again(ENTRIES)
+    assert again.status_code == 200, again.text
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    refused = build_again(ENTRIES.replace("1" * 40, "3" * 40))
+    assert refused.status_code == 400 and "旧清单" in refused.json()["detail"]
+
+
+def test_an_order_moved_on_while_its_worker_is_leaving_still_runs() -> None:
+    ran, leaving, moved = list[str](), threading.Event(), threading.Event()
+
+    class Store:
+        now = ("waiting", Stage.NEEDS_ACTION)
+
+        def try_lease(self, *_: Any, **__: Any) -> bool:
+            return True
+
+        def get_order(self, _oid: str) -> SimpleNamespace:
+            return SimpleNamespace(id="a", checkpoint=self.now[0], stage=self.now[1])
+
+        def release_lease(self, *_: Any, **__: Any) -> None:
+            leaving.set()
+            moved.wait(5)
+
+    class Runner:
+        def run(self, order: Any, actor: str) -> Any:
+            ran.append(actor)
+            store.now = ("done", Stage.NEEDS_ACTION)
+            return store.get_order("a")
+
+    store = Store()
+    executor = StepExecutor(store, Runner())  # type: ignore[arg-type]
+    first = executor.submit("a")
+    assert first is not None and leaving.wait(5)
+    store.now = ("retried", Stage.BUILD)
+    assert executor.submit("a", actor="person") is None
+    moved.set()
+    first.result(5)
+    assert ran == ["person"] and executor.is_idle()
+    executor.shutdown()
+
+
+def test_collecting_by_program_keeps_what_going_back_left_behind(tmp_path: Path) -> None:
+    class Platform:
+        def collect_orders(self, **_: Any) -> list[ScrapedOrder]:
+            row = RawOrderEntry("DEMO-1", FEATURE, "demo-new", "r", "b", "1234567", "docs/a.md", False)
+            return [ScrapedOrder("DEMO-1", FEATURE, [row])]
+
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    store = site.services.orders
+    before = store.send_back(oid, "COLLECT_PLAN", actor="x").plan
+    store.manual_action(oid, action="retry", actor="x")
+    order = run_collect_plan(store, oid, Platform(), actor="x")  # type: ignore[arg-type]
+    assert [e["module"] for e in order.plan["entries"]] == ["demo-new"]
+    for mark in ("relay_attempt_no", "sent_back", "dropped_builds"):
+        assert order.plan[mark] == before[mark]

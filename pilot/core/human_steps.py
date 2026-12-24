@@ -24,6 +24,9 @@ MANUAL_STEP = "MANUAL_STEP"
 HUMAN_TASK = "HUMAN_TASK"
 SENT_BACK = "SENT_BACK"
 
+#: What an order remembers about having been sent back; collecting the list again must not lose it.
+SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds")
+
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
 _RESULTS = {
     "COLLECT_PLAN": ("entries",),
@@ -114,6 +117,11 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
         valid = tasks_before(tasks, step)
         kept["tasks"] = {k: v for k, v in kept["tasks"].items() if k in valid}
     return kept
+
+
+def list_digest(plan: dict[str, Any]) -> str:
+    """Identifies the module list that a build was made from."""
+    return hashlib.sha256(json.dumps(plan.get("entries", []), sort_keys=True).encode()).hexdigest()
 
 
 def review_digest(plan: dict[str, Any]) -> str:

@@ -13,6 +13,7 @@ from pilot.adapters.asset_platform import (
     AssetTimeoutError,
     RawOrderEntry,
 )
+from pilot.core.human_steps import SENT_BACK_MARKS
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.package_release import has_safe_names
 
@@ -175,7 +176,9 @@ def run_collect_plan(
 
     # What was set when the order was opened, and what people confirmed, outlives a new collection.
     kept: dict[str, Any] = {
-        k: order.plan[k] for k in ("batch", "target_orders", "tasks", "files") if k in order.plan
+        k: order.plan[k]
+        for k in ("batch", "target_orders", "tasks", "files", *SENT_BACK_MARKS)
+        if k in order.plan
     }
     plan: dict[str, Any] = {
         **kept,

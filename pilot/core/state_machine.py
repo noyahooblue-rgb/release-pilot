@@ -31,6 +31,7 @@ from pilot.core.human_steps import (
     HUMAN_TASK,
     MANUAL_STEP,
     SENT_BACK,
+    list_digest,
     open_tasks,
     plan_sent_back,
     result_fillers,
@@ -113,10 +114,19 @@ NEXT_STAGE: dict[Stage, Stage] = {
 }
 
 
-def _stale_build(effect: Effect | None, target: Stage) -> dict[str, int]:
-    """Going back before the build with a build of unknown outcome: remember not to take that one."""
-    if target in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS) and effect and effect.state in UNRESOLVED:
+def _build_marks(plan: dict[str, Any], effect: Effect | None, target: Stage) -> dict[str, Any]:
+    """Going back before the build: remember which build belongs to the list that may now change.
+
+    A build of unknown outcome cannot be named, so its attempt is not taken at all. A known one may
+    be taken again only while the list is still the one it was made from.
+    """
+    if effect is None or target not in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS):
+        return {}
+    if effect.state in UNRESOLVED:
         return {"stale_build": effect.attempt}
+    if effect.state == EffectState.CONFIRMED:
+        dropped = {effect.external_ref: list_digest(plan), **plan.get("dropped_builds", {})}
+        return {"dropped_builds": dropped}
     return {}
 
 
@@ -542,6 +552,9 @@ class OrderStore:
         """Make ``ref`` this order's one confirmed build."""
         if not EXTERNAL_REF_RE.fullmatch(ref):
             raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
+        made_from = order.plan.get("dropped_builds", {}).get(ref)
+        if made_from is not None and made_from != list_digest(order.plan):
+            raise ValueError(f"构建 {ref} 是按旧清单出的，清单改过以后不能再用，请按新清单重新构建")
         # Orders of this very version may hand the build on, however often it changed hands.
         owner = conn.execute(
             "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
@@ -652,7 +665,7 @@ class OrderStore:
             ):
                 set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
                 dropped = effect.external_ref
-            plan = {**plan_sent_back(self.human_tasks, cur.plan, step), **_stale_build(effect, Stage(step))}
+            plan = {**plan_sent_back(self.human_tasks, cur.plan, step), **_build_marks(cur.plan, effect, Stage(step))}
             self._save_plan_in_tx(conn, order_id, plan)
             self._audit.record(
                 "manual_action",
@@ -883,7 +896,7 @@ class OrderStore:
             set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
 
         if action == "rollback":
-            plan = {**cur.plan, **_stale_build(effect, target)}
+            plan = {**cur.plan, **_build_marks(cur.plan, effect, target)}
             if plan.get("tasks"):
                 # What people confirmed for the later steps was about content that may now change.
                 keep = tasks_before(self.human_tasks, target.value)

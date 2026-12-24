@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import sqlite3
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -127,6 +128,54 @@ def test_upgrade_goes_back_by_itself_and_rollback_returns(
     monkeypatch.setattr(setup.time, "strftime", lambda _format: "last")
     setup.rollback(root)
     assert setup.read(root / "current.txt") == "v1"
+
+
+def test_a_failed_backup_leaves_the_old_version_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "site"
+    root.mkdir()
+    setup.copy_version(make_bundle(tmp_path, "v1"), root, "v1")
+    setup.use_version(root, "v1", name="Demo", lan=False)
+    machine = FakeMachine(monkeypatch, root)
+
+    def full(_root: Path) -> Path:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(setup, "backup", full)
+    monkeypatch.setattr(setup, "HERE", make_bundle(tmp_path, "v2"))
+    with pytest.raises(setup.SetupError, match="已换回 v1"):
+        setup.upgrade(root)
+    assert machine.started == ["v1"]
+    machine.broken = {"v1"}
+    with pytest.raises(setup.SetupError, match="现在是停着的"):
+        setup.upgrade(root)
+
+
+def test_a_configuration_that_will_not_start_is_taken_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "site"
+    setup.copy_version(make_bundle(tmp_path, "v1"), root, "v1")
+    setup.use_version(root, "v1", name="Demo", lan=False)
+    (root / "site").mkdir()
+    for name in ("pilot.yaml", "package-template.yaml"):
+        (root / "site" / name).write_text("old", encoding="utf-8")
+    FakeMachine(monkeypatch, root)
+    config = root / "site" / "pilot.yaml"
+
+    def start(_root: Path, _port: int) -> None:
+        if config.read_text(encoding="utf-8") != "old":
+            raise setup.SetupError("打不开")
+
+    monkeypatch.setattr(setup, "start", start)
+    monkeypatch.setattr(
+        "builtins.input", lambda _prompt: config.write_text("new", encoding="utf-8")
+    )
+    with pytest.raises(setup.SetupError, match="已换回改之前的配置"):
+        setup.configure(root)
+    assert config.read_text(encoding="utf-8") == "old"
+    assert (root / "site" / "pilot.yaml.failed").read_text(encoding="utf-8") == "new"
 
 
 def test_downloads_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:

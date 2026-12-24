@@ -18,7 +18,7 @@ python packaging\build_bundle.py
 
 ## 装好以后的目录
 
-`versions\` 下每个版本一个目录，装好就不再改；`site\` 是现场配置，`data\` 是数据。升级和换回只改 `release-pilot-service.xml` 和 `current.txt` 里的版本号。安装时会收紧目录权限，只留管理员和系统账户，因为能写这个目录的人可以重设放行人的密码。
+`versions\` 下每个版本一个目录，装好就不再改；`site\` 是现场配置，`data\` 是数据。升级和换回只改 `release-pilot-service.xml` 和 `current.txt` 里的版本号。服务用自己的专用账户 `NT SERVICE\服务名` 运行，只能写 `data\` 和 `logs\`。安装时会收紧目录权限，只留管理员、系统和这个账户，因为能写这个目录的人可以重设放行人的密码。
 
 默认只有本机 127.0.0.1:8088 能访问。安装时选了允许别的电脑访问，才会监听其他地址。
 
