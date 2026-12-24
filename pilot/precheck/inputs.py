@@ -16,8 +16,11 @@ _HEADERS = {
     "ticket": ("备单号", "备单编号", "备单"),
     "kind": ("类型", "备单类型"),
     "modules": ("模块", "涉及模块", "部署模块"),
-    "files": ("文件", "文件路径", "路径", "SQL和配置文件"),
 }
+#: Any other column whose heading has one of these words names files; there may be one for each kind.
+_FILE_WORDS = ("文件", "路径", "SQL")
+#: Words in the kind of a ticket whose number makes the build take SQL or configuration files.
+SQL_KIND, CONFIG_KIND = "数据库", "配置文件"
 _SPLIT_RE = re.compile(r"[\n,，、;；]+")
 
 
@@ -101,6 +104,9 @@ class Ticket:
     modules: set[str] = field(default_factory=set)
     files: set[str] = field(default_factory=set)
 
+    def is_kind(self, word: str) -> bool:
+        return any(word in kind for kind in self.kinds)
+
 
 def _cells(value: str) -> set[str]:
     return {x.strip() for x in _SPLIT_RE.split(value) if x.strip()}
@@ -113,6 +119,7 @@ def parse_summary(text: str) -> dict[str, Ticket]:
     delimiter = max("\t|,", key=first.count)
     rows = csv.reader(io.StringIO(text), delimiter=delimiter)
     columns: dict[str, int] | None = None
+    file_columns: list[int] = []
     tickets: dict[str, Ticket] = {}
     for row in rows:
         cells = [c.strip() for c in row]
@@ -128,6 +135,11 @@ def parse_summary(text: str) -> dict[str, Ticket]:
             }
             if not {"ticket", "modules"} <= columns.keys():
                 raise PrecheckError("汇总单第一行要有表头，至少有“备单号”和“模块”两列")
+            file_columns = [
+                i
+                for i, name in enumerate(plain)
+                if i not in columns.values() and "类型" not in name and any(word in name.upper() for word in _FILE_WORDS)
+            ]
             continue
 
         def cell(key: str, cells: list[str] = cells, columns: dict[str, int] = columns) -> str:
@@ -140,11 +152,16 @@ def parse_summary(text: str) -> dict[str, Ticket]:
         ticket = tickets.setdefault(number, Ticket(number))
         ticket.kinds |= _cells(cell("kind"))
         ticket.modules |= _cells(cell("modules"))
-        ticket.files |= {f.replace("\\", "/").strip("/") for f in _cells(cell("files"))}
+        for at in file_columns:
+            named = _cells(cells[at]) if at < len(cells) else set()
+            ticket.files |= {f.replace("\\", "/").strip("/") for f in named}
     if not tickets:
         raise PrecheckError("汇总单里没有备单")
     return tickets
 
+
+#: Before a commit in that file, as "git describe" writes it: Excel would turn 12345e6789 into a number.
+_COMMIT_MARK = "g"
 
 #: Columns of the file where developers say why a module stays with the old jar.
 ANSWER_COLUMNS = ("公共模块", "最新提交", "没填的部署模块", "不用出的原因")
@@ -159,7 +176,7 @@ def load_answers(path: Path) -> dict[tuple[str, str, str], str]:
     if not rows or tuple(c.strip() for c in rows[0][:4]) != ANSWER_COLUMNS:
         raise PrecheckError(f"{path.name} 的表头被改过，应为：{'、'.join(ANSWER_COLUMNS)}")
     return {
-        (r[0].strip(), r[1].strip(), r[2].strip()): r[3].strip()
+        (r[0].strip(), r[1].strip().removeprefix(_COMMIT_MARK), r[2].strip()): r[3].strip()
         for r in rows[1:]
         if len(r) >= 4 and r[3].strip()
     }
@@ -168,5 +185,6 @@ def load_answers(path: Path) -> dict[tuple[str, str, str], str]:
 def answers_csv(rows: list[tuple[str, str, str, str]]) -> bytes:
     """With a BOM: Excel would show the Chinese text as garbage without it."""
     out = io.StringIO()
-    csv.writer(out).writerows([ANSWER_COLUMNS, *rows])
+    marked = [(module, _COMMIT_MARK + sha, deployed, reason) for module, sha, deployed, reason in rows]
+    csv.writer(out).writerows([ANSWER_COLUMNS, *marked])
     return out.getvalue().encode("utf-8-sig")

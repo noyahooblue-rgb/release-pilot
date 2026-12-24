@@ -16,6 +16,7 @@ from pilot.precheck.cli import precheck_command
 from pilot.precheck.inputs import (
     Layout,
     PrecheckError,
+    answers_csv,
     load_answers,
     load_layout,
     parse_summary,
@@ -111,7 +112,7 @@ def test_deleted_or_later_registered_sql_is_not_called_missing(repo: Repo) -> No
     repo.commit("不要了", {})
     result = repo.check("DEMO-11\t数据库\tdemo-pay\tsql/a.sql")
     assert result.missing == []
-    assert whats(result.unknown) == ["SQL 有一部分提交没写备单号"]
+    assert whats(result.unknown) == ["SQL 有一部分提交没用对备单号"]
 
 
 def test_code_goes_in_only_with_its_module(repo: Repo) -> None:
@@ -277,3 +278,45 @@ def test_runs_without_the_libraries_of_the_platform() -> None:
     code = "import sys, pilot.precheck.cli; print(sorted(set(sys.modules) & {'fastapi', 'uvicorn', 'httpx'}))"
     done = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
     assert done.stdout.strip() == "[]"
+
+
+# ---- the kind of a ticket decides whether the build takes a file ----------------------
+
+
+def test_files_under_a_code_ticket_stay_out(repo: Repo) -> None:
+    """The builds are given the numbers of the database and configuration tickets only."""
+    repo.commit("DEMO-11 改支付", {"demo-pay/A.java": "1", "sql/x.sql": "1", "conf/a.yml": "1"})
+    result = repo.check("DEMO-11\t普通\tdemo-pay\t")
+    assert whats(result.missing) == ["配置文件 不会进包", "SQL 不会进包"]
+    assert "DEMO-11 不是数据库备单" in result.missing[1].detail
+    crossed = repo.check("DEMO-11\t配置文件备单\tdemo-pay\tconf/a.yml")
+    assert whats(crossed.missing) == ["SQL 不会进包"]
+
+
+def test_files_of_a_ticket_without_a_kind_cannot_be_judged(repo: Repo) -> None:
+    repo.commit("DEMO-11 改表", {"demo-pay/A.java": "1", "sql/x.sql": "1"})
+    result = repo.check("DEMO-11\t\tdemo-pay\tsql/x.sql")
+    assert not result.missing and whats(result.unknown) == ["不知道文件会不会进包"]
+
+
+def test_what_a_ticket_registers_and_what_it_commits_are_compared(repo: Repo) -> None:
+    repo.commit("DEMO-11 改表", {"sql/x.sql": "1", "sql/y.sql": "1"})
+    repo.commit("DEMO-12 改表", {"demo-pay/A.java": "1"})
+    result = repo.check("DEMO-11\t数据库\tdemo-pay\tx.sql\nDEMO-12\t数据库\tdemo-pay\t")
+    assert whats(result.unknown) == ["备单 DEMO-11 提交了没有登记的文件", "数据库备单 DEMO-12 的提交里没有数据库的文件"]
+    assert result.unknown[0].detail == "sql/y.sql"
+    nothing_named = repo.check("DEMO-11\t数据库\tdemo-pay\t")
+    assert "没有按文件核对" in whats(nothing_named.unknown)
+
+
+def test_files_may_be_in_a_column_for_each_kind() -> None:
+    text = "备单号\t类型\t模块\tSQL路径\t配置文件路径\nDEMO-1\t数据库\tdemo-a\ta.sql\tb.yml\n"
+    (ticket,) = parse_summary(text).values()
+    assert ticket.files == {"a.sql", "b.yml"} and ticket.kinds == {"数据库"}
+
+
+def test_a_commit_that_looks_like_a_number_survives_excel(tmp_path: Path) -> None:
+    path = tmp_path / "a.csv"
+    path.write_bytes(answers_csv([("demo-core", "12345e6789", "demo-gate", "没用到")]))
+    assert "g12345e6789" in path.read_text(encoding="utf-8-sig")
+    assert load_answers(path) == {("demo-core", "12345e6789", "demo-gate"): "没用到"}
