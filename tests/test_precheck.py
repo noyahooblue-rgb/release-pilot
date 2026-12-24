@@ -310,7 +310,9 @@ def test_what_a_ticket_registers_and_what_it_commits_are_compared(repo: Repo) ->
 
 
 def test_files_may_be_in_a_column_for_each_kind() -> None:
-    text = "备单号\t类型\t模块\tSQL路径\t配置文件路径\nDEMO-1\t数据库\tdemo-a\ta.sql\tb.yml\n"
+    text = (
+        "备单号\t类型\t模块\t是否涉及SQL\tSQL路径\t配置文件路径\nDEMO-1\t数据库\tdemo-a\t是\ta.sql\tb.yml\n"
+    )
     (ticket,) = parse_summary(text).values()
     assert ticket.files == {"a.sql", "b.yml"} and ticket.kinds == {"数据库"}
 

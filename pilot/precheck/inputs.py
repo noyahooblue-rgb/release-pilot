@@ -19,6 +19,8 @@ _HEADERS = {
 }
 #: Any other column whose heading has one of these words names files; there may be one for each kind.
 _FILE_WORDS = ("文件", "路径", "SQL")
+#: ... unless it only says what kind of files, or whether there are any.
+_NOT_FILES = ("类型", "是否", "有无")
 #: Words in the kind of a ticket whose number makes the build take SQL or configuration files.
 SQL_KIND, CONFIG_KIND = "数据库", "配置文件"
 _SPLIT_RE = re.compile(r"[\n,，、;；]+")
@@ -138,7 +140,7 @@ def parse_summary(text: str) -> dict[str, Ticket]:
             file_columns = [
                 i
                 for i, name in enumerate(plain)
-                if i not in columns.values() and "类型" not in name and any(word in name.upper() for word in _FILE_WORDS)
+                if i not in columns.values() and not any(word in name for word in _NOT_FILES) and any(word in name.upper() for word in _FILE_WORDS)
             ]
             continue
 
