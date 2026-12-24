@@ -29,7 +29,8 @@ from pilot.web.helper_routes import AGENT_PREFIX
 #: The website itself usually ends a session earlier; this is only the upper limit.
 SIGN_IN_SECONDS = 72 * 3600.0
 IDLE_SECONDS = 2.0
-#: Name, program and company policies of the browsers that the helper can use, the best first.
+#: Name, program and company policies of the browsers that the helper can use; only the first one
+#: that is installed counts.
 BROWSERS = (
     ("Chrome", "Google/Chrome/Application/chrome.exe", r"SOFTWARE\Policies\Google\Chrome"),
     ("Edge", "Microsoft/Edge/Application/msedge.exe", r"SOFTWARE\Policies\Microsoft\Edge"),
@@ -304,14 +305,21 @@ def forbidden_by(policy: str) -> list[str]:
     return sorted(set(found))
 
 
-def choose_browser() -> tuple[str, str, list[str]] | None:
-    """Name, program and forbidding policies of the browser to use: the first that is allowed."""
-    found = [
-        (name, path, forbidden_by(policy))
-        for name, program, policy in BROWSERS
-        if (path := installed(program)) is not None
-    ]
-    return min(found, key=lambda browser: bool(browser[2]), default=None)
+def choose_browser() -> tuple[str, str]:
+    """Name and program of the browser to use, the one that this company uses.
+
+    When its policy forbids programs to drive it, another browser is no way around that.
+    """
+    for name, program, policy in BROWSERS:
+        if (path := installed(program)) is None:
+            continue
+        if policies := forbidden_by(policy):
+            raise HelperError(
+                f"公司策略（{'、'.join(policies)}）不允许程序操作这台电脑的 {name}，助手不能用。"
+                "请照常手工填写，不要自己改策略。"
+            )
+        return name, path
+    raise HelperError("这台电脑上没有找到 Chrome 或 Edge 浏览器，助手不能用，请照常手工填写。")
 
 
 def main() -> int:
@@ -323,19 +331,13 @@ def main() -> int:
     if lock is None:
         print("助手已经在另一个窗口里运行，这个窗口可以关掉。")
         return 1
-    program = "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"
-    if program not in os.environ:
-        browser = choose_browser()
-        if browser is None:
-            print("这台电脑上没有找到 Chrome 或 Edge 浏览器，助手不能用，请照常手工填写。")
-            return 1
-        name, os.environ[program], policies = browser
-        print(f"助手会用 {name} 打开网页，和你平时开着的窗口互不影响。")
-        if policies:
-            print(
-                f"这台电脑的 {name} 策略（{'、'.join(policies)}）不允许程序操作浏览器，助手很可能用不了。"
-            )
-            print("请照常手工填写，不要自己改策略。")
+    try:
+        name, path = choose_browser()
+    except HelperError as exc:
+        print(exc)
+        return 1
+    os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"] = path
+    print(f"助手会用 {name} 打开网页，和你平时开着的窗口互不影响。")
     kept = EncryptedStorageStateVault(state / "connection.bin", ttl_seconds=-1)
     saved = kept.load()
     while True:

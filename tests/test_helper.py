@@ -570,19 +570,22 @@ def test_the_connection_code() -> None:
 @pytest.mark.parametrize(
     ("there", "forbidden", "chosen"),
     [
-        (("Chrome", "Edge"), (), "Chrome"),
-        (("Edge",), (), "Edge"),
-        (("Chrome", "Edge"), ("Chrome",), "Edge"),
-        (("Chrome", "Edge"), ("Chrome", "Edge"), "Chrome"),
-        ((), (), None),
+        (("Chrome", "Edge"), "", "Chrome"),
+        (("Edge",), "", "Edge"),
+        (("Edge",), "Chrome", "Edge"),
+        (("Chrome", "Edge"), "Edge", "Chrome"),
+        # Nobody said that Edge is allowed instead.
+        (("Chrome", "Edge"), "Chrome", "不允许程序操作这台电脑的 Chrome"),
+        (("Edge",), "Edge", "不允许程序操作这台电脑的 Edge"),
+        ((), "", "没有找到"),
     ],
 )
-def test_the_browser_that_the_company_uses_comes_first(
+def test_the_browser_of_the_company_is_used_or_none(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     there: tuple[str, ...],
-    forbidden: tuple[str, ...],
-    chosen: str | None,
+    forbidden: str,
+    chosen: str,
 ) -> None:
     for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
         monkeypatch.setenv(name, str(tmp_path))
@@ -593,8 +596,10 @@ def test_the_browser_that_the_company_uses_comes_first(
     monkeypatch.setattr(
         helper_client,
         "forbidden_by",
-        lambda policy: [n for n in forbidden if policy.endswith(n)],
+        lambda policy: ["DEMO"] if forbidden and policy.endswith(forbidden) else [],
     )
-    found = choose_browser()
-    assert (found and found[0]) == chosen
-    assert found is None or found[2] == [n for n in forbidden if n == chosen]
+    if chosen in ("Chrome", "Edge"):
+        assert choose_browser()[0] == chosen
+    else:
+        with pytest.raises(HelperError, match=chosen):
+            choose_browser()
