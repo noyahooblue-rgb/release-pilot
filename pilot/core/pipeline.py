@@ -19,6 +19,7 @@ from pilot.adapters.version_relay import VersionRelayClient
 from pilot.core.audit import AuditLogger
 from pilot.core.config import PilotConfig
 from pilot.core.credential_provider import CredentialProvider, CredentialUnavailableError
+from pilot.core.human_steps import MANUAL_STEP
 from pilot.core.judge import JudgeService
 from pilot.core.sanitize import SecretRedactor
 from pilot.core.state_machine import Order, OrderStore, Stage
@@ -167,6 +168,12 @@ class PipelineRunner:
         cfg = self._cfg
         work = cfg.work_dir
         stage = order.stage
+        if stage in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS) and self.package_template().documents:
+            return self._store.fail_to_needs_action(
+                order.id,
+                reason_code=MANUAL_STEP,
+                reason_message="按汇总单发版时，这一步由人填写",
+            )
         if stage == Stage.COLLECT_PLAN:
             targets = order.plan.get("target_orders")
             return run_collect_plan(

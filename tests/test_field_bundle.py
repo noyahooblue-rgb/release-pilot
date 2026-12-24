@@ -50,7 +50,7 @@ def test_field_template_loads_and_keeps_unconnected_steps_manual() -> None:
     assert config.port == 8088
     assert config.manual_steps == set(MANUAL_STEPS) - {"INGEST", "PUBLISHING"}
     assert not config.models, "no model is asked until the site turns one on"
-    assert {t.before for t in config.human_tasks} == {"CHECK_MATERIALS", "INGEST", "DONE"}
+    assert {t.before for t in config.human_tasks} == {"CHECK_MATERIALS", "BUILD", "SEAL", "DONE"}
 
     template = load_package_template(PACKAGING / "site" / "package-template.yaml")
     assert template.is_formal("DEMO-G-APP_V01.1Y") and template.is_formal("anything else")

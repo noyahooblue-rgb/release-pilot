@@ -23,6 +23,7 @@ from pilot.steps.sub_versions import (
     order_versions,
     place_files,
 )
+from pilot.steps.summary_plan import DocumentRules, load_document_rules
 
 #: One relay path segment: no separators, no dot-segments, no control characters.
 _SEGMENT_RE = re.compile(r"[^/\\\x00-\x1f:*?\"<>|]{1,128}")
@@ -48,6 +49,8 @@ class PackageTemplate:
     doc_subdir: str = "03_doc"
     #: How a release of several sub-versions is made up; None: one version, one build.
     shape: ReleaseShape | None = None
+    #: Set: the release comes from the summary of its tickets, with one archive of documents.
+    documents: DocumentRules | None = None
 
     def resolve_bucket(self, version_name: str) -> tuple[str, bool]:
         """Return (bucket_name, matched_known_prefix)."""
@@ -83,13 +86,17 @@ def load_package_template(path: Path | str) -> PackageTemplate:
     subdirs = section.get("subdirs", {})
     if not isinstance(subdirs, dict):
         subdirs = {}
+    shape, documents = load_shape(section), load_document_rules(section.get("documents"))
+    if documents is None and shape is not None and any(p.kind for p in shape.pipelines):
+        raise ValueError("pipelines 里写了 when，就必须写 documents：要有汇总单才知道有哪类备单")
     return PackageTemplate(
         default_bucket=str(section.get("default_bucket", "DEMO-DEFAULT")),
         version_buckets=rules,
         app_subdir=str(subdirs.get("app", "01_app")),
         sql_subdir=str(subdirs.get("sql", "02_sql")),
         doc_subdir=str(subdirs.get("doc", "03_doc")),
-        shape=load_shape(section),
+        shape=shape,
+        documents=documents,
     )
 
 
@@ -204,6 +211,27 @@ def _member_rel(raw_name: str) -> str:
     return "/".join(parts)
 
 
+def _member_name(info: zipfile.ZipInfo) -> str:
+    """The name as its author saw it. Windows tools write Chinese names in the local code page, without
+    a mark; Python then reads them as cp437, which gives garbage for every such name."""
+    if info.flag_bits & 0x800 or info.filename.isascii():
+        return info.filename
+    raw = info.orig_filename.encode("cp437")
+    for codec in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(codec).split("\0", 1)[0]
+        except UnicodeDecodeError:
+            continue
+    raise PathTraversalError(f"zip member name in an unknown encoding: {info.filename}")
+
+
+def zip_names(zip_path: Path) -> list[str]:
+    """The files of an archive under the names they get when it is unpacked."""
+    with zipfile.ZipFile(zip_path) as zf:
+        names = [_member_name(i) for i in zf.infolist() if not i.is_dir()]
+    return [_member_rel(n) for n in names if not n.endswith("\\")]
+
+
 def safe_extract_zip(
     zip_path: Path, dest_dir: Path, *, limits: ZipLimits = ZipLimits()
 ) -> dict[str, tuple[int, str]]:
@@ -224,7 +252,7 @@ def safe_extract_zip(
         rels: dict[int, str] = {}
         seen: dict[str, str] = {}
         for idx, info in enumerate(members):
-            rel = _member_rel(info.filename)
+            rel = _member_rel(_member_name(info))
             # Case-insensitive: the target is a Windows file system, where A.TXT overwrites a.txt.
             key = rel.casefold()
             if key in seen:
@@ -346,6 +374,12 @@ def _make_package(
     relay_project: str,
     batch: str,
 ) -> dict[str, Any]:
+    if (template.documents is None) != (not order.plan.get("tickets")):
+        raise _PackagingError(
+            "CONFIG_CHANGED",
+            "开单之后配置里的 documents 改过，这张单的清单对不上了，请退回第一步重新填",
+            {"stage": Stage.PACKAGE.value},
+        )
     archives = _archives(order, artifacts_dir)
     bucket, matched_prefix = template.resolve_bucket(order.version_name)
     versions = order_versions(order.plan)
@@ -408,7 +442,11 @@ def _make_package(
     taken = {str(path).casefold() for path in known}
     for root in roots.values():
         _refuse_taken(root / "manifest.json", root, taken)
-        _add_documents(order, root, template, artifacts_dir, code_repo, taken)
+        if template.documents is None:
+            _add_documents(order, root, template, artifacts_dir, code_repo, taken)
+    if template.documents is not None:
+        _unpack_documents(order, list(roots.values()), pkg_dir / ".documents", template, artifacts_dir, taken)
+        warnings += _document_warnings(order)
 
     def part(name: str) -> dict[str, Any]:
         target = f"{layer_path}/{name}"
@@ -569,6 +607,43 @@ def _spread(
         }
         for name, n in sorted(left_out.items())
     ]
+
+
+def _document_warnings(order: Order) -> list[dict[str, Any]]:
+    check = order.plan.get("material_check", {})
+    if not check.get("lacking"):
+        return []
+    text = f"文档里没有认出：{'、'.join(check['lacking'])}。{check['filled_by']} 的说明：{check['reason']}"
+    return [{"code": "DOCUMENTS_LACKING", "message": text}]
+
+
+def _unpack_documents(
+    order: Order,
+    roots: list[Path],
+    scratch: Path,
+    template: PackageTemplate,
+    artifacts_dir: Path,
+    taken: set[str],
+) -> None:
+    """The checked archive of documents goes into every version, with its directories as they are."""
+    check = order.plan.get("material_check", {})
+    archive = artifacts_dir / Path(str(check.get("documents", ""))).name
+    if not archive.is_file() or sha256_stream(archive)[1] != check.get("sha256"):
+        raise _PackagingError(
+            "DOCUMENTS_MISSING", "核对过的文档不在了，或被改动过，请退回“核对材料”重新上传", {"stage": Stage.PACKAGE.value}
+        )
+    try:
+        rels = safe_extract_zip(archive, scratch)
+        for root in roots:
+            for rel in rels:
+                dest = root / template.doc_subdir / rel
+                _refuse_taken(dest, root, taken)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(scratch / rel, dest)
+    except (zipfile.BadZipFile, PathTraversalError) as exc:
+        raise _PackagingError("PACKAGE_EXTRACT_FAILED", f"解包文档失败：{exc}", {}) from exc
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _add_documents(

@@ -33,6 +33,10 @@ class Pipeline:
     required: bool = True
     #: One archive for each sub-version instead of one for all of them.
     each: bool = False
+    #: Belongs to tickets of this kind: must be there when the summary has one, must not when it has none.
+    kind: str = ""
+    #: Files made by hand elsewhere, not by a build: there is no build number to ask for.
+    built: bool = True
 
     @property
     def action(self) -> str:
@@ -47,6 +51,8 @@ class ContentRule:
     pipeline: str
     source: str
     target: str
+    #: Only these sub-versions get the files; empty: all of them.
+    only: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,25 +114,36 @@ def load_shape(section: dict[str, Any]) -> ReleaseShape | None:
             raise ValueError("pipelines 的每一条都要有 id（小写字母、数字、下划线）和 name")
         if kind not in ("one", "each"):
             raise ValueError(f"流水线 {item['id']} 的 archive 只能写 one 或 each")
+        ticket_kind = str(item.get("when") or "").strip()
         pipelines.append(
-            Pipeline(str(item["id"]), str(item["name"]), item.get("required") is not False, kind == "each")
+            Pipeline(
+                str(item["id"]),
+                str(item["name"]),
+                required=item.get("required") is not False and not ticket_kind,
+                each=kind == "each",
+                kind=ticket_kind,
+                built=item.get("build_id") is not False,
+            )
         )
     ids = {p.id for p in pipelines}
     if not pipelines or len(ids) != len(pipelines):
         raise ValueError("pipelines 不能为空，id 不能重复")
-    if not any(p.required for p in pipelines):
+    if not any(p.built and (p.required or p.kind) for p in pipelines):
         raise ValueError("pipelines 里至少有一条是必做的")
     contents = tuple(
         ContentRule(
             str(item.get("pipeline", "")),
             _text_path(item.get("from"), "contents.from"),
             _text_path(item.get("to"), "contents.to"),
+            tuple(str(x) for x in item.get("only") or []),
         )
         for item in section.get("contents") or []
     )
     for rule in contents:
         if rule.pipeline not in ids:
             raise ValueError(f"contents 里的流水线 {rule.pipeline} 没有在 pipelines 里写")
+        if not set(rule.only) <= set(letters):
+            raise ValueError(f"contents.only 只能从 {'、'.join(letters)} 里选")
     for p in pipelines:
         rules = [r for r in contents if r.pipeline == p.id]
         if not rules:
@@ -161,11 +178,17 @@ def place_files(
     counted with 0 files should have had some, and they may be among those that several versions share.
     """
     wanted = {v.name for v in versions}
+    kept_to = {x for r in rules for x in r.only}
+    if kept_to and all(r.only for r in rules) and not kept_to & {v.letter for v in versions}:
+        # Nobody has decided where such files go then; leaving them out silently would lose them.
+        raise LayoutError(f"这些文件按规则只放 {'、'.join(sorted(kept_to))}，但这张单没有它，请先确认放到哪里")
     #: Directory in the archive -> (sub-version, directory in its package, whether it is only its own).
     dirs: dict[str, list[tuple[SubVersion, str, bool]]] = {}
     for rule in rules:
         own = "{version}" in rule.source or "{letter}" in rule.source
         for v in [*versions, *(unselected or [])]:
+            if rule.only and v.letter not in rule.only:
+                continue
             fill = {"version": v.name, "letter": v.letter, "base": base}
             dirs.setdefault(rule.source.format(**fill), []).append((v, rule.target.format(**fill), own))
     placed: dict[str, list[tuple[SubVersion, str]]] = {}
@@ -194,7 +217,8 @@ def place_files(
         raise LayoutError(f"有 {len(lost)} 个文件没有归到任何子版本，例如 {'、'.join(sorted(lost)[:3])}")
     if not any("{version}" in r.source or "{letter}" in r.source for r in rules):
         served = {v.name for homes_ in placed.values() for v, _ in homes_}
-    empty = [v.name for v in versions if v.name not in served]
+    due = {v.name for v in versions if any(not r.only or v.letter in r.only for r in rules)}
+    empty = [v.name for v in versions if v.name in due and v.name not in served]
     if empty:
         raise LayoutError(f"{'、'.join(empty)} 没有拿到自己的文件")
     if shared:

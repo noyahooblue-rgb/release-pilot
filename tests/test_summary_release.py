@@ -1,0 +1,398 @@
+"""A release made from the summary of its tickets, checked by people before anything is sealed."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_manual_steps import Site
+from test_sub_versions import BASE, LAYER, SOURCE, VM, VO, VY, Relay, zipped
+
+from pilot.core.config import PilotConfig
+from pilot.core.human_steps import MANUAL_STEPS, HumanTask, is_uploaded
+from pilot.steps.package_release import load_package_template, zip_names
+from pilot.steps.summary_plan import DocumentRules, missing_documents, summary_result, tickets_text
+
+PACKAGING = Path(__file__).parents[1] / "packaging"
+TEMPLATE = r"""
+packaging:
+  version_buckets:
+    - {prefix: DEMO-ABC-, bucket: DEMO-ABC, formal: false}
+  sub_versions: {letters: [Y, O, M], after: '_V\d+(\.\d+)+'}
+  documents: {manuals: [安装, 应急], task_formal: [测试报告]}
+  pipelines:
+    - {id: source, name: 源码流水线}
+    - {id: script, name: 脚本流水线, when: 数据库}
+    - {id: config, name: 配置文件包, when: 配置文件, archive: each, build_id: false}
+  contents:
+    - {pipeline: source, from: "{version}", to: 01_app}
+    - {pipeline: source, from: common, to: 01_app/common}
+    - {pipeline: script, from: "", to: 02_sql, only: [Y]}
+    - {pipeline: config, from: "", to: 04_config}
+"""
+SUMMARY = (
+    "备单号\t类型\t模块\t文件\n"
+    "DEMO-1\t普通\tdemo-core、demo-pay\t\n"
+    "DEMO-2\t数据库备单\tdemo-core\tsql/a.sql\n"
+    "DEMO-3\t配置文件\tdemo-core\tconf/a.yml\n"
+)
+CODE_ONLY = "备单号\t类型\t模块\nDEMO-1\t普通\tdemo-core\n"
+TASKS = "DEMO-T1 示例任务\nDEMO-T2"
+DOCS = {
+    "手册/安装手册.docx": b"a",
+    "手册/应急手册.docx": b"b",
+    "DEMO-T1/说明.docx": b"c",
+    "DEMO-T2/说明.docx": b"d",
+}
+CHECKS = (
+    HumanTask("developer_check", "开发核对", "SEAL"),
+    HumanTask("start_check", "启动验证", "SEAL"),
+)
+
+
+#: As shipped: the program uploads and seals. Pushing is not part of these tests.
+BY_HAND = frozenset({"COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "PUBLISHING"})
+
+
+class SummaryRelease:
+    """The steps run by themselves in the background, against a relay made for tests."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **config: Any) -> None:
+        config.setdefault("manual_steps", BY_HAND)
+        self.site = Site(tmp_path, human_tasks=CHECKS, **config)
+        self.template = tmp_path / "site" / "package-template.yaml"
+        self.template.write_text(TEMPLATE, encoding="utf-8")
+        self.store = self.site.services.orders
+        self.relay = Relay()
+        pipeline = self.site.services.pipeline
+        monkeypatch.setattr(pipeline, "relay_client", lambda: self.relay)
+        monkeypatch.setattr(pipeline.manual, "_relay", lambda: self.relay)
+
+    def open(self, version: str = BASE, **body: Any) -> str:
+        made = self.site.opener.post(
+            "/api/orders", json={"version_name": version, "plan": {"batch": "B44"}, **body}
+        )
+        assert made.status_code == 201, made.text
+        oid = str(made.json()["id"])
+        assert self.site.opener.post(f"/api/orders/{oid}/start").status_code == 202
+        self.site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+        return oid
+
+    def refused(self, oid: str, step: str, **data: Any) -> str:
+        answer = self.site.fill(self.site.opener, oid, step, **data)
+        assert answer.status_code == 400, answer.text
+        return str(answer.json()["detail"])
+
+    def fill(self, oid: str, step: str, **data: Any) -> None:
+        answer = self.site.fill(self.site.opener, oid, step, **data)
+        assert answer.status_code == 200, answer.text
+
+    def to_build(self, oid: str, summary: str = SUMMARY) -> None:
+        self.fill(oid, "COLLECT_PLAN", summary=summary, release_tasks=TASKS)
+        self.site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        self.site.upload(self.site.opener, oid, "docs.zip", zipped(DOCS))
+        self.fill(oid, "CHECK_MATERIALS", file="docs.zip")
+        self.site.wait(oid, "BUILD", "MANUAL_STEP")
+
+    def builds(self, oid: str) -> dict[str, Any]:
+        order = self.store.get_order(oid)
+        # Each order its own build numbers and directories, as in reality.
+        first = len(self.store.list_orders()) * 10
+        source = {k.replace("V01.1", order.version_name[13:18]): v for k, v in SOURCE.items()}
+        for name, files in (("source.zip", source), ("script.zip", {"a.sql": b"select 1"})):
+            self.site.upload(self.site.filler, oid, name, zipped(files))
+        for x in "YOM":
+            self.site.upload(self.site.filler, oid, f"conf_{x}.zip", zipped({"a.yml": x.encode()}))
+        return {
+            "source": {"build_id": f"{first}", "files": {"": "source.zip"}},
+            "script": {"build_id": f"{first + 1}", "files": {"": "script.zip"}},
+            "config": {"build_id": "", "files": {x: f"conf_{x}.zip" for x in "YOM"}},
+        }
+
+    def to_uploaded(self, version: str = BASE) -> str:
+        oid = self.open(version)
+        self.to_build(oid)
+        self.fill(oid, "BUILD", builds=self.builds(oid))
+        self.site.wait(oid, "INGEST", "HUMAN_TASK")
+        return oid
+
+    def retry(self, oid: str) -> None:
+        answer = self.site.opener.post(f"/api/orders/{oid}/action", json={"action": "retry"})
+        assert answer.status_code in (200, 202), answer.text
+
+    def approve_ready(self, oid: str) -> None:
+        for _ in range(400):
+            if self.store.get_order(oid).stage.value == "PENDING_APPROVAL":
+                return
+            time.sleep(0.01)
+        raise AssertionError(self.store.get_order(oid).reason_message)
+
+    def record(self, oid: str, task: str) -> int:
+        done = self.site.opener.post(f"/api/orders/{oid}/tasks/{task}", json={"result": "已核对"})
+        return int(done.status_code)
+
+
+@pytest.fixture
+def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SummaryRelease:
+    return SummaryRelease(tmp_path, monkeypatch)
+
+
+# ---- the summary and the documents -------------------------------------------------
+
+
+def test_the_summary_must_say_everything_the_packages_depend_on() -> None:
+    kinds = {"数据库"}
+    head = "备单号\t类型\t模块\n"
+    for text, tasks, why in (
+        (head + "DEMO-1\t普通\t\n", TASKS, "没有填模块"),
+        (head + "DEMO-1\t\tdemo-core\n", TASKS, "没有写类型"),
+        (head + "DEMO-1\t配置文件\tdemo-core\n", TASKS, "没有对应的规则"),
+        (CODE_ONLY, " \n", "本次的任务"),
+        ("DEMO-1\t普通\tdemo-core\n", TASKS, "表头"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            summary_result(text, tasks, kinds)
+    kept = summary_result(SUMMARY, TASKS, {"数据库", "配置文件"})
+    assert [e["module"] for e in kept["entries"]] == ["demo-core", "demo-pay"]
+    # What the page shows again for a correction reads the same.
+    assert summary_result(tickets_text(kept["tickets"]), TASKS, {"数据库", "配置文件"}) == kept
+
+
+def test_a_formal_version_needs_more_documents() -> None:
+    rules = DocumentRules(manuals=("安装",), task=("说明",), task_formal=("测试报告",))
+    names = ["安装手册.docx", "DEMO-T1/说明.docx"]
+    assert missing_documents(names, ["DEMO-T1 示例"], rules, formal=False) == []
+    assert missing_documents(names, ["DEMO-T1 示例"], rules, formal=True) == ["DEMO-T1 的测试报告"]
+    assert missing_documents([], ["DEMO-T1"], rules, formal=False) == ["安装", "DEMO-T1 的任务文档"]
+
+
+@pytest.mark.parametrize("codec", ["gb18030", "utf-8"])
+def test_chinese_names_from_a_windows_zip_are_read(tmp_path: Path, codec: str) -> None:
+    """Such tools store the bytes of the local code page and set no mark."""
+    name = "手册/安装.txt"
+    raw = name.encode(codec)
+    placeholder = "x" * len(raw)
+    content = zipped({placeholder: b"1"}).replace(placeholder.encode(), raw)
+    (tmp_path / "a.zip").write_bytes(content)
+    assert zip_names(tmp_path / "a.zip") == [name]
+
+
+# ---- the whole way -----------------------------------------------------------------
+
+
+def test_the_packages_hold_what_the_summary_promises(release: SummaryRelease) -> None:
+    site = release.site
+    oid = release.open()
+    page = site.opener.get(f"/orders/{oid}").text
+    assert 'data-field="summary"' in page and 'data-field="release_tasks"' in page
+    assert 'data-field="entries"' not in page
+    release.fill(oid, "COLLECT_PLAN", summary=SUMMARY, release_tasks=TASKS)
+
+    site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    assert 'data-field="reason"' in site.opener.get(f"/orders/{oid}").text
+    site.upload(site.opener, oid, "bad.zip", b"no zip")
+    assert "完整的 zip" in release.refused(oid, "CHECK_MATERIALS", file="bad.zip")
+    some = {k: v for k, v in DOCS.items() if "应急" not in k}
+    site.upload(site.opener, oid, "some.zip", zipped(some))
+    assert "应急" in release.refused(oid, "CHECK_MATERIALS", file="some.zip")
+    release.fill(oid, "CHECK_MATERIALS", file="some.zip", reason="沿用上一批次")
+
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    page = site.opener.get(f"/orders/{oid}").text
+    assert (
+        'value="demo-core,demo-pay"' in page and "数据库备单号" in page and 'value="DEMO-2"' in page
+    )
+    assert page.count("data-build-id") == 2, "a package made by hand has no build number"
+    builds = release.builds(oid)
+    without = {k: v for k, v in builds.items() if k != "config"}
+    assert "DEMO-3" in release.refused(oid, "BUILD", builds=without)
+    release.fill(oid, "BUILD", builds=builds)
+
+    site.wait(oid, "INGEST", "HUMAN_TASK")
+    package = release.store.get_order(oid).plan["package"]
+    files = {p["folder"]: {f["rel"] for f in p["files"]} for p in package["versions"]}
+    common = {"01_app/app.jar", "01_app/common/lib.jar", "04_config/a.yml"} | {
+        f"03_doc/{n}" for n in some
+    }
+    assert files == {VY: common | {"02_sql/a.sql"}, VO: common, VM: common}
+    assert ["沿用上一批次" in w["message"] for w in package["warnings"]] == [True]
+    guide = site.opener.get(f"/api/orders/{oid}/guide").text
+    for text in ("数据库备单号：DEMO-2", "DEMO-T1 示例任务", "开发核对（现在做）"):
+        assert text in guide
+
+
+def test_a_source_without_its_ticket_is_refused(release: SummaryRelease) -> None:
+    oid = release.open()
+    release.to_build(oid, CODE_ONLY)
+    builds = release.builds(oid)
+    assert "没有数据库备单" in release.refused(
+        oid, "BUILD", builds={k: builds[k] for k in ("source", "script")}
+    )
+    release.fill(oid, "BUILD", builds={"source": builds["source"]})
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+
+
+def test_sql_without_the_version_that_takes_it_stops(release: SummaryRelease) -> None:
+    oid = release.open(letters=["O", "M"])
+    release.to_build(oid, SUMMARY.replace("DEMO-3\t配置文件", "DEMO-3\t普通"))
+    builds = release.builds(oid)
+    release.fill(oid, "BUILD", builds={k: builds[k] for k in ("source", "script")})
+    for _ in range(400):
+        order = release.store.get_order(oid)
+        if order.failed_stage == "PACKAGE":
+            break
+        time.sleep(0.01)
+    assert "先确认放到哪里" in order.reason_message
+
+
+def test_automatic_steps_still_wait_for_the_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = SummaryRelease(
+        tmp_path, monkeypatch, manual_steps=frozenset({"BUILD", "INGEST", "PUBLISHING"})
+    )
+    release.to_build(release.open())
+
+
+def test_changing_the_rules_does_not_mix_two_kinds_of_orders(release: SummaryRelease) -> None:
+    oid = release.open()
+    release.to_build(oid)
+    release.template.write_text(
+        TEMPLATE.replace("  documents:", "  ignored:")
+        .replace(", when: 数据库", "")
+        .replace(", when: 配置文件", ""),
+        encoding="utf-8",
+    )
+    assert release.site.opener.get(f"/orders/{oid}").status_code == 200
+    release.fill(oid, "BUILD", builds=release.builds(oid))
+    release.site.wait(oid, "PACKAGE", "CONFIG_CHANGED")
+
+
+# ---- checked by people before sealing ----------------------------------------------
+
+
+def test_people_check_what_is_uploaded_before_it_is_sealed(release: SummaryRelease) -> None:
+    oid = release.to_uploaded()
+    site, relay = release.site, release.relay
+    assert set(relay.stored) == {f"{LAYER}/{v}" for v in (VY, VO, VM)} and not relay.sealed
+    page = site.opener.get(f"/orders/{oid}").text
+    assert "开发核对" in page and "还没有封版" in page
+    assert "开发核对（现在做）" in site.opener.get(f"/api/orders/{oid}/guide").text
+
+    # Trying again seals nothing and sends nothing twice while a check is open.
+    sent = list(relay.sent)
+    release.retry(oid)
+    site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert not relay.sealed and relay.sent == sent
+
+    assert release.record(oid, "start_check") == 409, "one after the other on the page"
+    assert release.record(oid, "developer_check") == 200
+    site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert not relay.sealed
+    assert release.record(oid, "start_check") == 200
+    release.approve_ready(oid)
+    assert len(relay.sealed) == 3 and not is_uploaded(release.store.get_order(oid).plan)
+
+
+def test_a_rejected_round_must_leave_the_relay_first(release: SummaryRelease) -> None:
+    oid = release.to_uploaded()
+    relay = release.relay
+    assert release.record(oid, "developer_check") == 200
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    back = release.site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"})
+    assert back.status_code == 200, back.text
+    release.retry(oid)
+    release.site.wait(oid, "BUILD", "MANUAL_STEP")
+    again = release.builds(oid)
+    again["source"]["build_id"], again["script"]["build_id"] = "91", "92"
+    release.fill(oid, "BUILD", builds=again)
+    release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
+    assert VY in release.store.get_order(oid).reason_message and not relay.sealed
+
+    relay.stored.clear()  # a person removed the three directories
+    release.retry(oid)
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    plan = release.store.get_order(oid).plan
+    assert "relay_leftover" not in plan
+    assert not plan.get("tasks"), "what was checked before was another package"
+
+
+def test_another_order_still_being_checked_is_not_sealed_along(release: SummaryRelease) -> None:
+    first = release.to_uploaded()
+    second = release.to_uploaded("DEMO-ABC-APP_V01.2_B44")
+
+    def check(oid: str) -> None:
+        assert release.record(oid, "developer_check") == 200
+        release.site.wait(oid, "INGEST", "HUMAN_TASK")
+        assert release.record(oid, "start_check") == 200
+
+    check(second)
+    release.site.wait(second, "INGEST", "LAYER_BEING_CHECKED")
+    assert VM in release.store.get_order(second).reason_message and not release.relay.sealed
+
+    # Sent back, its rejected files are still there: they must not be sealed either.
+    back = release.site.opener.post(f"/api/orders/{first}/send-back", json={"step": "BUILD"})
+    assert back.status_code == 200, back.text
+    release.retry(second)
+    release.site.wait(second, "INGEST", "LAYER_BEING_CHECKED")
+    assert not release.relay.sealed
+
+    for v in (VY, VO, VM):
+        del release.relay.stored[f"{LAYER}/{v}"]
+    release.retry(second)
+    release.approve_ready(second)
+    assert len(release.relay.sealed) == 3
+
+
+def test_two_orders_that_are_both_checked_do_not_wait_for_each_other(
+    release: SummaryRelease,
+) -> None:
+    orders = [release.to_uploaded(), release.to_uploaded("DEMO-ABC-APP_V01.2_B44")]
+    for oid in orders:
+        assert release.record(oid, "developer_check") == 200
+        release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert release.record(orders[0], "start_check") == 200
+    release.site.wait(orders[0], "INGEST", "LAYER_BEING_CHECKED")
+    assert release.record(orders[1], "start_check") == 200
+    release.approve_ready(orders[1])
+    release.retry(orders[0])
+    release.approve_ready(orders[0])
+
+
+def test_sealing_by_hand_waits_for_the_checks_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = SummaryRelease(tmp_path, monkeypatch, manual_steps=frozenset(MANUAL_STEPS))
+    oid = release.open()
+    release.to_build(oid)
+    release.fill(oid, "BUILD", builds=release.builds(oid))
+    # INGEST is a person's step here: the checks are part of it.
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert "开发核对" in release.refused(oid, "INGEST", confirmed=True)
+
+
+# ---- what is shipped ---------------------------------------------------------------
+
+
+def test_the_shipped_configuration_fits_together() -> None:
+    template = load_package_template(PACKAGING / "site" / "package-template.yaml")
+    config = PilotConfig.from_yaml(PACKAGING / "site" / "pilot.yaml")
+    assert template.documents is not None and template.shape is not None
+    assert [(p.id, p.kind, p.built) for p in template.shape.pipelines] == [
+        ("source", "", True),
+        ("script", "数据库", True),
+        ("config", "配置文件", False),
+    ]
+    assert [t.id for t in config.human_tasks if t.before == "SEAL"] == [
+        "developer_check",
+        "start_check",
+    ]
+
+
+def test_a_source_for_a_kind_needs_the_summary(tmp_path: Path) -> None:
+    path = tmp_path / "t.yaml"
+    path.write_text(TEMPLATE.replace("  documents:", "  ignored:"), encoding="utf-8")
+    with pytest.raises(ValueError, match="documents"):
+        load_package_template(path)

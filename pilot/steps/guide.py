@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from pilot.core.config import PilotConfig
-from pilot.core.human_steps import AFTER_PUBLISH, HumanTask
+from pilot.core.human_steps import AFTER_PUBLISH, BEFORE_SEAL, HumanTask, is_uploaded
 from pilot.core.state_machine import Order, Stage
 from pilot.steps.manual_results import COLUMNS
 from pilot.steps.sub_versions import order_versions, package_parts
+from pilot.steps.summary_plan import build_parameters
 
 STEP_NAMES = {
     Stage.COLLECT_PLAN.value: "汇总模块清单",
@@ -33,6 +34,15 @@ DEFAULT_GUIDES = {
     Stage.INGEST.value: "把组好的包上传到中转站的目标路径，再封版。manifest.json 只用于核对，不要上传。",
     Stage.PENDING_APPROVAL.value: "由放行人在本页核对版本号后放行。这一步不能在别处代替。",
     Stage.PUBLISHING.value: "在中转站的发布页推送这个版本，等它显示已发布。",
+}
+
+#: The same steps when the release comes from the summary of its tickets.
+SUMMARY_GUIDES = {
+    Stage.COLLECT_PLAN.value: "在备单平台全选待出版本的备单，点版本确认，把汇总单连表头一起复制过来。"
+    "再写上本次的任务，每行一个，开头写任务号。",
+    Stage.CHECK_MATERIALS.value: "从代码平台取出本批次的任务文档和安装、维护、应急手册，打成一个 zip 上传。"
+    "zip 里的目录会原样放进每个版本的文档目录。",
+    Stage.BUILD.value: "按下面列出的参数跑流水线。跑完后填构建编号，上传产物。",
 }
 
 _ORDER = list(STEP_NAMES)
@@ -61,7 +71,8 @@ def _facts(order: Order, key: str) -> str:
     if key == Stage.BUILD.value and plan.get("build"):
         builds = plan["build"].get("parts") or [plan["build"]]
         return "；".join(
-            f"{' '.join(filter(None, (b.get('name'), b.get('letter'), '')))}构建编号 {b['build_id']}，产物 SHA-256 {b['artifact_sha256']}"
+            f"{' '.join(filter(None, (b.get('name'), b.get('letter'), '')))}"
+            f"{'构建编号 ' + b['build_id'] + '，' if b['build_id'] else ''}产物 SHA-256 {b['artifact_sha256']}"
             for b in builds
         )
     if key == Stage.PACKAGE.value and package:
@@ -75,7 +86,8 @@ def _facts(order: Order, key: str) -> str:
     return ""
 
 
-def build_guide(order: Order, config: PilotConfig) -> list[GuideItem]:
+def build_guide(order: Order, config: PilotConfig, *, summary: bool = False) -> list[GuideItem]:
+    """``summary``: releases of this site come from the summary of their tickets."""
     here = _position(order)
     done_tasks = order.plan.get("tasks", {})
     items: list[GuideItem] = []
@@ -87,10 +99,16 @@ def build_guide(order: Order, config: PilotConfig) -> list[GuideItem]:
 
     for i, key in enumerate(_ORDER):
         add_tasks(key, i <= here)
-        how = config.step_guides.get(key) or DEFAULT_GUIDES[key]
+        by_summary = SUMMARY_GUIDES if summary else {}
+        how = config.step_guides.get(key) or by_summary.get(key) or DEFAULT_GUIDES[key]
         state = "done" if i < here else "now" if i == here else "next"
         if i == here and any(it.state == "now" for it in items):
             state = "next"  # a person's task comes first
+        if key == Stage.INGEST.value:
+            # In between: the files are uploaded, people check them, and only then they are sealed.
+            add_tasks(BEFORE_SEAL, i < here or (i == here and is_uploaded(order.plan)))
+            if i == here and any(it.state == "now" for it in items):
+                state = "next"
         items.append(GuideItem(key, STEP_NAMES[key], state, how, _facts(order, key)))
     add_tasks(AFTER_PUBLISH, order.stage == Stage.PUBLISHED)
     return items
@@ -102,7 +120,7 @@ def _task_item(task: HumanTask, done: dict[str, Any] | None, reached: bool) -> G
     return GuideItem(task.id, task.name, "now" if reached else "next", task.how)
 
 
-def guide_text(order: Order, config: PilotConfig) -> str:
+def guide_text(order: Order, config: PilotConfig, *, summary: bool = False) -> str:
     """The guide as Markdown, readable without this platform."""
     marks = {"done": "已完成", "now": "现在做", "next": "接下来"}
     lines = [f"# {order.version_name} 发版步骤", "", f"单号 {order.id}，开单人 {order.created_by}。", ""]
@@ -113,12 +131,16 @@ def guide_text(order: Order, config: PilotConfig) -> str:
         lines += ["这张单已中止。", ""]
     if order.stage == Stage.NEEDS_ACTION and order.reason_message:
         lines += [f"当前停在这里：{order.reason_message}", ""]
-    for no, item in enumerate(build_guide(order, config), start=1):
+    for no, item in enumerate(build_guide(order, config, summary=summary), start=1):
         lines.append(f"## {no}. {item.name}（{marks[item.state]}）")
         lines.append("")
         lines += [t for t in (item.how if item.state != "done" else "", item.note) if t]
         lines.append("")
-    entries = order.plan.get("entries", [])
+    parameters = build_parameters(order.plan)
+    if parameters:
+        lines += ["## 流水线参数", "", *(f"- {name}：{value}" for name, value in parameters), ""]
+        lines += ["## 本次任务", "", *(f"- {t}" for t in order.plan.get("release_tasks", []))]
+    entries = [] if parameters else order.plan.get("entries", [])
     if entries:
         lines += ["## 模块清单", "", "| " + " | ".join(COLUMNS) + " |", "|" + " --- |" * len(COLUMNS)]
         for e in entries:

@@ -22,6 +22,7 @@ from pilot.adapters.version_relay import (
 )
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
+from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.handoff import HandoffSender
 from pilot.steps.manual_results import UPLOADED, NotSealedError, relay_has_version, version_digest
@@ -81,6 +82,50 @@ def _checked(relay: VersionRelayClient, part: dict[str, Any], reason_code: str) 
     return folder
 
 
+def _is_unsealed(relay: VersionRelayClient, path: str) -> bool:
+    """The relay has this version, and it can still be changed."""
+    try:
+        folder = relay.get_version_status(path).get("folder")
+    except RelayNotFoundError:
+        return False
+    return isinstance(folder, dict) and not folder.get("digest")
+
+
+def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) -> None:
+    """After going back, the files of the rejected round are still in the relay, not sealed.
+
+    The relay refuses a changed file but keeps one that the new package no longer has, and sealing
+    would take it in. This platform never removes anything there, so a person has to.
+    """
+    for part in parts:
+        if _is_unsealed(relay, part["target_path"]):
+            raise _StopError(
+                "RELAY_OLD_CONTENT",
+                f"中转站里还是上一次的 {part['folder']}，还没有封版。请先在中转站页面删掉这个版本目录，再点重试",
+                {"target_path": part["target_path"]},
+            )
+
+
+def _refuse_sealing_others(
+    store: OrderStore, relay: VersionRelayClient, order: Order, layer_path: str
+) -> None:
+    """Sealing covers the whole layer: it would also seal what another order has not had checked."""
+    for other in store.list_orders(limit=1000):
+        if other.id == order.id:
+            continue
+        paths = set(other.plan.get("relay_leftover", []))
+        if open_tasks(store.human_tasks, other.plan, BEFORE_SEAL):
+            paths |= set(uploaded_paths(other.plan))
+        for path in sorted(paths):
+            if path.rpartition("/")[0] == layer_path and _is_unsealed(relay, path):
+                raise _StopError(
+                    "LAYER_BEING_CHECKED",
+                    f"同一个目录里的 {path.rpartition('/')[2]} 还没有验证通过，现在封版会把它一起封掉。"
+                    "等它验证完再点重试；它已经不要了，就先在中转站页面删掉",
+                    {"order_id": other.id, "target_path": path},
+                )
+
+
 def run_ingest_and_seal(
     store: OrderStore,
     order_id: str,
@@ -136,6 +181,8 @@ def run_ingest_and_seal(
                 )
         except RelayNotFoundError:
             client_ref = ""
+        if order.plan.get("relay_leftover"):
+            _refuse_leftovers(relay_client, parts)
 
         with relay_client.ingest_slot():
             for part in parts:
@@ -174,6 +221,20 @@ def run_ingest_and_seal(
                             raise
                         _checked(relay_client, part, exc.code)
                         break
+
+            waiting = open_tasks(store.human_tasks, order.plan, BEFORE_SEAL)
+            if waiting:
+                plan = {k: v for k, v in store.get_order(order_id).plan.items() if k != "relay_leftover"}
+                plan["ingest"] = {"uploaded": True, "target_path": target_path, "layer_path": layer_path}
+                store.update_plan(order_id, plan=plan, actor=actor)
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code=HUMAN_TASK,
+                    reason_message=f"已上传到中转站，还没有封版。请先完成“{waiting[0].name}”，然后在这里记录结果",
+                    actor=actor,
+                    evidence={"task": waiting[0].id, "target_path": target_path},
+                )
+            _refuse_sealing_others(store, relay_client, order, layer_path)
 
             # Hard rule: INGEST never calls publish=True. The whole type layer is sealed once.
             sealed = relay_client.seal(
