@@ -549,6 +549,10 @@ def finds_nothing(kind: str, payload: dict[str, Any], state: Path) -> dict[str, 
     raise HelperError("网页要求人来操作")
 
 
+def is_told_why(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any]:
+    raise HelperError(failed(("POST", f"{SITE}/api/v2/list2", UNASKED), ask="/api/v2/list2"))
+
+
 def crashes(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any]:
     raise SystemExit(3)
 
@@ -571,7 +575,11 @@ def test_the_helper_does_a_job_and_reports_it(desk: Desk, tmp_path: Path) -> Non
     desk.query()
     assert Helper(desk.agent, tmp_path, looks_up).once() is True
     assert "2 行" in desk.opener.get(f"/orders/{desk.oid}").text
-    for do, why in ((finds_nothing, "网页要求人来操作"), (crashes, "意外结束")):
+    for do, why in (
+        (finds_nothing, "网页要求人来操作"),
+        (is_told_why, "/api/v2/list2，它和录制时确认过的不一样。先重新登录再查"),
+        (crashes, "意外结束"),
+    ):
         job_id = desk.query().json()["job_id"]
         Helper(desk.agent, tmp_path, do).once()
         assert why in desk.state(job_id)["message"]
@@ -643,12 +651,12 @@ SITE = "http://192.0.2.1"
 UNASKED = "write request outside a login step"
 
 
-def failed(*blocked: tuple[str, str, str], reason: str = "PAGE_CHANGED") -> str:
+def failed(*blocked: tuple[str, str, str], reason: str = "PAGE_CHANGED", ask: str = "/ask") -> str:
     requests = [SimpleNamespace(method=m, target=t, reason=r) for m, t, r in blocked]
     done = SimpleNamespace(
         reason=SimpleNamespace(value=reason), failed_step_id="rows", blocked_requests=requests
     )
-    return why_not(done, [f"{SITE}/ask"])
+    return why_not(done, [SITE + ask])
 
 
 def test_a_failure_names_the_request_that_was_held_back() -> None:

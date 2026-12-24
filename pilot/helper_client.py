@@ -199,7 +199,9 @@ def _child(
     tempfile.tempdir = scratch  # the parent removes it, even when this process is ended
     try:
         out.send((True, do(kind, payload, state)))
-    except (HelperError, ValueError) as exc:
+    except HelperError as exc:
+        out.send((False, str(exc)))  # written for the person, its addresses are clean already
+    except ValueError as exc:
         out.send((False, _clean(str(exc))))
     except Exception as exc:
         out.send((False, unexpected(exc)))
