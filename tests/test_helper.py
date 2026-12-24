@@ -332,6 +332,7 @@ USED = STEP | {"url": "https://demo.example.com/{input.version}"}
         ({"query_posts": [POST | {"json": {"in": {"a"}}}]}, "格式"),
         ({"query_posts": [POST | {"json": {1: "a"}}]}, "格式"),
         ({"query_posts": [POST | {"json": LOOP}]}, "格式"),
+        ({"steps": [USED | {"intent": "\ud800"}, TABLE]}, "格式"),
         # Nobody would see what it means.
         ({"query_posts": [POST | {"more": 1}]}, "格式"),
     ],
@@ -359,7 +360,7 @@ def test_a_version_beside_the_table_needs_a_closer_look(desk: Desk, by_title: bo
 def test_an_administrator_sees_every_post_that_goes_out(desk: Desk) -> None:
     body = {"op": "list", "v": "{input.version}", "page": "{page:int}", "in": [{"id": 7}, "7"]}
     asks = POST | {"headers": [["x-token", "{any}"]], "query": [["_", "{time}"]], "json": body}
-    form = POST | {"content_type": "", "form": [["a.b", "<b>"], ["e", "页\u200b码 "], ["n", "{page}x"]]}
+    form = POST | {"content_type": "", "form": [["a.b", "<b>"], ["e", "页\u200b\u3164 "], ["{page}", "{page}x"]]}
     desk.check(desk.record(flow=flow_text(query_posts=[asks, form])))
     desk.do({"rows": ROWS})
     page = html.unescape(desk.boss.get("/helper").text)
@@ -368,7 +369,7 @@ def test_an_administrator_sees_every_post_that_goes_out(desk: Desk) -> None:
         '请求头 "x-token" = 〔不核对，录制时像密钥或编号〕\n内容：\n',
         '"op": "list",\n  "page": 〔页码〕,\n  "v": "{input.version}"\n}',
         '"in": [\n    {\n      "id": 7\n    },\n    "7"\n  ]',
-        '内容类型：""\n内容 "a.b" = "<b>"\n内容 "e" = "页\\u200b码 "\n内容 "n" = "{page}x"',
+        '内容类型：""\n内容 "a.b" = "<b>"\n内容 "e" = "页\\u200b\\u3164 "\n内容 "{page}" = "{page}x"',
     ):
         assert text in page, text
     desk.adopt()  # one without any POST

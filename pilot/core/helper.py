@@ -168,7 +168,9 @@ _MARKS = {
 def _plain(value: Any) -> bool:
     """Only what JSON can say: no dates, sets, bytes or loops, which YAML allows."""
     try:
-        return bool(json.loads(json.dumps(value)) == value)
+        text = json.dumps(value, ensure_ascii=False)
+        text.encode()  # half a character could not be sent to any browser
+        return bool(json.loads(text) == value)
     except (TypeError, ValueError, RecursionError):
         return False
 
@@ -190,15 +192,21 @@ def _post_ok(post: Any) -> bool:
     )
 
 
-def _exactly(value: Any) -> str:
+#: Blank to the eye, though Unicode calls them printable.
+_BLANK = "\u2800\u3164\uffa0\ufe0e\ufe0f"
+
+
+def _exactly(value: Any, *, marks: bool = True) -> str:
     """As JSON, so that 7 and "7" differ, with every character that nobody would see spelled out."""
     text = "".join(
-        c if c in " \n" or c.isprintable() else f"\\u{ord(c):04x}"
+        c if c in " \n" or (c.isprintable() and c not in _BLANK) else f"\\u{ord(c):04x}"
         for c in json.dumps(value, ensure_ascii=False, indent=2)
     )
     # A mark is a whole value: in quotes that are not a part of a longer text, and no name.
-    mark = rf'(?<!\\)"\{{({"|".join(_MARKS)})(?::int)?\}}"(?!:)'
-    return re.sub(mark, lambda m: f"〔{_MARKS[m.group(1)]}〕", text)
+    mark = r'(?<!\\)"\{(?:(page|time|number)(?::int)?|(uuid|any))\}"(?!:)'
+    if not marks:
+        return text
+    return re.sub(mark, lambda m: f"〔{_MARKS[m.group(1) or m.group(2)]}〕", text)
 
 
 def posts(flow: dict[str, Any]) -> list[str]:
@@ -210,7 +218,7 @@ def posts(flow: dict[str, Any]) -> list[str]:
             f"内容类型：{_exactly(post['content_type'])}",
         ]
         for key, name in (("query", "网址参数"), ("headers", "请求头"), ("form", "内容")):
-            lines += [f"{name} {_exactly(k)} = {_exactly(v)}" for k, v in post.get(key, [])]
+            lines += [f"{name} {_exactly(k, marks=False)} = {_exactly(v)}" for k, v in post.get(key, [])]
         if "json" in post:
             lines.append(f"内容：\n{_exactly(post['json'])}")
         shown.append("\n".join(lines))
