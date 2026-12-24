@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
+import multiprocessing
 import re
+import socket
+import subprocess
+import sys
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -16,7 +23,14 @@ from test_manual_steps import ENTRIES, FEATURE, Site
 
 from pilot import helper_client
 from pilot.core.helper import digest, order_inputs, seal
-from pilot.helper_client import Helper, HelperError, choose_browser, only_one, parse_code
+from pilot.helper_client import (
+    Helper,
+    HelperError,
+    choose_browser,
+    only_one,
+    parse_code,
+    why_not,
+)
 
 AGENT = "/api/helper/agent/"
 HEADERS = ["模块名", "仓库", "提交"]
@@ -29,7 +43,13 @@ WRITE = "POST https://demo.example.com/api/list"
 
 
 TITLE = {"input": "version", "at": "body > h1", "text": "发版单 {input.version}"}
-TABLE = {"id": "t", "intent": "读取表格", "action": "read_table", "shows": TITLE, "columns": ["模块"]}
+TABLE = {
+    "id": "t",
+    "intent": "读取表格",
+    "action": "read_table",
+    "shows": TITLE,
+    "columns": ["模块"],
+}
 
 
 def flow_text(**changes: Any) -> str:
@@ -360,7 +380,10 @@ def test_a_version_beside_the_table_needs_a_closer_look(desk: Desk, by_title: bo
 def test_an_administrator_sees_every_post_that_goes_out(desk: Desk) -> None:
     body = {"op": "list", "v": "{input.version}", "page": "{page:int}", "in": [{"id": 7}, "7"]}
     asks = POST | {"headers": [["x-token", "{any}"]], "query": [["_", "{time}"]], "json": body}
-    form = POST | {"content_type": "", "form": [["a.b", "<b>"], ["e", "页\u200b\u3164 "], ["{page}", "{page}x"]]}
+    form = POST | {
+        "content_type": "",
+        "form": [["a.b", "<b>"], ["e", "页\u200b\u3164 "], ["{page}", "{page}x"]],
+    }
     desk.check(desk.record(flow=flow_text(query_posts=[asks, form])))
     desk.do({"rows": ROWS})
     page = html.unescape(desk.boss.get("/helper").text)
@@ -570,6 +593,64 @@ def test_a_cancelled_job_ends_on_the_desktop_too(desk: Desk, tmp_path: Path) -> 
     assert desk.state(job_id)["message"] == "已取消"
     shot = Path((tmp_path / "started").read_text(encoding="utf-8"))
     assert not shot.exists() and not shot.parent.exists()
+
+
+def opens_a_browser(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any]:
+    """Something that would run on by itself, and tells the test for as long as it does."""
+    code = (
+        "import socket, sys, time; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])));"
+    )
+    code += "s.sendall(b'here'); time.sleep(600)"
+    subprocess.Popen([sys.executable, "-c", code, str(payload["port"])])
+    if payload["ends"]:
+        time.sleep(2)
+        return {}
+    time.sleep(600)
+    return {}
+
+
+def a_helper_window(state: Path, payload: dict[str, Any]) -> None:
+    platform = httpx.MockTransport(lambda _: httpx.Response(200, json={"open": True}))
+    with httpx.Client(transport=platform, base_url="http://192.0.2.1") as http:
+        job = {"id": 1, "kind": "query", "payload": payload}
+        Helper(http, state, opens_a_browser)._run(job, str(state))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+@pytest.mark.parametrize("ends", [True, False])
+def test_no_browser_outlives_its_helper(tmp_path: Path, ends: bool) -> None:
+    """Neither after a job nor when somebody ends the helper in the middle of one."""
+    with socket.create_server(("127.0.0.1", 0)) as listening:
+        listening.settimeout(30)
+        payload = {"port": listening.getsockname()[1], "ends": ends}
+        window = multiprocessing.get_context("spawn").Process(
+            target=a_helper_window, args=(tmp_path, payload)
+        )
+        window.start()
+        browser, _ = listening.accept()
+        with browser:
+            browser.settimeout(30)
+            assert browser.recv(4) == b"here"
+            if not ends:
+                window.kill()
+            with contextlib.suppress(ConnectionResetError):  # that is an end too
+                assert browser.recv(1) == b""
+        window.join(30)
+
+
+def test_a_failure_names_the_request_that_was_held_back() -> None:
+    def failed(*blocked: tuple[str, str, str]) -> str:
+        requests = [SimpleNamespace(method=m, target=t, reason=r) for m, t, r in blocked]
+        reason = SimpleNamespace(value="PAGE_CHANGED")
+        done = SimpleNamespace(reason=reason, failed_step_id="rows", blocked_requests=requests)
+        return why_not(done, str)
+
+    plain = failed(("CONNECT", "https://fonts.example", "SITE_BLOCKED"))
+    assert plain == "网页上找不到要点的位置，可能是登录过期，也可能是网页改版（停在 rows）"
+    asked = ("POST", "http://192.0.2.1/api/query", "write request outside the login allowance")
+    text = failed(asked, asked)
+    assert text.startswith(plain) and "重新录制" in text
+    assert text.count("POST http://192.0.2.1/api/query") == 1
 
 
 def test_an_answer_of_something_else_is_a_lost_connection(tmp_path: Path) -> None:

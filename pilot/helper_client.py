@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -75,6 +76,7 @@ def perform(
     )
     from web_pilot.engine import run  # type: ignore
     from web_pilot.flow import validate_flow_data  # type: ignore
+    from web_pilot.live_page import shown_address  # type: ignore
 
     vault_path = state / "sign-in.bin"
     vault = EncryptedStorageStateVault(vault_path, ttl_seconds=SIGN_IN_SECONDS)
@@ -119,11 +121,27 @@ def perform(
                 storage_state_ttl_seconds=SIGN_IN_SECONDS,
             )
             if done.status != "passed":
-                why = REASONS.get(done.reason.value, done.reason.value)
-                raise HelperError(f"{why}（停在 {done.failed_step_id}）")
+                raise HelperError(why_not(done, shown_address))
             return {"rows": done.outputs["rows"]}
     except DemonstrationError as exc:
         raise HelperError(str(exc)) from exc
+
+
+def why_not(done: Any, shown: Callable[[str], str]) -> str:
+    """What to tell the person about a run that failed; `shown` keeps secrets out of an address."""
+    why = REASONS.get(done.reason.value, done.reason.value)
+    text = f"{why}（停在 {done.failed_step_id}）"
+    # What was kept from other websites is no news here: a browser asks for such things by itself.
+    held = dict.fromkeys(
+        f"{b.method} {shown(b.target)}" for b in done.blocked_requests if b.reason != "SITE_BLOCKED"
+    )
+    if held:
+        text += (
+            f"。拦下了网页发出的请求：{'、'.join(list(held)[:3])}，"
+            "它和录制时确认过的不一样，或者当时没有确认。"
+            "如果这张表要靠它查出来，请重新录制；这一次先手工填写"
+        )
+    return text
 
 
 def _dump(flow: dict[str, Any]) -> str:
@@ -198,18 +216,19 @@ class Helper:
         )
         child.start()
         into.close()  # so that a child that dies ends the pipe
-        try:
-            while not out.poll(2.0):
-                if not self._wanted(job["id"]):
-                    print("已取消")
-                    return True
+        with nullcontext():
             try:
-                ok, answer = out.recv()
-            except EOFError:
-                ok, answer = False, "助手的浏览器进程意外结束"
-        finally:
-            child.terminate()
-            child.join()
+                while not out.poll(2.0):
+                    if not self._wanted(job["id"]):
+                        print("已取消")
+                        return True
+                try:
+                    ok, answer = out.recv()
+                except EOFError:
+                    ok, answer = False, "助手的浏览器进程意外结束"
+            finally:
+                child.terminate()
+                child.join()
         self._hand_in(
             job["id"], {"ok": True, "data": answer} if ok else {"ok": False, "message": answer}
         )
