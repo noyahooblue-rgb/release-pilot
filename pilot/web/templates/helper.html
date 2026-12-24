@@ -1,0 +1,134 @@
+{% macro steps(flow) %}
+        <ol>{% for s in flow.steps %}<li>{{ s }}</li>{% endfor %}</ol>
+        <table class="data-table">
+          <thead><tr><th>发版单要填的</th><th>取网页的哪一列</th></tr></thead>
+          <tbody>{% for name, column in flow.columns.items() %}<tr><td>{{ name }}</td><td>{{ column or "网页没有，由人补填" }}</td></tr>{% endfor %}</tbody>
+        </table>
+        <p class="order-meta">只会访问：{{ flow.sites | join("、") }}</p>
+        <p class="order-meta">每次读表格前核对版本号：{{ flow.checks | join("；") }}</p>
+        {% if flow.by_title %}<div class="alert alert-warn">版本号只写在表格外面，表格里没有。每次都要对照网页核对表格内容。</div>{% endif %}
+        {% if flow.unproven %}<div class="alert alert-warn">录制时没看到网页是用哪个请求取回表格的，助手判断不了表格有没有更新完。每次都要逐行对照网页。</div>{% endif %}
+        <details><summary>流程文件原文</summary><pre style="white-space:pre-wrap">{{ flow.text }}</pre></details>
+{% endmacro %}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>浏览器助手 · ReleasePilot</title>
+  <link rel="stylesheet" href="/static/tokens.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand">ReleasePilot 发版工作台</div>
+      <nav class="nav-links">
+        <a href="/">发版单</a>
+        <a href="/helper" class="active">浏览器助手</a>
+        <a href="/settings">凭据与审计</a>
+      </nav>
+    </div>
+    <div class="user-bar">
+      <span class="badge">{{ session.username }}（{{ session.role }}）</span>
+      <button id="rp-logout-btn" class="btn btn-secondary btn-sm" type="button">退出</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card">
+      <h2>我的助手</h2>
+      <p>助手在你自己的电脑上打开浏览器，替你去网页上查清单。登录由你在浏览器里完成，助手不保存密码；查到的内容要你核对后才会用。</p>
+      <p>
+        {% if status == "online" %}<span class="badge badge-ok">已连接</span>
+        {% elif status == "offline" %}<span class="badge badge-warn">没有运行</span> 请双击助手文件夹里的“启动助手.bat”。
+        {% else %}<span class="badge badge-warn">还没连接</span>{% endif %}
+      </p>
+      <div class="form-inline">
+        <button class="btn btn-sm" type="button" data-connect{% if status != "none" %} data-confirm-text="重新生成后，原来的连接码作废，助手要重新填写。确定吗？"{% endif %}>{{ "生成连接码" if status == "none" else "重新生成连接码" }}</button>
+        {% if status != "none" %}<button class="btn btn-secondary btn-sm" type="button" data-post="/api/helper/disconnect">断开</button>{% endif %}
+      </div>
+      <div id="rp-code" hidden>
+        <p>启动助手后，按提示粘贴这个连接码。它只显示这一次，不要发给别人。</p>
+        <input class="input" type="text" readonly aria-label="连接码">
+      </div>
+      <div id="rp-helper-toast" class="toast"></div>
+    </section>
+
+    {% if job and job.open %}
+      <section class="card" data-job="{{ job.id }}">
+        <h2>正在进行</h2>
+        <p>{{ {"sign_in": "请在助手打开的浏览器窗口里登录，登录好后点窗口左下角的按钮。", "record": "请在助手打开的浏览器窗口里照平时那样走到列表，再按窗口左下角的提示操作。", "check": "助手正在照录制重做一遍，请不要动那个窗口。"}[job.kind] }}</p>
+        <p class="order-meta" data-job-state></p>
+        <button class="btn btn-secondary btn-sm" type="button" data-post="/api/helper/jobs/{{ job.id }}/cancel">取消</button>
+      </section>
+    {% elif job and job.message %}
+      <div class="alert alert-warn">上一次没有做成：{{ job.message }}</div>
+    {% elif job and job.kind == "sign_in" %}
+      <div class="alert alert-ok">登录状态已保存在你的电脑上。</div>
+    {% endif %}
+
+    {% if recording and not job.open %}
+      {% set result = recording.result %}
+      <section class="card">
+        <h2>录好了，请核对</h2>
+        <form id="rp-check-form" class="manual-form" data-job-id="{{ recording.id }}">
+          <p>选出每一项是表格里的哪一列。表格里没有的留空，用的时候由人补填。</p>
+          {% for field, name in fields[recording.payload.step].items() %}
+          <label>{{ name }}{{ "（必选）" if field in required else "" }}
+            <select class="input" data-column="{{ field }}">
+              <option value="">表格里没有</option>
+              {% for h in result.headers if h %}<option value="{{ h }}"{% if h == name %} selected{% endif %}>{{ h }}</option>{% endfor %}
+            </select>
+          </label>
+          {% endfor %}
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr>{% for h in result.headers %}<th>{{ h }}</th>{% endfor %}</tr></thead>
+            <tbody>{% for r in result.seen[:5] %}<tr>{% for h in result.headers %}<td>{{ r.get(h, "") }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+          </table></div>
+          {% if result.writes %}<p class="order-meta">录制时网页还发出过这些请求，助手会拦住它们：{{ result.writes | join("、") }}。重做一遍如果因此失败，这个网页还不能用助手查，请照常手工填写。</p>{% endif %}
+          <div><button class="btn" type="submit">让助手重做一遍核对</button></div>
+        </form>
+        <div id="rp-check-toast" class="toast"></div>
+      </section>
+    {% endif %}
+
+    {% for j, flow in waiting %}
+      <section class="card">
+        <h2>等待启用：{{ step_names[j.payload.step] }}</h2>
+        <p>{{ j.username }} 录制，重做一遍和录制时看到的一致，共 {{ j.result.rows }} 行。{{ "请确认下面的步骤、网址和列都对，网址里没有带某一张单的编号，再启用。" if is_admin else "请系统管理员来启用。" }}</p>
+        {{ steps(flow) }}
+        {% if is_admin %}<button class="btn" type="button" data-adopt="{{ {"job_id": j.id, "recorded_by": j.username, "sha256": flow.seal} | tojson | forceescape }}">启用</button>{% endif %}
+      </section>
+    {% endfor %}
+
+    <section class="card">
+      <h2>登录要查的网站</h2>
+      <form class="form-inline" id="rp-sign-in-form">
+        <input class="input" type="url" required placeholder="网站的网址，如 https://demo.example.com" style="flex:1;min-width:280px">
+        <button class="btn btn-sm" type="submit"{% if status != "online" %} disabled{% endif %}>打开浏览器登录</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>录制怎么查</h2>
+      <p>只要录一次，以后每张单都能用。请选一张网站上查得到的发版单作例子，录制时照它的版本号去查。</p>
+      <form class="manual-form" id="rp-record-form">
+        <label>录哪一步<select class="input" name="step">{% for s in fields %}<option value="{{ s }}">{{ step_names[s] }}</option>{% endfor %}</select></label>
+        <label>照哪张单查<select class="input" name="order_id" required>{% for o in orders %}<option value="{{ o.id }}">{{ o.version_name }}</option>{% endfor %}</select></label>
+        <label>从哪个网址开始<input class="input" type="url" name="url" required></label>
+        <div><button class="btn" type="submit"{% if status != "online" or not orders %} disabled{% endif %}>开始录制</button></div>
+      </form>
+    </section>
+
+    {% for step, item in flows.items() %}
+      <section class="card">
+        <h2>正在使用：{{ step_names[step] }}</h2>
+        <p>{{ item[0].recorded_by }} 录制，{{ item[0].adopted_by }} 启用。网页改版后查不到时，重新录制一次即可。</p>
+        {{ steps(item[1]) }}
+      </section>
+    {% endfor %}
+  </main>
+  <script src="/static/workbench.js"></script>
+  <script src="/static/helper.js"></script>
+</body>
+</html>

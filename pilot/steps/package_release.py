@@ -540,8 +540,11 @@ def _spread(
     try:
         unpacked = safe_extract_zip(archive, scratch)
         placed, left_out = place_files(sorted(unpacked), rules, order.version_name, mine, others)
-        if build["letter"] and left_out:
-            raise LayoutError(f"{build['letter']} 的压缩包里有 {'、'.join(sorted(left_out))} 的文件")
+        if build["letter"]:
+            foreign = sorted(name for name, n in left_out.items() if n)
+            if foreign:
+                raise LayoutError(f"{build['letter']} 的压缩包里有 {'、'.join(foreign)} 的文件")
+            left_out = {}  # an archive of one sub-version has no files of the others
         taken = {str(p).casefold() for p in known}
         for rel, homes in placed.items():
             for v, target in homes:
@@ -558,7 +561,12 @@ def _spread(
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return [
-        {"code": "NOT_SELECTED", "message": f"这张单没有勾选 {name}，产物里它的 {n} 个文件没有带上"}
+        {
+            "code": "NOT_SELECTED",
+            "message": f"这张单没有勾选 {name}，产物里它的 {n} 个文件没有带上"
+            if n
+            else f"这张单没有勾选 {name}，产物里也没认出它的文件，请核对它的文件有没有混进共用目录",
+        }
         for name, n in sorted(left_out.items())
     ]
 

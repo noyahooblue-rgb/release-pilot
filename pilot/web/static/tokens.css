@@ -132,6 +132,7 @@ a:hover { text-decoration: underline; }
 .btn-danger { background: var(--danger); color: #ffffff; }
 .btn-danger:hover { background: #991b1b; }
 .btn-sm { padding: 5px 11px; font-size: 13px; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .form-inline { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .input {

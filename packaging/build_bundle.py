@@ -3,6 +3,9 @@
 Run it on any machine with Python 3.11+, git and internet access, from a clean checkout:
 
     python packaging/build_bundle.py
+    python packaging/build_bundle.py --helper PATH-TO-WEB-PILOT
+
+The second form builds the browser helper instead, the program for a person's own desktop.
 
 Every download is pinned by SHA-256. The program files come from the current commit, not from the
 working copy, so the same commit always gives the same files.
@@ -31,6 +34,11 @@ PYTHON = (
 WINSW = (
     "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe",
     "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da",
+)
+#: The web-pilot commit in the helper; it must be on the main branch of that repository.
+WEB_PILOT = "208bb6e558e9dc4d8dd3ed1e8092743e76740781"
+HELPER_BAT = (
+    '@echo off\r\ncd /d "%~dp0"\r\npython\\python.exe -I -X utf8 -m pilot.helper_client\r\npause\r\n'
 )
 #: Parts of the Python distribution nobody needs at run time.
 UNUSED_LIB = ("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "site-packages")
@@ -70,10 +78,17 @@ def download(url: str, sha256: str) -> bytes:
     return data
 
 
-def git(*args: str) -> bytes:
+def git(*args: str, repo: Path = REPO) -> bytes:
     return subprocess.run(
-        ["git", "-C", str(REPO), *args], check=True, stdout=subprocess.PIPE
+        ["git", "-C", str(repo), *args], check=True, stdout=subprocess.PIPE
     ).stdout
+
+
+def unpack(target: Path, commit: str, *paths: str, repo: Path = REPO) -> None:
+    # autocrlf off: a Windows checkout must give the same bytes as a Linux one.
+    archive = git("-c", "core.autocrlf=false", "archive", commit, *paths, repo=repo)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(target, filter="data")
 
 
 def add_python(target: Path) -> None:
@@ -89,7 +104,7 @@ def add_python(target: Path) -> None:
             path.write_bytes(nupkg.read(item))
 
 
-def add_libraries(site_packages: Path) -> None:
+def add_libraries(site_packages: Path, *requirements: str) -> None:
     subprocess.run(
         [
             sys.executable,
@@ -102,25 +117,18 @@ def add_libraries(site_packages: Path) -> None:
         ]
         + ["--target", str(site_packages), "--no-deps", "--require-hashes", "--only-binary=:all:"]
         + ["--platform", "win_amd64", "--python-version", "3.13", "--implementation", "cp"]
-        + ["-r", str(PACKAGING / "requirements-windows.txt")],
+        + [arg for name in requirements for arg in ("-r", str(PACKAGING / name))],
         check=True,
     )
     shutil.rmtree(site_packages / "bin", ignore_errors=True)
     shutil.rmtree(site_packages / "Scripts", ignore_errors=True)
-    # The browser driver is 110 MB and only needed once pages are automated, which is not yet.
-    shutil.rmtree(site_packages / "playwright" / "driver", ignore_errors=True)
     # The program is not a wheel (its pages would be left out); Python finds it through this file.
     (site_packages / "release-pilot.pth").write_bytes(b"../../../app\n")
 
 
 def add_program(bundle: Path) -> None:
-    # autocrlf off: a Windows checkout must give the same bytes as a Linux one.
-    archive = git(
-        "-c", "core.autocrlf=false", "archive", "HEAD", "pilot", "config", "docs", "packaging"
-    )
     with tempfile.TemporaryDirectory() as tmp:
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(tmp, filter="data")
+        unpack(Path(tmp), "HEAD", "pilot", "config", "docs", "packaging")
         source = Path(tmp)
         for name in ("pilot", "config", "docs"):
             shutil.copytree(source / name, bundle / "app" / name)
@@ -153,9 +161,40 @@ def write_zip(bundle: Path, target: Path) -> None:
             out.writestr(info, path.read_bytes())
 
 
+def fill_platform(bundle: Path) -> None:
+    site_packages = bundle / "python" / "Lib" / "site-packages"
+    add_libraries(site_packages, "requirements-windows.txt")
+    # The browser driver is 110 MB, and only the helper opens pages.
+    shutil.rmtree(site_packages / "playwright" / "driver", ignore_errors=True)
+    add_program(bundle)
+    (bundle / "service" / f"{SERVICE}.exe").write_bytes(download(*WINSW))
+    (bundle / "root").mkdir()
+    for name, command in BUNDLE_BATS.items():
+        (bundle / name).write_bytes(IN_BUNDLE.format(command=command).encode("ascii"))
+    for name, command in ROOT_BATS.items():
+        (bundle / "root" / name).write_bytes(IN_ROOT.format(command=command).encode("ascii"))
+
+
+def fill_helper(bundle: Path, web_pilot: Path) -> None:
+    """The helper runs from where it is unpacked: no installation, no administrator rights."""
+    site_packages = bundle / "python" / "Lib" / "site-packages"
+    add_libraries(site_packages, "requirements-windows.txt", "requirements-helper-windows.txt")
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp)
+        unpack(source, "HEAD", "pilot", "packaging/浏览器助手使用说明.md")
+        unpack(source, WEB_PILOT, "src/web_pilot", repo=web_pilot)
+        shutil.copytree(source / "pilot", bundle / "app" / "pilot")
+        shutil.copytree(source / "src" / "web_pilot", bundle / "app" / "web_pilot")
+        shutil.copyfile(
+            source / "packaging" / "浏览器助手使用说明.md", bundle / "浏览器助手使用说明.md"
+        )
+    (bundle / "启动助手.bat").write_bytes(HELPER_BAT.encode("ascii"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="打 Windows 离线安装包")
     parser.add_argument("--output", type=Path, default=REPO / "dist")
+    parser.add_argument("--helper", type=Path, metavar="WEB_PILOT", help="改打浏览器助手的包")
     args = parser.parse_args()
     version = (
         git("show", "-s", "--format=%cd-%h", "--date=format:%Y%m%d", "--abbrev=7", "HEAD")
@@ -163,18 +202,15 @@ def main() -> int:
         .strip()
     )
     args.output.mkdir(parents=True, exist_ok=True)
-    target = args.output / f"release-pilot-{version}-windows.zip"
+    product = "release-pilot-helper" if args.helper else "release-pilot"
+    target = args.output / f"{product}-{version}-windows.zip"
     with tempfile.TemporaryDirectory() as tmp:
-        bundle = Path(tmp) / f"release-pilot-{version}"
+        bundle = Path(tmp) / f"{product}-{version}"
         add_python(bundle / "python")
-        add_libraries(bundle / "python" / "Lib" / "site-packages")
-        add_program(bundle)
-        (bundle / "service" / f"{SERVICE}.exe").write_bytes(download(*WINSW))
-        (bundle / "root").mkdir()
-        for name, command in BUNDLE_BATS.items():
-            (bundle / name).write_bytes(IN_BUNDLE.format(command=command).encode("ascii"))
-        for name, command in ROOT_BATS.items():
-            (bundle / "root" / name).write_bytes(IN_ROOT.format(command=command).encode("ascii"))
+        if args.helper:
+            fill_helper(bundle, args.helper)
+        else:
+            fill_platform(bundle)
         (bundle / "VERSION.txt").write_bytes(version.encode())
         write_sums(bundle)
         write_zip(bundle, target)

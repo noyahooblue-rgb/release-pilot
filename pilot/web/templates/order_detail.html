@@ -12,6 +12,7 @@
       <div class="brand">ReleasePilot 发版工作台</div>
       <nav class="nav-links">
         <a href="/">发版单</a>
+        <a href="/helper">浏览器助手</a>
         <a href="/settings">凭据与审计</a>
       </nav>
     </div>
@@ -112,6 +113,23 @@
 {{ item.note }}{% endif %}{% endfor %}</p>
         <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}">
           {% if step == "COLLECT_PLAN" %}
+            {% if helper_ready %}
+            <div{% if helper_job and helper_job.open %} data-job="{{ helper_job.id }}"{% endif %}>
+              {% if helper_job and helper_job.open %}
+                <strong>助手正在查</strong> <span class="order-meta" data-job-state></span>
+                <button class="btn btn-secondary btn-sm" type="button" data-post="/api/helper/jobs/{{ helper_job.id }}/cancel">取消</button>
+              {% else %}
+                {% if draft %}
+                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at[:19] | replace("T", " ") }} UTC），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}{% if draft.by_title %}<strong>版本号来自标题，请对照网页核对表格内容。</strong>{% endif %}{% if draft.unproven %}助手判断不了表格有没有更新完，请逐行对照网页。{% endif %}</div>
+                  <textarea id="rp-draft" hidden>{{ draft.text }}</textarea>
+                  <button class="btn btn-sm" type="button" id="rp-use-draft">填入下面的表格</button>
+                {% elif helper_job and helper_job.message %}
+                  <div class="alert alert-warn">助手没有查到：{{ helper_job.message }}。可以直接手工填写；要是登录过期了，请到“浏览器助手”页重新登录再查。</div>
+                {% endif %}
+                <button class="btn btn-secondary btn-sm" type="button" id="rp-helper-query" data-order-id="{{ order.id }}">{{ "再查一次" if helper_job else "让助手去查" }}</button>
+              {% endif %}
+            </div>
+            {% endif %}
             <label>模块清单，每行一个模块，列的顺序：{{ entry_columns | join("、") }}
               <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开">{{ entries_text }}</textarea>
             </label>
@@ -156,9 +174,16 @@
             <label class="check"><input type="checkbox" data-field="confirmed"> 已在中转站看到这个版本推送完成</label>
             <label class="check"><input type="checkbox" data-field="unverified_ok"> 读不到中转站时，未核对也继续（正式版不行）</label>
           {% endif %}
+          {% if draft_kept %}
+          <div id="rp-draft-check">
+            <input type="hidden" value="{{ draft.job_id if draft }}">
+            <label class="check"><input type="checkbox" data-field="helper_checked" autocomplete="off"> 助手查到的内容，我已对照网页核对：{% if draft %}共 {{ draft.rows }} 行，{% endif %}模块和提交号都对</label>
+          </div>
+          {% endif %}
           <div><button class="btn" type="submit">核对并继续</button></div>
         </form>
         <div id="rp-manual-toast" class="toast"></div>
+        <div id="rp-helper-toast" class="toast"></div>
         </details>
       </section>
     {% endif %}
@@ -315,5 +340,6 @@
     </section>
   </main>
   <script src="/static/workbench.js"></script>
+  <script src="/static/helper.js"></script>
 </body>
 </html>

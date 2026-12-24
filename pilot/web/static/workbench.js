@@ -27,6 +27,8 @@
     el.className = "toast " + (isError ? "error" : "ok");
   }
 
+  window.rp = { postJson, showToast }; // for the other scripts of these pages
+
   const loginForm = document.getElementById("rp-login-form");
   if (loginForm) {
     loginForm.addEventListener("submit", async (e) => {

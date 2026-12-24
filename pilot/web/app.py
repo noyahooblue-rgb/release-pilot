@@ -29,6 +29,7 @@ from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
 from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
+from pilot.core.helper import FIELDS, QUERY, HelperDesk
 from pilot.core.human_steps import (
     AFTER_PUBLISH,
     HUMAN_TASK,
@@ -55,6 +56,7 @@ from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
 from pilot.steps.manual_results import COLUMNS, entries_text, version_digest
 from pilot.steps.sub_versions import ReleaseShape, order_versions, package_parts
+from pilot.web.helper_routes import AGENT_PREFIX, helper_router
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
 MAX_UPLOAD_BYTES = 16 * 1024**3
@@ -224,6 +226,7 @@ class PilotServices:
             audit=self.audit,
         )
         self.orders = OrderStore(self.db, self.config, self.redactor, self.audit)
+        self.helper = HelperDesk(self.db, self.audit)
         self.initial_admin_password = self.auth.ensure_initial_admin()
         # RB3: steps run in the executor; adapters get credentials only via the provider.
         self.credential_provider = VaultCredentialProvider(self.credentials)
@@ -334,6 +337,15 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                     status_code=403,
                     content={"detail": "跨站请求已拒绝（Referer 不匹配）"},
                 )
+        # The helper of one person: its own code, no cookie, and nothing but its own calls.
+        if path.startswith(AGENT_PREFIX):
+            scheme, _, code = request.headers.get("authorization", "").partition(" ")
+            owner = services.helper.owner(code) if scheme.lower() == "bearer" and code else None
+            if owner is None:
+                return JSONResponse(status_code=401, content={"detail": "连接码无效或已过期"})
+            request.state.helper_owner = owner
+            answer: Response = await call_next(request)
+            return answer
         # 2) Session on everything but the public routes.
         if (method, path) in PUBLIC_ROUTES or (
             method in ("GET", "HEAD") and path.startswith(PUBLIC_PREFIXES)
@@ -369,6 +381,12 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    app.include_router(
+        helper_router(
+            services.helper, services.orders, templates.env.get_template("helper.html"), order_errors
+        )
+    )
 
     @app.exception_handler(Exception)
     async def sanitized_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
@@ -439,6 +457,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         can_manage_credentials = bool(sess and services.auth.can_manage_credentials(sess.role))
         build_effect = services.orders.effects.latest(order_id, TRIGGER_BUILD)
         inbox_files = services.pipeline.manual.inbox(order_id).files(order.plan)
+        waiting_at = order.failed_stage if order.stage == Stage.NEEDS_ACTION else ""
+        helper_ready = waiting_at in FIELDS and services.helper.flow(waiting_at) is not None
         html = templates.env.get_template("order_detail.html").render(
             request=request,
             session=sess,
@@ -460,6 +480,12 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
             else None,
             entry_columns=COLUMNS,
+            helper_ready=helper_ready,
+            helper_job=services.helper.latest(sess.username, order_id=order_id, kinds=(QUERY,))
+            if sess and helper_ready
+            else None,
+            draft=services.helper.draft(sess.username, order) if sess and helper_ready else None,
+            draft_kept=bool(sess and services.helper.drafts(sess.username, order)),
             entries_text=entries_text(order.plan.get("entries", [])),
             step_names=STEP_NAMES,
             review_digest=review_digest(order.plan),
@@ -646,6 +672,14 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
 
+    def helper_drafts(order_id: str, username: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+        """What the helper found for this person at this step, whether they use it or not."""
+        drafts = services.helper.drafts(username, services.orders.get_order(order_id))
+        used = str(data.get("helper_job") or "")
+        if used and used not in [str(d["job_id"]) for d in drafts]:
+            raise InvalidTransitionError("助手查到的内容已经过期，请刷新页面")
+        return drafts
+
     @app.post("/api/orders/{order_id}/manual-result")
     def api_manual_result(
         order_id: str,
@@ -655,8 +689,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         """The result of a step a person did; checked by the same rules as the program's."""
         sess = require_session(rp_session)
         with order_errors():
+            drafts = helper_drafts(order_id, sess.username, body.data)
             order = services.pipeline.manual.submit(
-                order_id, step=body.step, actor=sess.username, data=body.data
+                order_id, step=body.step, actor=sess.username, data=body.data, drafts=drafts
             )
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)
