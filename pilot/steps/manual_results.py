@@ -134,9 +134,9 @@ def parse_entries(text: str, *, sql_stated: bool = False) -> list[dict[str, Any]
 
 
 def _same_commit(one: str, other: str) -> bool:
-    """A short commit id is the beginning of the full one."""
-    one, other = one.lower(), other.lower()
-    return bool(one and other) and (one.startswith(other) or other.startswith(one))
+    """A short commit id, maybe with "..." after it, is the beginning of the full one."""
+    short, full = sorted((re.split(r"[^0-9a-f]", c.lower())[0] for c in (one, other)), key=len)
+    return len(short) >= 7 and full.startswith(short)
 
 
 def _checked_draft(

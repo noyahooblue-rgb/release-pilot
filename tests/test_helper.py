@@ -373,10 +373,11 @@ def test_looking_again_does_not_drop_the_check_of_the_first_draft(desk: Desk, se
     assert used.detail["helper_draft"]["changed"] == 0
 
 
-def test_a_short_commit_that_was_completed_is_still_the_helpers(desk: Desk) -> None:
+@pytest.mark.parametrize("more", ["", "...", "…"])
+def test_a_short_commit_that_was_completed_is_still_the_helpers(desk: Desk, more: str) -> None:
     desk.adopt()
     desk.query()
-    desk.do({"rows": [r | {"提交": r["提交"][:8]} for r in ROWS]})
+    desk.do({"rows": [r | {"提交": r["提交"][:8] + more} for r in ROWS]})
     refused = desk.typed()
     assert refused.status_code == 400 and "勾选" in refused.json()["detail"]
 
