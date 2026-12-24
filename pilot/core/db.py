@@ -133,6 +133,42 @@ CREATE TABLE IF NOT EXISTS audit_events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS helpers (
+    username TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    seen_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS helper_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    username TEXT NOT NULL,
+    order_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    deadline TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_helper_jobs_open ON helper_jobs(username)
+WHERE state IN ('QUEUED', 'RUNNING');
+
+CREATE TABLE IF NOT EXISTS helper_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    step TEXT NOT NULL,
+    text TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    columns_json TEXT NOT NULL,
+    recorded_by TEXT NOT NULL,
+    adopted_by TEXT NOT NULL,
+    adopted_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_order_id ON audit_events(order_id);
 CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_events(actor);
 CREATE INDEX IF NOT EXISTS idx_audit_event_type ON audit_events(event_type);

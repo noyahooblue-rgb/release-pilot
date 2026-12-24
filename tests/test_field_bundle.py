@@ -310,3 +310,13 @@ def test_downloads_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_double_clicked_files_stay_ascii() -> None:
     for text in (builder.IN_BUNDLE, builder.IN_ROOT):
         assert text.isascii() and "\n" not in text.replace("\r\n", "")
+
+
+def test_the_helper_starts_without_the_code_page_of_the_machine() -> None:
+    lines = builder.HELPER_BAT.encode("ascii").decode().split("\r\n")
+    assert lines[1:] == [
+        'cd /d "%~dp0"',
+        "python\\python.exe -I -X utf8 -m pilot.helper_client",
+        "pause",
+        "",
+    ]
