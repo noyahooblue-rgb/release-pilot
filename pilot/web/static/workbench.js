@@ -188,22 +188,21 @@
     });
   }
 
-  const taskForm = document.getElementById("rp-task-form");
-  if (taskForm) {
+  document.querySelectorAll(".rp-task-form").forEach((taskForm) => {
     taskForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         await postJson(
           "/api/orders/" + encodeURIComponent(taskForm.dataset.orderId) +
             "/tasks/" + encodeURIComponent(taskForm.dataset.taskId),
-          { result: document.getElementById("rp-task-result").value },
+          { result: taskForm.querySelector("input").value },
         );
         window.location.reload();
       } catch (err) {
-        showToast(document.getElementById("rp-task-toast"), err.message, true);
+        showToast(taskForm.nextElementSibling, err.message, true);
       }
     });
-  }
+  });
 
   const backForm = document.getElementById("rp-back-form");
   if (backForm) {

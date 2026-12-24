@@ -287,11 +287,11 @@ def test_people_check_what_is_uploaded_before_it_is_sealed(release: SummaryRelea
     site.wait(oid, "INGEST", "HUMAN_TASK")
     assert not relay.sealed and relay.sent == sent
 
-    assert release.record(oid, "start_check") == 409, "one after the other on the page"
-    assert release.record(oid, "developer_check") == 200
-    site.wait(oid, "INGEST", "HUMAN_TASK")
-    assert not relay.sealed
+    # Both checks run at the same time; whichever is ready first is recorded first.
     assert release.record(oid, "start_check") == 200
+    site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert not relay.sealed and release.record(oid, "start_check") == 409
+    assert release.record(oid, "developer_check") == 200
     release.approve_ready(oid)
     assert len(relay.sealed) == 3 and not is_uploaded(release.store.get_order(oid).plan)
 

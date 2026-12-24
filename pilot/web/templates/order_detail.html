@@ -92,17 +92,17 @@
       </section>
     {% endif %}
 
-    {% if session and open_task %}
-      <section class="card" id="rp-task-card">
+    {% if session %}{% for open_task in open_tasks %}
+      <section class="card">
         <h3>{{ open_task.name }}</h3>
         {% if open_task.how %}<p style="white-space:pre-line">{{ open_task.how }}</p>{% endif %}
-        <form id="rp-task-form" class="form-inline" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}">
-          <input id="rp-task-result" class="input" style="flex:1" type="text" maxlength="500" placeholder="结果，例如单号或“已确认”" required autocomplete="off">
+        <form class="form-inline rp-task-form" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}">
+          <input class="input" style="flex:1" aria-label="结果" type="text" maxlength="500" placeholder="结果，例如单号或“已确认”" required autocomplete="off">
           <button class="btn" type="submit">已完成</button>
         </form>
-        <div id="rp-task-toast" class="toast"></div>
+        <div class="toast"></div>
       </section>
-    {% endif %}
+    {% endfor %}{% endif %}
 
     {% if session and order.stage.value == "NEEDS_ACTION" and manual_step %}
       {% set step = order.failed_stage %}

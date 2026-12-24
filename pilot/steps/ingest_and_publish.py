@@ -101,7 +101,7 @@ def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) ->
         if _is_unsealed(relay, part["target_path"]):
             raise _StopError(
                 "RELAY_OLD_CONTENT",
-                f"中转站里还是上一次的 {part['folder']}，还没有封版。请先在中转站页面删掉这个版本目录，再点重试",
+                f"中转站里还是上一次的 {part['folder']}，还没有封版。请中转站的系统管理员先在页面上删掉这个版本目录，再点重试",
                 {"target_path": part["target_path"]},
             )
 
@@ -121,7 +121,7 @@ def _refuse_sealing_others(
                 raise _StopError(
                     "LAYER_BEING_CHECKED",
                     f"同一个目录里的 {path.rpartition('/')[2]} 还没有验证通过，现在封版会把它一起封掉。"
-                    "等它验证完再点重试；它已经不要了，就先在中转站页面删掉",
+                    "等它验证完再点重试；它已经不要了，就请中转站的系统管理员先删掉",
                     {"order_id": other.id, "target_path": path},
                 )
 

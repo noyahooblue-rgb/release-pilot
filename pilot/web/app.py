@@ -34,6 +34,7 @@ from pilot.core.human_steps import (
     AFTER_PUBLISH,
     HUMAN_TASK,
     MANUAL_STEPS,
+    next_tasks,
     open_tasks,
     result_fillers,
     review_digest,
@@ -483,17 +484,13 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             summary_text=tickets_text(order.plan.get("tickets", [])),
             build_parameters=build_parameters(order.plan),
             manual_step=order.failed_stage in MANUAL_STEPS and order.reason_code != HUMAN_TASK,
-            open_task=next(
-                iter(
-                    services.orders.waiting_tasks(
-                        order.plan,
-                        AFTER_PUBLISH if order.stage == Stage.PUBLISHED else order.failed_stage,
-                    )
-                ),
-                None,
+            open_tasks=next_tasks(
+                services.orders.waiting_tasks(
+                    order.plan, AFTER_PUBLISH if order.stage == Stage.PUBLISHED else order.failed_stage
+                )
             )
             if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
-            else None,
+            else [],
             entry_columns=COLUMNS,
             helper_ready=helper_ready,
             helper_job=services.helper.latest(sess.username, order_id=order_id, kinds=(QUERY,))

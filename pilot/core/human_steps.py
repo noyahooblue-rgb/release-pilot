@@ -114,6 +114,12 @@ def tasks_at(
     return waiting
 
 
+def next_tasks(waiting: list[HumanTask]) -> list[HumanTask]:
+    """Those a person may record now: one after the other, only the checks before sealing in any order."""
+    together = [t for t in waiting if t.before == BEFORE_SEAL]
+    return together if waiting and waiting[0].before == BEFORE_SEAL else waiting[:1]
+
+
 def tasks_before(tasks: tuple[HumanTask, ...], step: str) -> set[str]:
     """Ids of the tasks that stay valid when an order goes back to ``step``."""
     upto = STEP_ORDER[: STEP_ORDER.index(step) + 1] if step in STEP_ORDER else STEP_ORDER[:-1]

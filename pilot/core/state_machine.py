@@ -36,6 +36,7 @@ from pilot.core.human_steps import (
     HumanTask,
     is_uploaded,
     list_digest,
+    next_tasks,
     open_tasks,
     plan_sent_back,
     result_fillers,
@@ -781,7 +782,7 @@ class OrderStore:
                 raise InvalidTransitionError("现在没有等待人工完成的事项，请刷新页面")
             before = cur.failed_stage if at_step else AFTER_PUBLISH
             waiting = self.waiting_tasks(cur.plan, before)
-            if not waiting or waiting[0].id != task_id:
+            if task_id not in {t.id for t in next_tasks(waiting)}:
                 raise InvalidTransitionError("这个事项已经记录过，或还没轮到，请刷新页面")
             done = {"by": actor, "at": utc_now_iso(), "result": note}
             tasks = {**cur.plan.get("tasks", {}), task_id: done}
