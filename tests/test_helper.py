@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -284,6 +285,9 @@ def test_what_a_recording_must_have(desk: Desk) -> None:
     assert "等待启用" in page and "other.example.com" not in page
 
 
+POST = {"url": "https://demo.example.com/list", "content_type": "application/json"}
+LOOP: list[Any] = []
+LOOP.append(LOOP)
 PLACE = [{"strategy": "css", "value": "li:nth-child(1)"}]
 STEP = {
     "id": "s1",
@@ -319,6 +323,18 @@ USED = STEP | {"url": "https://demo.example.com/{input.version}"}
         ({"steps": [STEP | {"loaded_by": "x"}]}, "格式"),
         ({"steps": [STEP | {"loaded_by": ["x"]}]}, "格式"),
         ({"steps": [STEP | {"loaded_by": {"answers": ["x"]}}]}, "格式"),
+        ({"query_posts": "x"}, "格式"),
+        ({"query_posts": [{"url": "https://demo.example.com/list"}]}, "格式"),
+        ({"query_posts": [POST | {"form": ["x"]}]}, "格式"),
+        ({"query_posts": [POST | {"headers": [["a", 1]]}]}, "格式"),
+        # YAML can say more than JSON; the page could not show it.
+        ({"query_posts": [POST | {"json": {"day": date(2026, 1, 1)}}]}, "格式"),
+        ({"query_posts": [POST | {"json": {"in": {"a"}}}]}, "格式"),
+        ({"query_posts": [POST | {"json": {1: "a"}}]}, "格式"),
+        ({"query_posts": [POST | {"json": LOOP}]}, "格式"),
+        ({"steps": [USED | {"intent": "\ud800"}, TABLE]}, "格式"),
+        # Nobody would see what it means.
+        ({"query_posts": [POST | {"more": 1}]}, "格式"),
     ],
 )
 def test_a_flow_that_cannot_serve_every_order_is_never_kept(
@@ -339,6 +355,25 @@ def test_a_version_beside_the_table_needs_a_closer_look(desk: Desk, by_title: bo
     page = desk.boss.get("/helper").text
     where = "发版单 {input.version}" if by_title else "列的每一格都是 {input.version}"
     assert where in page and ("版本号只写在表格外面" in page) is by_title
+
+
+def test_an_administrator_sees_every_post_that_goes_out(desk: Desk) -> None:
+    body = {"op": "list", "v": "{input.version}", "page": "{page:int}", "in": [{"id": 7}, "7"]}
+    asks = POST | {"headers": [["x-token", "{any}"]], "query": [["_", "{time}"]], "json": body}
+    form = POST | {"content_type": "", "form": [["a.b", "<b>"], ["e", "页\u200b\u3164 "], ["{page}", "{page}x"]]}
+    desk.check(desk.record(flow=flow_text(query_posts=[asks, form])))
+    desk.do({"rows": ROWS})
+    page = html.unescape(desk.boss.get("/helper").text)
+    for text in (
+        'POST https://demo.example.com/list\n内容类型："application/json"\n网址参数 "_" = 〔时间〕\n'
+        '请求头 "x-token" = 〔不核对，录制时像密钥或编号〕\n内容：\n',
+        '"op": "list",\n  "page": 〔页码〕,\n  "v": "{input.version}"\n}',
+        '"in": [\n    {\n      "id": 7\n    },\n    "7"\n  ]',
+        '内容类型：""\n内容 "a.b" = "<b>"\n内容 "e" = "页\\u200b\\u3164 "\n内容 "{page}" = "{page}x"',
+    ):
+        assert text in page, text
+    desk.adopt()  # one without any POST
+    assert "用 POST 请求查询" not in desk.boss.get("/helper").text
 
 
 def test_an_administrator_agrees_to_the_columns_too(desk: Desk) -> None:

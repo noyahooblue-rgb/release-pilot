@@ -30,6 +30,14 @@ document.getElementById('q').onclick = async () => {
 };</script>"""
 
 
+#: The same page of a website that asks with POST.
+POST_PAGE = PAGE.replace(
+    "fetch('/list?' + query)",
+    "fetch('/ask', {method: 'POST', headers: {'Content-Type': 'application/json'},"
+    " body: JSON.stringify({op: 'list', ...Object.fromEntries(query)})})",
+)
+
+
 class Site(BaseHTTPRequestHandler):
     def log_message(self, *_: Any) -> None: ...
 
@@ -43,8 +51,15 @@ class Site(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         url = urlsplit(self.path)
         if url.path != "/list":
-            return self.answer(PAGE, "text/html")
-        found = parse_qs(url.query)["version"] == [FEATURE]
+            return self.answer(POST_PAGE if url.path == "/post" else PAGE, "text/html")
+        self.table(parse_qs(url.query)["version"][0])
+
+    def do_POST(self) -> None:
+        asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.table(asked["version"] if asked["op"] == "list" else "")
+
+    def table(self, version: str) -> None:
+        found = version == FEATURE
         rows = [["demo-core", "1" * 40], ["demo-pay", "2" * 40]] if found else []
         self.answer(json.dumps(rows), "application/json")
 
@@ -58,6 +73,9 @@ def shows_the_way(page: Any) -> None:
     page.get_by_text("demo-pay").click()
     page.get_by_role("button", name="只有一页").click()
     page.get_by_role("heading").click()
+    if page.url.endswith("/post"):
+        page.get_by_label("只是查询 1").check()
+        page.get_by_role("button", name="勾好了").click()
     page.get_by_role("button", name="没有，保存").click()
 
 
@@ -69,7 +87,8 @@ def by_a_robot(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any
     return perform(kind, payload, state, headless=True)
 
 
-def test_recorded_once_and_then_looked_up(tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", ["", "post"])
+def test_recorded_once_and_then_looked_up(tmp_path: Path, path: str) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -84,7 +103,7 @@ def test_recorded_once_and_then_looked_up(tmp_path: Path) -> None:
 
         body = {
             "step": "COLLECT_PLAN",
-            "url": f"http://127.0.0.1:{server.server_port}/",
+            "url": f"http://127.0.0.1:{server.server_port}/{path}",
             "order_id": desk.oid,
         }
         recorded = done(desk.opener.post("/api/helper/record", json=body))
@@ -92,9 +111,14 @@ def test_recorded_once_and_then_looked_up(tmp_path: Path) -> None:
         columns = {"module": "模块", "commit": "提交号"}
         checked = done(desk.check(recorded["id"], columns=columns))
         assert checked["state"] == "DONE", checked
-        text = desk.services.helper.job(recorded["id"], "opener").result["flow"]
-        assert "/list" in text  # the request that proves the table is up to date
-        assert "判断不了表格有没有更新完" not in desk.boss.get("/helper").text
+        result = desk.services.helper.job(recorded["id"], "opener").result
+        text = result["flow"]
+        # The request that proves the table is up to date.
+        assert ("/ask" if path else "/list") in text
+        page = desk.boss.get("/helper").text
+        assert "判断不了表格有没有更新完" not in page
+        assert ("&#34;op&#34;: &#34;list&#34;" in page) is bool(path)
+        assert result["writes"] == []
         body = {"job_id": checked["id"], "recorded_by": "opener", "sha256": seal(text, columns)}
         assert desk.boss.post("/api/helper/adopt", json=body).status_code == 200
 

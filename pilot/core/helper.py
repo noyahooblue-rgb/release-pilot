@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 from collections.abc import Callable
@@ -96,6 +97,7 @@ def check_flow(text: str) -> dict[str, Any]:
         or not all(isinstance(s, dict) and s.get("intent") and s.get("action") for s in steps)
         or not isinstance(flow.get("sites", []), list)
         or not isinstance(flow.get("inputs", {}), dict)
+        or not _plain(flow)
     ):
         raise ValueError("流程文件格式不对")
     if flow.get("level") != "readonly":
@@ -103,6 +105,8 @@ def check_flow(text: str) -> dict[str, Any]:
     if not all(_proof_ok(s.get("loaded_by")) for s in steps) or any(
         "shows" in s and s["action"] != "read_table" for s in steps
     ):
+        raise ValueError("流程文件格式不对")
+    if not isinstance(posts := flow.get("query_posts", []), list) or not all(map(_post_ok, posts)):
         raise ValueError("流程文件格式不对")
     # Only what leads the way counts, not the description or the proof that the data arrived.
     done = [[s.get("url"), s.get("value"), *_named(s.get("target"))] for s in steps]
@@ -149,6 +153,76 @@ def _proof_ok(proof: Any) -> bool:
         and isinstance(answers := proof.get("answers"), list)
         and all(isinstance(a, dict) for a in answers)
     )
+
+
+#: What a value that may differ is called; web-pilot writes the marks and compares all the rest.
+_MARKS = {
+    "page": "页码",
+    "time": "时间",
+    "number": "每次不同的数字",
+    "uuid": "每次不同的编号",
+    "any": "不核对，录制时像密钥或编号",
+}
+
+
+def _plain(value: Any) -> bool:
+    """Only what JSON can say: no dates, sets, bytes or loops, which YAML allows."""
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+        text.encode()  # half a character could not be sent to any browser
+        return bool(json.loads(text) == value)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _post_ok(post: Any) -> bool:
+    """Only what ``posts`` can show; an administrator must not agree to anything unseen."""
+
+    def pairs(given: Any) -> bool:
+        return isinstance(given, list) and all(
+            isinstance(p, list) and len(p) == 2 and all(isinstance(t, str) for t in p)
+            for p in given
+        )
+
+    return (
+        isinstance(post, dict)
+        and post.keys() <= {"url", "content_type", "query", "headers", "form", "json"}
+        and all(isinstance(post.get(k), str) for k in ("url", "content_type"))
+        and all(pairs(post.get(k, [])) for k in ("query", "headers", "form"))
+    )
+
+
+#: Blank to the eye, though Unicode calls them printable.
+_BLANK = "\u2800\u3164\uffa0\ufe0e\ufe0f"
+
+
+def _exactly(value: Any, *, marks: bool = True) -> str:
+    """As JSON, so that 7 and "7" differ, with every character that nobody would see spelled out."""
+    text = "".join(
+        c if c in " \n" or (c.isprintable() and c not in _BLANK) else f"\\u{ord(c):04x}"
+        for c in json.dumps(value, ensure_ascii=False, indent=2)
+    )
+    # A mark is a whole value: in quotes that are not a part of a longer text, and no name.
+    mark = r'(?<!\\)"\{(?:(page|time|number)(?::int)?|(uuid|any))\}"(?!:)'
+    if not marks:
+        return text
+    return re.sub(mark, lambda m: f"〔{_MARKS[m.group(1) or m.group(2)]}〕", text)
+
+
+def posts(flow: dict[str, Any]) -> list[str]:
+    """The POST requests that the helper lets out, whole, for an administrator to judge."""
+    shown = []
+    for post in flow.get("query_posts", []):
+        lines = [
+            f"POST {_exactly(post['url'])[1:-1]}",
+            f"内容类型：{_exactly(post['content_type'])}",
+        ]
+        for key, name in (("query", "网址参数"), ("headers", "请求头"), ("form", "内容")):
+            lines += [f"{name} {_exactly(k, marks=False)} = {_exactly(v)}" for k, v in post.get(key, [])]
+        if "json" in post:
+            lines.append(f"内容：\n{_exactly(post['json'])}")
+        shown.append("\n".join(lines))
+    return shown
 
 
 def _named(target: Any) -> list[Any]:
