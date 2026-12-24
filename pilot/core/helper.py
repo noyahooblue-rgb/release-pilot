@@ -115,6 +115,8 @@ def check_flow(text: str) -> dict[str, Any]:
         raise ValueError(
             "这次录制没有指出网页上哪里写着版本号，助手没法核对读到的是不是这张单。请重新录"
         )
+    if not all(isinstance(s.get("columns"), list) and s["columns"] for s in tables):
+        raise ValueError("这次录制没有记下表格的列名，助手可能认错表格。请重新录")
     return flow
 
 

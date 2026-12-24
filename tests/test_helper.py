@@ -28,7 +28,7 @@ WRITE = "POST https://demo.example.com/api/list"
 
 
 TITLE = {"input": "version", "at": "body > h1", "text": "发版单 {input.version}"}
-TABLE = {"id": "t", "intent": "读取表格", "action": "read_table", "shows": TITLE}
+TABLE = {"id": "t", "intent": "读取表格", "action": "read_table", "shows": TITLE, "columns": ["模块"]}
 
 
 def flow_text(**changes: Any) -> str:
@@ -313,6 +313,7 @@ USED = STEP | {"url": "https://demo.example.com/{input.version}"}
         ),
         ({"steps": [USED, TABLE | {"shows": "x"}]}, "哪里写着版本号"),
         ({"steps": [USED, TABLE | {"shows": TITLE | {"text": "发版单"}}]}, "哪里写着版本号"),
+        ({"steps": [USED, TABLE | {"columns": []}]}, "列名"),
         ({"steps": [USED | {"shows": "x"}, TABLE]}, "格式"),
         ({"steps": [USED | {"shows": {"a": 1}}, TABLE]}, "格式"),
         ({"steps": [STEP | {"loaded_by": "x"}]}, "格式"),
