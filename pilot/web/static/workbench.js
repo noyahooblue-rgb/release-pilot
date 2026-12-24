@@ -189,8 +189,9 @@
     backForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const step = document.getElementById("rp-back-step");
-      const name = step.options[step.selectedIndex].text;
-      if (!window.confirm("退回到“" + name + "”，之后的步骤都要重做，确定吗？")) return;
+      const chosen = step.options[step.selectedIndex];
+      const question = "退回到“" + chosen.text + "”，之后的步骤都要重做。" + (chosen.dataset.note || "") + "确定吗？";
+      if (!window.confirm(question)) return;
       try {
         await postJson("/api/orders/" + encodeURIComponent(backForm.dataset.orderId) + "/send-back", {
           step: step.value,
@@ -278,6 +279,7 @@
         await postJson("/api/orders/" + encodeURIComponent(orderId) + "/approve", {
           confirm_version_name: confirmVal,
           reason: reason,
+          seen: btn.dataset.seen || "",
         });
         window.location.reload();
       } catch (err) {

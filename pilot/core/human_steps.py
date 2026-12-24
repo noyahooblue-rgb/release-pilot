@@ -7,6 +7,8 @@ result, which passes the same checks as the program's. A human task is work outs
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -105,10 +107,18 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
     later = list(_RESULTS)[list(_RESULTS).index(step) + 1 :]
     void = {key for s in later for key in _RESULTS[s]}
     kept = {k: v for k, v in plan.items() if k not in void}
+    # The relay answers a repeated attempt with the finished session of the old content.
+    kept["relay_attempt_no"] = int(plan.get("relay_attempt_no", 1) or 1) + 1
+    kept["sent_back"] = int(plan.get("sent_back", 0)) + 1
     if "tasks" in kept:
         valid = tasks_before(tasks, step)
         kept["tasks"] = {k: v for k, v in kept["tasks"].items() if k in valid}
     return kept
+
+
+def review_digest(plan: dict[str, Any]) -> str:
+    """Identifies what an approver was shown, so that a page opened earlier cannot approve something else."""
+    return hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def result_fillers(plan: dict[str, Any]) -> set[str]:

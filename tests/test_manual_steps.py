@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from pilot.adapters.asset_platform import RawOrderEntry, ScrapedOrder
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayError
 from pilot.core.config import PilotConfig
+from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.human_steps import MANUAL_STEPS, HumanTask, load_human_tasks, load_manual_steps
 from pilot.core.state_machine import Stage
 from pilot.steps.manual_results import (
@@ -604,3 +605,78 @@ def test_task_settings_are_checked() -> None:
     for bad in ([task, task], [{**task, "before": "PENDING_APPROVAL"}], [{**task, "id": "A B"}]):
         with pytest.raises(ValueError, match="人工事项|human_tasks"):
             load_human_tasks(bad)
+
+
+def _ready_to_approve(site: Site) -> str:
+    oid = site.to_ingest()
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+    return oid
+
+
+def _seen(site: Site, oid: str) -> str:
+    page = site.approver.get(f"/orders/{oid}").text
+    return page.split('data-seen="', 1)[1].split('"', 1)[0]
+
+
+def test_a_page_opened_before_the_order_was_sent_back_cannot_approve(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    before = _seen(site, oid)
+    assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code == 200
+    site.upload(site.filler, oid, "new.zip", a_zip(b"NEW"))
+    assert site.fill(site.filler, oid, "BUILD", build_id="DEMO-10", file="new.zip").status_code == 200
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+
+    url, body = f"/api/orders/{oid}/approve", {"confirm_version_name": FEATURE}
+    for old in ({}, {"seen": before}):
+        refused = site.approver.post(url, json={**body, **old})
+        assert refused.status_code == 409 and "刷新页面" in refused.json()["detail"]
+    assert site.approver.post(url, json={**body, "seen": _seen(site, oid)}).status_code == 200
+
+
+def test_no_way_back_once_publishing_began(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    before = site.services.orders.get_order(oid)
+    for path, body in (("action", {"action": "rollback"}), ("send-back", {"step": "BUILD"})):
+        refused = site.opener.post(f"/api/orders/{oid}/{path}", json=body)
+        assert refused.status_code in (400, 409) and "退回" in refused.json()["detail"]
+    assert site.services.orders.get_order(oid) == before
+
+
+@pytest.mark.parametrize("way", ["send-back", "rollback"])
+def test_a_build_of_unknown_outcome_from_the_old_list_is_not_taken(tmp_path: Path, way: str) -> None:
+    site = Site(tmp_path, manual_steps=frozenset(MANUAL_STEPS) - {"BUILD"})
+    store = site.services.orders
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "BUILD_CREDENTIAL")
+    store.effects.mark_unknown(store.effects.begin(oid, TRIGGER_BUILD))
+    if way == "send-back":
+        store.send_back(oid, "CHECK_MATERIALS", actor="x")
+    else:
+        store.manual_action(oid, action="rollback", actor="x")
+        site.services.executor.submit(oid, actor="x")
+        site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+    site.wait(oid, "BUILD", "BUILD_TRIGGER_UNCERTAIN")
+    page = site.opener.get(f"/orders/{oid}").text
+    assert "rp-attach-build-btn" not in page and "旧清单" in page
+    old = site.opener.post(f"/api/orders/{oid}/attach-build", json={"build_id": "OLD-1"})
+    assert old.status_code == 409 and "旧清单" in old.json()["detail"]
+
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    assert site.fill(site.filler, oid, "BUILD", build_id="NEW-1", file="out.zip").status_code == 200
+    now = store.effects.latest(oid, TRIGGER_BUILD)
+    assert now is not None and (now.attempt, now.state, now.external_ref) == (3, "CONFIRMED", "NEW-1")
+
+
+def test_going_back_gives_the_relay_a_new_attempt(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    site.services.orders.send_back(oid, "INGEST", actor="x")
+    assert site.services.orders.get_order(oid).plan["relay_attempt_no"] == 2

@@ -24,7 +24,7 @@ from pilot.core.effects import (
 )
 from pilot.core.judge import JudgeService
 from pilot.core.sanitize import SecretRedactor
-from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.core.state_machine import Order, OrderStore, Stage, is_stale_build
 from pilot.steps.failure_analysis import (
     CATEGORY_ADVICE,
     JUDGE_BUILD_FAILURE,
@@ -87,7 +87,18 @@ def run_build_step(
 
         try:
             effect = store.effects.begin(order_id, TRIGGER_BUILD)
-        except EffectUncertainError:
+        except EffectUncertainError as exc:
+            if is_stale_build(order, exc.effect):
+                return store.fail_to_needs_action(
+                    order_id,
+                    reason_code="BUILD_TRIGGER_UNCERTAIN",
+                    reason_message=(
+                        "退回之前触发过一次构建，没有拿到结果。它用的是旧清单，不能沿用。"
+                        "请到构建平台查看，还在跑就先停掉，再点“重新构建”"
+                    ),
+                    actor=actor,
+                    evidence={"source": "build_platform", "modules": modules},
+                )
             return uncertain("上一次触发构建后没有拿到结果，构建可能已经开始")
         except EffectElsewhereError as exc:
             other = exc.effect

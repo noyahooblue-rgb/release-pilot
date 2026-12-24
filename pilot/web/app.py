@@ -34,6 +34,7 @@ from pilot.core.human_steps import (
     MANUAL_STEPS,
     open_tasks,
     result_fillers,
+    review_digest,
     steps_before,
 )
 from pilot.core.instance_lock import hold_data_dir, release_data_dir
@@ -47,6 +48,7 @@ from pilot.core.state_machine import (
     OrderStore,
     SelfApprovalError,
     Stage,
+    is_stale_build,
 )
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
@@ -150,6 +152,8 @@ class CreateOrderRequest(BaseModel):
 class ApproveOrderRequest(BaseModel):
     confirm_version_name: str
     reason: str = ""
+    #: review_digest of the page the approver is looking at
+    seen: str = ""
 
 
 class ApprovalSettingRequest(BaseModel):
@@ -421,6 +425,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         audit_events = services.audit.query(order_id=order_id)
         can_approve = bool(sess and services.auth.can_approve(sess.role))
         can_manage_credentials = bool(sess and services.auth.can_manage_credentials(sess.role))
+        build_effect = services.orders.effects.latest(order_id, TRIGGER_BUILD)
         html = templates.env.get_template("order_detail.html").render(
             request=request,
             session=sess,
@@ -444,12 +449,14 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             entry_columns=COLUMNS,
             entries_text=entries_text(order.plan.get("entries", [])),
             step_names=STEP_NAMES,
+            review_digest=review_digest(order.plan),
+            stale_build=is_stale_build(order, build_effect),
             back_steps=steps_before(order.failed_stage or order.stage.value),
             inbox_files=services.pipeline.manual.inbox(order_id).files(order.plan),
             fillers=sorted(result_fillers(order.plan)),
             two_person_required=services.orders.two_person_required(),
             skippable=order.failed_stage in cfg.skippable_stages,
-            build_effect=services.orders.effects.latest(order_id, TRIGGER_BUILD),
+            build_effect=build_effect,
             decision=next(iter(services.judge.for_order(order_id)), None),
             judge_reasons=JUDGE_REASONS,
             judge_reason_fallback=JUDGE_REASON_FALLBACK,
@@ -748,6 +755,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                 approver=sess.username,
                 confirm_version_name=body.confirm_version_name,
                 reason=body.reason,
+                seen=body.seen,
             )
         except OrderNotFoundError as exc:
             raise HTTPException(status_code=404, detail="发版单不存在") from exc
