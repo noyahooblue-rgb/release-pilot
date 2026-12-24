@@ -26,11 +26,15 @@ from pilot.steps.package_release import (
     is_safe_segment,
     sha256_stream,
 )
+from pilot.steps.sub_versions import SubVersion, order_versions, package_parts
 
 COLUMNS = ("模块", "仓库", "分支", "提交号", "手册路径", "含 SQL")
 _YES = {"是", "有", "y", "yes", "true", "1"}
 _NO = {"否", "无", "n", "no", "false", "0", ""}
 _COMMIT_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+
+#: ``folder.status_key`` of a version whose files are all in the artifact repository.
+UPLOADED = "uploaded"
 
 RelayFactory = Callable[[], VersionRelayClient]
 
@@ -268,6 +272,9 @@ class ManualResults:
             raise
 
     def _build(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
+        versions = order_versions(order.plan)
+        if versions:
+            return self._builds(order, actor, data, versions)
         build_id = str(data.get("build_id", "")).strip()
         file = str(data.get("file", "")).strip()
         source, uploader = self.inbox(order.id).existing(file, order.plan)
@@ -305,21 +312,106 @@ class ManualResults:
             source.unlink()
         return done
 
-    def _checked_in_relay(self, order: Order, data: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        package = order.plan.get("package", {})
-        checked, answer = relay_has_version(
-            self._relay, str(package["target_path"]), version_digest(package["files"])
-        )
-        if not checked:
-            if self._template().is_formal(order.version_name):
-                raise ValueError("现在读不到中转站，正式版必须核对过内容才能继续，请先恢复中转站连接")
-            if data.get("unverified_ok") is not True:
-                raise ValueError("现在读不到中转站，无法核对内容。确认仍要继续，请勾选“未核对也继续”")
-        return checked, answer
+    def _builds(
+        self, order: Order, actor: str, data: dict[str, Any], versions: list[SubVersion]
+    ) -> Order:
+        """The builds of every pipeline of this product, each with one archive or one per sub-version."""
+        shape = self._template().shape
+        if shape is None:
+            raise ValueError("配置里没有写流水线（pipelines），请管理员补上")
+        given = data.get("builds")
+        if not isinstance(given, dict) or not set(given) <= {p.id for p in shape.pipelines}:
+            raise ValueError("流水线和配置对不上，请刷新页面")
+        inbox = self.inbox(order.id)
+        ids: dict[str, str] = {}
+        wanted: list[tuple[str, str, Path, str, str]] = []
+        for p in shape.pipelines:
+            item = given.get(p.id) or {}
+            build_id = str(item.get("build_id", "")).strip()
+            files = {k: str(v).strip() for k, v in (item.get("files") or {}).items()}
+            if not build_id and not any(files.values()):
+                if p.required:
+                    raise ValueError(f"请填写{p.name}的构建编号和产物")
+                continue
+            if not build_id:
+                raise ValueError(f"请填写{p.name}的构建编号")
+            ids[p.id] = build_id
+            for letter in [v.letter for v in versions] if p.each else [""]:
+                label = f"{p.name}{f' {letter} ' if letter else ''}"
+                if not files.get(letter):
+                    raise ValueError(f"还缺{label}的产物")
+                source, uploader = inbox.existing(files[letter], order.plan)
+                if not zipfile.is_zipfile(source):
+                    raise ValueError(f"{label}的产物必须是完整的 zip 文件")
+                wanted.append((p.id, letter, source, files[letter], uploader))
+        if len({name for *_, name, _ in wanted}) != len(wanted):
+            raise ValueError("同一个文件选了两次，每个位置要各传各的产物")
+        self._artifacts.mkdir(parents=True, exist_ok=True)
+        copies: list[Path] = []
+        parts: list[dict[str, str]] = []
+        try:
+            for pipeline, letter, source, _, uploader in wanted:
+                # Hash the platform's own copy: the file in the inbox can still be changed by others.
+                copies.append(self._artifacts / f"{order.id}_manual_{uuid.uuid4().hex[:8]}.zip")
+                shutil.copyfile(source, copies[-1])
+                parts.append(
+                    {
+                        "pipeline": pipeline,
+                        "name": shape.pipeline(pipeline).name,
+                        "letter": letter,
+                        "build_id": ids[pipeline],
+                        "artifact_file": copies[-1].name,
+                        "artifact_sha256": sha256_stream(copies[-1])[1],
+                        "artifact_by": uploader,
+                    }
+                )
+            used = {name for *_, name, _ in wanted}
+            done = self._store.complete_by_hand(
+                order,
+                Stage.BUILD,
+                actor=actor,
+                builds={shape.pipeline(p).action: ref for p, ref in ids.items()},
+                plan={
+                    "build": {
+                        "modules": [str(e["module"]) for e in order.plan.get("entries", [])],
+                        "filled_by": actor,
+                        "parts": parts,
+                    },
+                    "files": {k: v for k, v in order.plan["files"].items() if k not in used},
+                },
+                evidence={"builds": ids, "artifacts": [p["artifact_sha256"] for p in parts]},
+            )
+        except BaseException:
+            for copy in copies:
+                copy.unlink(missing_ok=True)
+            raise
+        for _, _, source, _, _ in wanted:
+            with contextlib.suppress(OSError):  # the platform's own copies are the ones that count
+                source.unlink()
+        return done
+
+    def _checked_in_relay(
+        self, order: Order, data: dict[str, Any], *, pushed: bool = False
+    ) -> tuple[bool, str]:
+        """(checked, layer digest): raises when the relay contradicts us on any version of this order."""
+        layer_sha = ""
+        for part in package_parts(order.plan.get("package", {})):
+            path = str(part["target_path"])
+            checked, answer = relay_has_version(self._relay, path, version_digest(part["files"]))
+            if not checked:
+                if self._template().is_formal(order.version_name):
+                    raise ValueError("现在读不到中转站，正式版必须核对过内容才能继续，请先恢复中转站连接")
+                if data.get("unverified_ok") is not True:
+                    raise ValueError("现在读不到中转站，无法核对内容。确认仍要继续，请勾选“未核对也继续”")
+                return False, ""
+            layer_sha = str(answer.get("manifest_sha256", ""))
+            if pushed and answer["folder"].get("status_key") != UPLOADED:
+                raise ValueError(f"中转站显示 {part['folder']} 还没有推送完成，请推送完再来确认")
+        return True, layer_sha
 
     def _ingest(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
         package = order.plan.get("package", {})
-        checked, answer = self._checked_in_relay(order, data)
+        checked, layer_sha = self._checked_in_relay(order, data)
         return self._store.complete_by_hand(
             order,
             Stage.INGEST,
@@ -328,9 +420,8 @@ class ManualResults:
                 "ingest": {
                     "target_path": package["target_path"],
                     "layer_path": package["layer_path"],
-                    "folder": package["folder"],
                     "manifest_sha256": package["manifest_sha256"],
-                    "layer_manifest_sha256": str(answer.get("manifest_sha256", "")),
+                    "layer_manifest_sha256": layer_sha,
                     "client_ref": order.id,
                     "attempt_no": int(order.plan.get("relay_attempt_no", 1) or 1),
                     "sealed": True,
@@ -346,9 +437,7 @@ class ManualResults:
             raise InvalidTransitionError("这张单还没有放行，不能标为已发布")
         if data.get("confirmed") is not True:
             raise ValueError("请先在中转站确认已推送完成，再勾选确认")
-        checked, answer = self._checked_in_relay(order, data)
-        if checked and answer["folder"].get("status_key") != "uploaded":
-            raise ValueError("中转站显示这个版本还没有推送完成，请推送完再来确认")
+        checked, _ = self._checked_in_relay(order, data, pushed=True)
         return self._store.complete_by_hand(
             order,
             Stage.PUBLISHING,

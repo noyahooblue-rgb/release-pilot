@@ -130,7 +130,7 @@ def check_site(site: Path) -> int:
     try:
         config = PilotConfig.from_yaml(site / name)
         name = "package-template.yaml"
-        load_package_template(site / name)
+        template = load_package_template(site / name)
     except UnicodeDecodeError as exc:
         raise SetupError(f"{name} 要存成 UTF-8 编码（记事本：另存为，编码选 UTF-8）") from exc
     except FileNotFoundError as exc:
@@ -139,6 +139,9 @@ def check_site(site: Path) -> int:
         raise SetupError(f"{name} 写得不对：{exc}") from exc
     if not config.relay_project:
         print("提醒：pilot.yaml 的 relay_project 还没填，填好之前不能组包入库。")
+    if template.shape is not None:
+        names = "、".join(f"{p.name}{'' if p.required else '（可选）'}" for p in template.shape.pipelines)
+        print(f"一张单包含的子版本：{'、'.join(template.shape.letters)}；构建流水线：{names}。")
     return config.port
 
 
@@ -190,7 +193,7 @@ def service(root: Path, action: str) -> None:
 def stop(root: Path) -> None:
     run(root / f"{SERVICE}.exe", "stopwait")
     if port_open(check_port(root)):
-        raise SetupError("服务没有停下来，已中止，什么都没改")
+        raise SetupError("服务没有停下来，已中止")
 
 
 def check_port(root: Path) -> int:
@@ -271,9 +274,9 @@ def install(root: Path, *, name: str, port: int, lan: bool) -> None:
 
     try:
         _install(root, version, name=name, port=port, lan=lan)
-    except SetupError as exc:
+    except (SetupError, OSError, KeyboardInterrupt) as exc:
         raise SetupError(
-            f"{exc}\n安装停在一半。先运行 {root} 里的“卸载服务.bat”（提示没有注册就不用管），再删掉这个目录重装"
+            f"{str(exc) or '已取消'}\n安装停在一半。先运行 {root} 里的“卸载服务.bat”（提示没有注册就不用管），再删掉这个目录重装"
         ) from exc
 
 
@@ -324,8 +327,8 @@ def _install(root: Path, version: str, *, name: str, port: int, lan: bool) -> No
         approver = input("放行人的登录名（直接回车跳过，以后用“重设密码.bat”建）：").strip()
         if approver:
             set_user(root, approver, "approver")
-    except SetupError as exc:
-        print(exc)  # the service runs; an account can be made later
+    except (SetupError, KeyboardInterrupt) as exc:  # the service runs; accounts can wait
+        print(str(exc) or "账号没有建完，以后用“重设密码.bat”建。")
 
     print(f"\n[5/5] 装好了，版本 {version}。在这台机器上打开 http://127.0.0.1:{port}")
     if lan:
@@ -340,10 +343,14 @@ def go_back(root: Path, port: int, restore: Callable[[], None]) -> None:
     try:
         run(root / f"{SERVICE}.exe", "stopwait")
         restore()
-        start(root, port)
-    except Exception as exc:
+        try:
+            start(root, port)
+        except SetupError:
+            if not healthy(port, 3):  # it may never have stopped
+                raise
+    except BaseException as exc:
         raise SetupError(
-            f"换回之后也没有启动成功，发版平台现在是停着的：{exc}\n"
+            f"换回之后也没有启动成功，发版平台现在是停着的：{str(exc) or '已取消'}\n"
             "急着发版就先照导出的手工步骤做，并把 logs 目录里的日志发给 Claude"
         ) from exc
 
@@ -355,8 +362,8 @@ def switch(root: Path, version: str) -> None:
         raise SetupError(f"服务 {name} 没有注册，不能切换版本")
     port = check_port(root)
     old = read(root / "current.txt")
-    stop(root)
     try:
+        stop(root)
         print(f"已备份到 {backup(root)}")
         use_version(root, version, name=name, lan=lan)
         start(root, port)
@@ -413,13 +420,16 @@ def configure(root: Path) -> None:
         run(root / f"{SERVICE}.exe", "stopwait")
         start(root, port)
     except BaseException as exc:
+        reason = str(exc) or "已取消"
         if stopped and old_port:
+            print(f"没有生效：{reason}\n正在换回改之前的配置……")
             go_back(root, old_port, restore)
         else:
             restore()
-        raise SetupError(
-            f"{str(exc) or '已取消'}\n已换回改之前的配置，你改的内容存在 site 目录的 .failed 文件里"
-        ) from exc
+        note = "已换回改之前的配置，你改的内容存在 site 目录的 .failed 文件里"
+        if stopped and not old_port:
+            note += "。改之前的配置本来就有问题，发版平台现在是停着的，请再运行一次“改配置.bat”"
+        raise SetupError(f"{reason}\n{note}") from exc
     print(f"配置已生效：http://127.0.0.1:{port}")
 
 

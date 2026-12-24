@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import yaml
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -52,7 +53,8 @@ from pilot.core.state_machine import (
 )
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
-from pilot.steps.manual_results import COLUMNS, entries_text
+from pilot.steps.manual_results import COLUMNS, entries_text, version_digest
+from pilot.steps.sub_versions import ReleaseShape, order_versions, package_parts
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
 MAX_UPLOAD_BYTES = 16 * 1024**3
@@ -135,7 +137,7 @@ JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 
 #: Written by a step or an approval, never by whoever opens an order.
 STEP_RESULT_KEYS = frozenset(
-    {"approval", "tasks", "files", "material_check", "build", "package", "ingest", "publish"}
+    {"sub_versions", "approval", "tasks", "files", "material_check", "build", "package", "ingest", "publish"}
 )
 
 
@@ -147,6 +149,8 @@ class LoginRequest(BaseModel):
 class CreateOrderRequest(BaseModel):
     version_name: str
     plan: dict[str, Any] = {}
+    #: Which sub-versions to release, where the site has several; None: all of them.
+    letters: list[str] | None = None
 
 
 class ApproveOrderRequest(BaseModel):
@@ -375,6 +379,13 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "release-pilot", "version": "0.1.0"}
 
+    def shape_for_page() -> ReleaseShape | None:
+        """A broken template file must not take the pages down; opening an order reports it."""
+        try:
+            return services.pipeline.package_template().shape
+        except (OSError, ValueError, yaml.YAMLError):
+            return None
+
     @app.get("/", response_class=HTMLResponse)
     def home_page(request: Request, rp_session: str | None = Cookie(default=None)) -> HTMLResponse:
         sess = services.auth.get_session(rp_session)
@@ -402,6 +413,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             stage_badge_class=_stage_badge_class,
             two_person_required=services.orders.two_person_required(),
             needs_batch=bool(cfg.relay_project),
+            shape=shape_for_page(),
             tasks_left={
                 o.id: len(open_tasks(cfg.human_tasks, o.plan, AFTER_PUBLISH))
                 for o in orders
@@ -426,6 +438,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         can_approve = bool(sess and services.auth.can_approve(sess.role))
         can_manage_credentials = bool(sess and services.auth.can_manage_credentials(sess.role))
         build_effect = services.orders.effects.latest(order_id, TRIGGER_BUILD)
+        inbox_files = services.pipeline.manual.inbox(order_id).files(order.plan)
         html = templates.env.get_template("order_detail.html").render(
             request=request,
             session=sess,
@@ -452,11 +465,16 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             review_digest=review_digest(order.plan),
             stale_build=is_stale_build(order, build_effect),
             back_steps=steps_before(order.failed_stage or order.stage.value),
-            inbox_files=services.pipeline.manual.inbox(order_id).files(order.plan),
+            inbox_files=inbox_files,
+            zips=[f for f in inbox_files if f["name"].lower().endswith(".zip")],
             fillers=sorted(result_fillers(order.plan)),
             two_person_required=services.orders.two_person_required(),
             skippable=order.failed_stage in cfg.skippable_stages,
             build_effect=build_effect,
+            shape=shape_for_page(),
+            sub_versions=order_versions(order.plan),
+            package_parts=package_parts(order.plan.get("package", {})),
+            version_digest=version_digest,
             decision=next(iter(services.judge.for_order(order_id)), None),
             judge_reasons=JUDGE_REASONS,
             judge_reason_fallback=JUDGE_REASON_FALLBACK,
@@ -555,13 +573,19 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         if written_by_steps:
             raise HTTPException(status_code=400, detail=f"开单时不能带步骤结果：{'、'.join(sorted(written_by_steps))}")
         try:
+            plan = dict(body.plan)
+            shape = services.pipeline.package_template().shape
+            if shape is not None:
+                plan["sub_versions"] = [asdict(v) for v in shape.names(body.version_name.strip(), body.letters)]
             order = services.orders.create_order(
                 version_name=body.version_name,
                 actor=sess.username,
-                plan=body.plan,
+                plan=plan,
             )
         except DuplicateActiveOrderError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except yaml.YAMLError as exc:
+            raise HTTPException(status_code=400, detail="package-template.yaml 格式不对，请管理员改好") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return asdict(order)

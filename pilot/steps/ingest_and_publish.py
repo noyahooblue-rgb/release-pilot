@@ -22,7 +22,56 @@ from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.handoff import HandoffSender
-from pilot.steps.manual_results import relay_has_version, version_digest
+from pilot.steps.manual_results import UPLOADED, relay_has_version, version_digest
+from pilot.steps.sub_versions import package_parts
+
+#: The relay refuses to write into a sealed version (the second one is the offline fake's).
+_SEALED_CODES = frozenset({"version_sealed", "ALREADY_SEALED"})
+
+
+class _StopError(Exception):
+    """The step cannot go on; carries what the order shows to the person."""
+
+    def __init__(self, reason_code: str, message: str, evidence: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.evidence = evidence
+
+
+def _relay_failure(exc: VersionRelayError, other: str = "") -> tuple[str, int]:
+    """(reason code, HTTP status) for an answer of the relay that a person has to look at."""
+    match exc:
+        case RelayAuthError():
+            return "RELAY_AUTH_FAILED", 401
+        case RelayForbiddenError():
+            return "RELAY_FORBIDDEN", 403
+        case _ if other:
+            return other, exc.status_code
+        case RelayConflictError():
+            return exc.code or "RELAY_CONFLICT", 409
+        case RelayChecksumError():
+            return "HASH_MISMATCH", 422
+        case RelayConcurrencyError():
+            return "RELAY_CONCURRENCY_LIMIT", 429
+    return "RELAY_ERROR", exc.status_code
+
+
+def _by_digest(part: dict[str, Any]) -> bool:
+    """Whether the relay can tell the digest of this version: only below a type layer (4 levels)."""
+    return bool(part.get("layer_path")) and part["layer_path"] != part["target_path"]
+
+
+def _checked(relay: VersionRelayClient, part: dict[str, Any], reason_code: str) -> dict[str, Any]:
+    """The relay's ``folder`` of one version whose sealed content is exactly what was packaged."""
+    try:
+        checked, answer = relay_has_version(lambda: relay, part["target_path"], version_digest(part["files"]))
+        problem = "" if checked else "现在读不到中转站里这个版本的内容"
+    except ValueError as exc:
+        problem = str(exc)
+    if problem:
+        raise _StopError(reason_code, f"{part['folder']}：{problem}", {"target_path": part["target_path"]})
+    folder: dict[str, Any] = answer["folder"]
+    return folder
 
 
 def run_ingest_and_seal(
@@ -36,17 +85,19 @@ def run_ingest_and_seal(
     audit: AuditLogger | None = None,
     handoff_dir: Path | None = None,
 ) -> Order:
-    """Ingest packaged files into VersionRelay and seal with publish=False ONLY -> PENDING_APPROVAL."""
+    """Ingest every packaged version and seal the layer with publish=False ONLY -> PENDING_APPROVAL.
+
+    Safe to run again: a version that the relay took in already is not sent twice, and one that is
+    sealed already counts as done if its content is exactly what was packaged.
+    """
     order = store.get_order(order_id)
     if order.stage != Stage.INGEST:
         raise ValueError(f"expected order in INGEST, got {order.stage.value}")
 
     pkg = order.plan.get("package", {})
-    target_path = str(pkg.get("target_path", "")).strip()
-    order_rel_dir = str(pkg.get("order_rel_dir", "")).strip()
-    files_spec = pkg.get("files", [])
-    local_manifest_sha = str(pkg.get("manifest_sha256", "")).strip()
-    if not target_path or not order_rel_dir or not files_spec or not local_manifest_sha:
+    parts = package_parts(pkg)
+    needed = ("target_path", "order_rel_dir", "files", "manifest_sha256")
+    if not parts or not all(part.get(key) for part in parts for key in needed):
         return store.fail_to_needs_action(
             order_id,
             reason_code="MISSING_PACKAGE",
@@ -55,128 +106,108 @@ def run_ingest_and_seal(
             evidence={"stage": Stage.INGEST.value},
         )
 
-    pkg_dir = (work_root / order_rel_dir).resolve()
+    target_path = str(pkg["target_path"])
     layer_path = str(pkg.get("layer_path", "")).strip() or target_path
-    folder = str(pkg.get("folder", "")).strip()
+    manifest_sha = str(pkg["manifest_sha256"])
     attempt_no = max(1, int(order.plan.get("relay_attempt_no", 1) or 1))
     client_ref = order.id
-    idempotency_key = f"{order.id}:{local_manifest_sha[:16]}"
+    idempotency_key = ""
     handoff = HandoffSender(root=handoff_dir) if handoff_dir is not None else None
+    session_ids: list[str] = []
 
     try:
         # API 1.1 compatibility (GET /api/v1/status). An older relay without it answers 404:
         # then the legacy token-bound idempotency key is used instead of client_ref/attempt_no.
-        legacy = False
         try:
             st = relay_client.get_relay_status()
             major = str(st.get("api_version", "")).split(".", 1)[0]
             if major != "1":
-                return store.fail_to_needs_action(
-                    order_id,
-                    reason_code="RELAY_INCOMPATIBLE",
-                    reason_message=f"中转站接口版本 {st.get('api_version', '')} 与本平台（1.x）不兼容",
-                    actor=actor,
-                    evidence={"relay_version": str(st.get("version", ""))},
+                raise _StopError(
+                    "RELAY_INCOMPATIBLE",
+                    f"中转站接口版本 {st.get('api_version', '')} 与本平台（1.x）不兼容",
+                    {"relay_version": str(st.get("version", ""))},
                 )
         except RelayNotFoundError:
-            legacy = True
+            client_ref = ""
 
         with relay_client.ingest_slot():
-            session_id = ""
-            for round_no in range(2):
-                try:
-                    session_id = _ingest_once(
-                        store,
-                        order_id,
-                        relay_client,
-                        actor=actor,
-                        target_path=target_path,
-                        files_spec=files_spec,
-                        pkg_dir=pkg_dir,
-                        chunk_size=chunk_size,
-                        client_ref="" if legacy else client_ref,
-                        attempt_no=attempt_no,
-                        idempotency_key=idempotency_key if legacy else "",
-                        handoff=handoff,
-                    )
-                    break
-                except RelayNotFoundError as exc:
-                    # Sessions do not survive a relay restart: rebuild once with attempt_no + 1.
-                    if legacy or round_no == 1 or exc.code != "session_not_found":
-                        raise
-                    attempt_no += 1
-                    plan = dict(store.get_order(order_id).plan)
-                    plan["relay_attempt_no"] = attempt_no
-                    store.update_plan(order_id, plan=plan, actor=actor)
+            for part in parts:
+                for round_no in range(2):
+                    if not client_ref:
+                        idempotency_key = f"{order.id}:{part['manifest_sha256'][:16]}"
+                    try:
+                        session_ids.append(
+                            _ingest_once(
+                                store,
+                                order_id,
+                                relay_client,
+                                actor=actor,
+                                target_path=part["target_path"],
+                                files_spec=part["files"],
+                                pkg_dir=(work_root / part["order_rel_dir"]).resolve(),
+                                chunk_size=chunk_size,
+                                client_ref=client_ref,
+                                attempt_no=attempt_no,
+                                idempotency_key=idempotency_key,
+                                handoff=handoff,
+                            )
+                        )
+                        break
+                    except RelayNotFoundError as exc:
+                        # Sessions do not survive a relay restart: rebuild once with attempt_no + 1.
+                        if not client_ref or round_no == 1 or exc.code != "session_not_found":
+                            raise
+                        attempt_no += 1
+                        plan = dict(store.get_order(order_id).plan)
+                        plan["relay_attempt_no"] = attempt_no
+                        store.update_plan(order_id, plan=plan, actor=actor)
+                    except RelayConflictError as exc:
+                        # Sealed before we were interrupted. Anything but our own content stops here.
+                        if exc.code not in _SEALED_CODES or not _by_digest(part):
+                            raise
+                        _checked(relay_client, part, exc.code)
+                        break
 
             # Hard rule: INGEST never calls publish=True. The whole type layer is sealed once.
             sealed = relay_client.seal(
                 path=layer_path,
                 publish=False,
-                client_ref="" if legacy else client_ref,
+                client_ref=client_ref,
                 attempt_no=attempt_no,
             )
-            seal_status = str(sealed.get("status", "")).lower()
-            if not (seal_status == "sealed" or sealed.get("sealed") is True):
-                return store.fail_to_needs_action(
-                    order_id,
-                    reason_code="SEAL_NOT_CONFIRMED",
-                    reason_message=f"中转站封版未确认（状态 {seal_status or '未知'}），已暂停等待人工核对",
-                    actor=actor,
-                    evidence={"layer_path": layer_path, "seal_status": seal_status},
-                )
-            layer_sha = str(sealed.get("manifest_sha256", "")).strip()
-            layer_files = int(sealed.get("file_count", 0) or 0)
+        seal_status = str(sealed.get("status", "")).lower()
+        if _by_digest(parts[0]):
+            # Not the status: a layer sealed earlier answers with that of its last push.
+            for part in parts:
+                _checked(relay_client, part, "SEAL_NOT_CONFIRMED")
+        elif not (seal_status == "sealed" or sealed.get("sealed") is True):
+            raise _StopError(
+                "SEAL_NOT_CONFIRMED",
+                f"中转站封版未确认（状态 {seal_status or '未知'}），已暂停等待人工核对",
+                {"layer_path": layer_path, "seal_status": seal_status},
+            )
+        layer_sha = str(sealed.get("manifest_sha256", "")).strip()
+        layer_files = int(sealed.get("file_count", 0) or 0)
 
-    except RelayAuthError as exc:
+    except _StopError as exc:
         return store.fail_to_needs_action(
             order_id,
-            reason_code="RELAY_AUTH_FAILED",
+            reason_code=exc.reason_code,
             reason_message=str(exc),
             actor=actor,
-            evidence={"status_code": 401, "code": exc.code},
-        )
-    except RelayForbiddenError as exc:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="RELAY_FORBIDDEN",
-            reason_message=str(exc),
-            actor=actor,
-            evidence={"status_code": 403, "code": exc.code},
-        )
-    except RelayConflictError as exc:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code=exc.code or "RELAY_CONFLICT",
-            reason_message=str(exc),
-            actor=actor,
-            evidence={"status_code": 409, "code": exc.code},
-        )
-    except RelayChecksumError as exc:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="HASH_MISMATCH",
-            reason_message=str(exc),
-            actor=actor,
-            evidence={"status_code": 422, "code": exc.code},
-        )
-    except RelayConcurrencyError as exc:
-        return store.fail_to_needs_action(
-            order_id,
-            reason_code="RELAY_CONCURRENCY_LIMIT",
-            reason_message=str(exc),
-            actor=actor,
-            evidence={"status_code": 429, "code": exc.code},
+            evidence=exc.evidence,
         )
     except VersionRelayError as exc:
+        reason_code, status = _relay_failure(exc)
         return store.fail_to_needs_action(
             order_id,
-            reason_code="RELAY_ERROR",
+            reason_code=reason_code,
             reason_message=str(exc),
             actor=actor,
-            evidence={"status_code": exc.status_code, "code": exc.code},
+            evidence={"status_code": status, "code": exc.code},
         )
 
+    session_id = session_ids[-1] if session_ids else ""
     if audit is not None:
         audit.record(
             "external_call",
@@ -188,9 +219,10 @@ def run_ingest_and_seal(
             detail={
                 "target_path": target_path,
                 "layer_path": layer_path,
-                "session_id": session_id,
+                "versions": [part["target_path"] for part in parts],
+                "session_id": "、".join(session_ids),
                 "attempt_no": attempt_no,
-                "local_manifest_sha256": local_manifest_sha,
+                "local_manifest_sha256": manifest_sha,
                 "layer_manifest_sha256": layer_sha,
                 "publish": False,
                 **({"handoff": handoff.evidence()} if handoff is not None else {}),
@@ -200,13 +232,12 @@ def run_ingest_and_seal(
     updated_plan = dict(store.get_order(order_id).plan)
     updated_plan["ingest"] = {
         "session_id": session_id,
-        "client_ref": "" if legacy else client_ref,
+        "client_ref": client_ref,
         "attempt_no": attempt_no,
-        "idempotency_key": idempotency_key if legacy else "",
+        "idempotency_key": idempotency_key,
         "target_path": target_path,
         "layer_path": layer_path,
-        "folder": folder,
-        "manifest_sha256": local_manifest_sha,
+        "manifest_sha256": manifest_sha,
         "layer_manifest_sha256": layer_sha,
         "layer_file_count": layer_files,
         "sealed": True,
@@ -262,6 +293,8 @@ def _ingest_once(
         external_ref=session_id,
         evidence={"session_id": session_id, "target_path": target_path, "attempt_no": attempt_no},
     )
+    if created.get("status") == "ingested":
+        return session_id  # taken in by an earlier run; the relay closed this session
     for fspec in files_spec:
         rel = str(fspec["rel"])
         if handoff is not None and handoff.send(
@@ -365,164 +398,200 @@ def run_publish_step(
 
     It never decides approval itself: the order must already be in PUBLISHING, which only the
     /approve route (role + name confirmation + second person) or approve_and_publish reaches.
-    A persisted job id is polled, never re-requested.
+
+    An order is published when the relay says so for each of its versions, with the content that was
+    packaged. A finished job alone proves nothing: while the layer is being pushed the relay answers
+    with that job, whoever started it. A stored job is polled first; another push is requested only
+    for versions that are still missing, after somebody else's job or when a person retries.
     """
     order = store.get_order(order_id)
     if order.stage != Stage.PUBLISHING:
         raise ValueError(f"expected order in PUBLISHING, got {order.stage.value}")
-    target_path = str(order.plan.get("ingest", {}).get("target_path", "")).strip()
-    if not target_path:
+    try:
+        evidence = _publish(
+            store,
+            order,
+            relay_client,
+            actor=actor,
+            poll_interval_sec=poll_interval_sec,
+            deadline=monotonic_fn() + max(0.0, timeout_sec),
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
+    except _StopError as exc:
         return store.fail_to_needs_action(
             order_id,
-            reason_code="MISSING_SEALED_PATH",
-            reason_message="发版单缺少已封版目标路径，无法发布",
+            reason_code=exc.reason_code,
+            reason_message=str(exc),
             actor=actor,
-            evidence={"stage": Stage.PUBLISHING.value},
+            evidence=exc.evidence,
         )
+    return store.transition(
+        order_id,
+        Stage.PUBLISHED,
+        actor=actor,
+        checkpoint="PUBLISHED",
+        external_ref=evidence["job_id"],
+        evidence={
+            **evidence,
+            "approved_by": str(order.plan.get("approval", {}).get("approved_by", actor)),
+        },
+    )
+
+
+def _missing(relay: VersionRelayClient, order: Order, parts: list[dict[str, Any]]) -> tuple[list[str], bool]:
+    """(versions not pushed yet, whether the relay can tell). Stops when any content has changed."""
     ingest = order.plan.get("ingest", {})
-    layer_path = str(ingest.get("layer_path", "")).strip() or target_path
-    folder = str(ingest.get("folder", "")).strip()
-    recorded_layer_sha = str(ingest.get("layer_manifest_sha256", "")).strip()
-    client_ref = str(ingest.get("client_ref", "")).strip()
-    attempt_no = int(ingest.get("attempt_no", 1) or 1)
-    job_id = order.external_ref.strip()
-    if not job_id:
-        if ingest.get("verified") is False:
-            # Taken in by hand while the relay could not be read: compare now, before the push.
-            files = order.plan.get("package", {}).get("files", [])
-            problem = "现在读不到中转站里这个版本的内容"
-            try:
-                verified, _ = relay_has_version(lambda: relay_client, target_path, version_digest(files))
-            except ValueError as exc:
-                verified, problem = False, str(exc)
-            if not verified:
-                return store.fail_to_needs_action(
-                    order_id,
-                    reason_code="VERSION_NOT_VERIFIED",
-                    reason_message=f"人工入库的内容还没有核对过，没有推送：{problem}",
-                    actor=actor,
-                    evidence={"target_path": target_path},
-                )
-        try:
-            # The layer digest recorded at seal time must still hold: anything sealed into the
-            # layer since then (another sub-version, a re-seal) needs a person to look first.
-            if recorded_layer_sha:
-                ver = relay_client.get_version_status(layer_path)
-                now_sha = str(ver.get("manifest_sha256", "")).strip()
-                if now_sha != recorded_layer_sha:
-                    return store.fail_to_needs_action(
-                        order_id,
-                        reason_code="LAYER_MANIFEST_CHANGED",
-                        reason_message="封版后类型层清单摘要已变化，放行已暂停，请核对后重新封版",
-                        actor=actor,
-                        evidence={
-                            "layer_path": layer_path,
-                            "recorded_manifest_sha256": recorded_layer_sha,
-                            "current_manifest_sha256": now_sha,
-                        },
-                    )
-            pub_resp = relay_client.seal(
-                path=layer_path,
-                publish=True,
-                folders=[folder] if folder and layer_path != target_path else None,
-                client_ref=client_ref,
-                attempt_no=attempt_no,
+    if not _by_digest(parts[0]):
+        # A version that is its own layer (offline demo): compare what was recorded at seal time.
+        recorded = str(ingest.get("layer_manifest_sha256", "")).strip()
+        now_sha = str(relay.get_version_status(parts[0]["target_path"]).get("manifest_sha256", "")).strip()
+        if recorded and now_sha != recorded:
+            raise _StopError(
+                "VERSION_DIGEST_CHANGED",
+                "封版后中转站里的内容变了，没有推送，请核对",
+                {"target_path": parts[0]["target_path"]},
             )
-        except RelayAuthError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="RELAY_AUTH_FAILED",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"status_code": 401, "code": exc.code},
-            )
-        except RelayForbiddenError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="RELAY_FORBIDDEN",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"status_code": 403, "code": exc.code},
-            )
-        except VersionRelayError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code=exc.code or "PUBLISH_TRIGGER_FAILED",
-                reason_message=str(exc),
-                actor=actor,
-                evidence={"status_code": exc.status_code, "code": exc.code},
-            )
+        return [parts[0]["folder"]], False
+    # Taken in by hand while the relay could not be read: this is the first comparison.
+    code = "VERSION_NOT_VERIFIED" if ingest.get("verified") is False else "VERSION_DIGEST_CHANGED"
+    states = {part["folder"]: _checked(relay, part, code) for part in parts}
+    told = all("status_key" in folder for folder in states.values())
+    return [name for name, folder in states.items() if folder.get("status_key") != UPLOADED], told
 
-        job_id = str(pub_resp.get("job_id", "")).strip()
-        if not job_id:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="PUBLISH_TRIGGER_FAILED",
-                reason_message="中转站未返回发布任务号",
-                actor=actor,
-                evidence={"target_path": target_path},
-            )
-        order = store.update_checkpoint(
-            order_id,
-            checkpoint="PUBLISH_TRIGGERED",
-            actor=actor,
-            external_ref=job_id,
-            evidence={"job_id": job_id, "target_path": target_path},
+
+def _publish(
+    store: OrderStore,
+    order: Order,
+    relay: VersionRelayClient,
+    *,
+    actor: str,
+    poll_interval_sec: float,
+    deadline: float,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+) -> dict[str, Any]:
+    """Push what is missing and wait; returns the evidence once every version is there."""
+    ingest = order.plan.get("ingest", {})
+    target_path = str(ingest.get("target_path", "")).strip()
+    # Without a package there is nothing to compare with; only a version without a layer may go on.
+    parts = package_parts(order.plan.get("package", {})) or [{**ingest, "folder": "", "files": []}]
+    if not target_path:
+        raise _StopError(
+            "MISSING_SEALED_PATH",
+            "发版单缺少已封版目标路径，无法发布",
+            {"stage": Stage.PUBLISHING.value},
         )
+    layer_path = str(ingest.get("layer_path", "")).strip() or target_path
+    ours = [str(part.get("folder", "")) for part in parts]
+    job_id = order.external_ref.strip()
+    ask_again = "MANUAL_RETRY" in order.checkpoint
 
-    deadline = monotonic_fn() + max(0.0, timeout_sec)
+    def progress(missing: list[str]) -> str:
+        if len(ours) == 1:
+            return ""
+        pushed = [name for name in ours if name not in missing]
+        return f"。已推送：{'、'.join(pushed) or '无'}；没推送：{'、'.join(missing) or '无'}"
+
     while True:
         try:
-            job = relay_client.get_job_status(job_id)
+            missing, told = _missing(relay, order, parts)
         except VersionRelayError as exc:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="PUBLISH_POLL_FAILED",
-                reason_message=str(exc),
+            code, status = _relay_failure(exc, exc.code or "PUBLISH_TRIGGER_FAILED")
+            raise _StopError(code, str(exc), {"status_code": status, "code": exc.code}) from exc
+        if not missing:
+            return {"job_id": job_id, "target_path": target_path, "versions": ours}
+
+        if not job_id:
+            job_id = _request_push(relay, ingest, layer_path, missing if _by_digest(parts[0]) else [])
+            store.update_checkpoint(
+                order.id,
+                checkpoint="PUBLISH_TRIGGERED",
                 actor=actor,
-                evidence={"job_id": job_id},
+                external_ref=job_id,
+                evidence={"job_id": job_id, "target_path": target_path, "folders": missing},
             )
 
-        # API: the job field is "status" (older fakes said "state").
-        state = str(job.get("status", job.get("state", ""))).lower()
-        if state in _PUBLISH_RUNNING:
-            pass
-        elif state != "published" and state != "needs_action":
-            # failed / blocked / sealed-after-publish / anything unknown: a person decides.
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="PUBLISH_" + (state.upper() or "UNKNOWN_STATUS"),
-                reason_message=f"发布任务 {job_id} 状态为 {state or '未知'}，需人工核对中转站",
+        while True:
+            try:
+                job = relay.get_job_status(job_id)
+            except VersionRelayError as exc:
+                if isinstance(exc, RelayNotFoundError) and ask_again:
+                    job, state = {}, "forgotten"
+                    break
+                raise _StopError("PUBLISH_POLL_FAILED", str(exc), {"job_id": job_id}) from exc
+            state = str(job.get("status", job.get("state", ""))).lower()  # older fakes said "state"
+            if state not in _PUBLISH_RUNNING:
+                break
+            ask_again = False  # the job goes on: that is what the person is waiting for
+            if monotonic_fn() >= deadline:
+                raise _StopError(
+                    "PUBLISH_TIMEOUT",
+                    f"发布任务 {job_id} 还没有结束，点重试继续等{progress(missing)}",
+                    {"job_id": job_id, "last_state": state},
+                )
+            sleep_fn(poll_interval_sec)
+
+        evidence = {"job_id": job_id, "target_path": target_path, "job": job}
+        # The versions named by the job; a job of the whole layer names none.
+        info = job.get("jfrog")
+        named = {str(name) for name in info.get("folders") or []} if isinstance(info, dict) else set(ours)
+        if state == "published" and not told and set(ours) <= named:
+            return {"job_id": job_id, "target_path": target_path, "versions": ours}
+        missing, told = _missing(relay, order, parts)
+        if not missing:
+            continue
+        # Somebody else's push, an earlier one of only some of our versions, or a person asked for
+        # another one: ours is still to be made.
+        others = not named or not named <= set(ours) or (state == "published" and not set(missing) <= named)
+        if (others or ask_again) and monotonic_fn() < deadline:
+            ask_again = False
+            sleep_fn(poll_interval_sec)
+            last, job_id = job_id, ""
+            store.update_checkpoint(
+                order.id,
+                checkpoint="PUSH_AGAIN",
                 actor=actor,
-                evidence={"job_id": job_id, "target_path": target_path, "job": job},
+                external_ref="",
+                evidence={"finished_job": last, "state": state, "missing": missing},
             )
+            continue
         if state == "published":
-            return store.transition(
-                order_id,
-                Stage.PUBLISHED,
-                actor=actor,
-                checkpoint="PUBLISHED",
-                external_ref=job_id,
-                evidence={
-                    "job_id": job_id,
-                    "target_path": target_path,
-                    "approved_by": str(order.plan.get("approval", {}).get("approved_by", actor)),
-                },
+            raise _StopError(
+                "PUBLISH_NOT_CONFIRMED",
+                f"发布任务 {job_id} 已结束，但中转站没有显示全部推送完成，请到中转站核对{progress(missing)}",
+                evidence,
             )
         if state == "needs_action":
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code=str(job.get("reason_code", "PUBLISH_NEEDS_ACTION")),
-                reason_message=str(job.get("reason_message", "远端发布前检失败，需人工处理")),
-                actor=actor,
-                evidence={"job_id": job_id, "target_path": target_path, "job": job},
+            # The real relay puts a sentence for people into reason_code.
+            code = str(job.get("reason_code") or "")
+            text = str(job.get("reason_message") or ("" if code.isascii() else code))
+            raise _StopError(
+                code if code and code.isascii() else "PUBLISH_NEEDS_ACTION",
+                (text or "远端发布前检失败，需人工处理") + progress(missing),
+                evidence,
             )
-        if monotonic_fn() >= deadline:
-            return store.fail_to_needs_action(
-                order_id,
-                reason_code="PUBLISH_TIMEOUT",
-                reason_message=f"发布任务 {job_id} 轮询超时，请核对中转站状态",
-                actor=actor,
-                evidence={"job_id": job_id, "last_state": state},
-            )
-        sleep_fn(poll_interval_sec)
+        # failed / blocked / sealed-after-publish / anything unknown: a person decides.
+        raise _StopError(
+            "PUBLISH_" + (state.upper() or "UNKNOWN_STATUS"),
+            f"发布任务 {job_id} 状态为 {state or '未知'}，需人工核对中转站{progress(missing)}",
+            evidence,
+        )
+
+
+def _request_push(relay: VersionRelayClient, ingest: dict[str, Any], layer_path: str, folders: list[str]) -> str:
+    try:
+        answer = relay.seal(
+            path=layer_path,
+            publish=True,
+            folders=folders or None,
+            client_ref=str(ingest.get("client_ref", "")).strip(),
+            attempt_no=int(ingest.get("attempt_no", 1) or 1),
+        )
+    except VersionRelayError as exc:
+        code, status = _relay_failure(exc, exc.code or "PUBLISH_TRIGGER_FAILED")
+        raise _StopError(code, str(exc), {"status_code": status, "code": exc.code}) from exc
+    job_id = str(answer.get("job_id", "")).strip()
+    if not job_id:
+        raise _StopError("PUBLISH_TRIGGER_FAILED", "中转站未返回发布任务号", {"layer_path": layer_path})
+    return job_id

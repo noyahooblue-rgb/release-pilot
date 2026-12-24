@@ -30,6 +30,7 @@
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
         <div>
           <h2 style="margin:0">{{ order.version_name }}</h2>
+          {% if sub_versions %}<div class="order-meta">子版本：{{ sub_versions | map(attribute="name") | join("、") }}</div>{% endif %}
           <div class="order-meta">单号：{{ order.id }} · 创建人：{{ order.created_by }} · 检查点：{{ order.checkpoint or "无" }}</div>
         </div>
         <div>
@@ -119,6 +120,24 @@
               <input class="input" type="file" multiple>
             </label>
             <label class="check"><input type="checkbox" data-field="confirmed"> 清单里每个模块都已核对</label>
+          {% elif step == "BUILD" and sub_versions and shape %}
+            {% for p in shape.pipelines %}
+            <fieldset data-pipeline="{{ p.id }}">
+              <legend>{{ p.name }}{{ "" if p.required else "（这次没有就都不填）" }}</legend>
+              <label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"></label>
+              {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
+              <label>{{ x ~ " 版产物 zip" if x else "产物 zip，里面包含全部子版本" }}<input class="input" type="file" accept=".zip" data-letter="{{ x }}"></label>
+              {% if zips %}
+              <label>或选已收到的文件
+                <select class="input" data-letter="{{ x }}">
+                  <option value="">请选择</option>
+                  {% for f in zips %}<option value="{{ f.name }}">{{ f.name }}（{{ f.size | filesizeformat }}）</option>{% endfor %}
+                </select>
+              </label>
+              {% endif %}
+              {% endfor %}
+            </fieldset>
+            {% endfor %}
           {% elif step == "BUILD" %}
             {% if stale_build %}<div class="alert alert-warn">退回之前触发的那次构建用的是旧清单，不能用。请填按新清单出的构建。</div>{% endif %}
             <label>构建编号<input class="input" type="text" data-field="build_id" maxlength="128" required autocomplete="off"></label>
@@ -188,7 +207,20 @@
         {% if order.plan.get("ingest", {}).get("verified") == false %}
         <div class="alert alert-danger">{{ order.plan.ingest.filled_by }} 人工入库时读不到中转站，内容没有和组包清单核对过。请先到中转站核对，再决定是否放行。</div>
         {% endif %}
-        <div class="form-inline">
+        {% for w in order.plan.get("package", {}).get("warnings", []) %}
+        <div class="alert alert-warn">{{ w.message }}</div>
+        {% endfor %}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>版本</th><th>文件数</th><th>内容摘要</th><th>中转站位置</th></tr></thead>
+            <tbody>
+              {% for p in package_parts %}
+              <tr><td><strong>{{ p.folder }}</strong></td><td>{{ p.file_count }}</td><td><code title="{{ version_digest(p.files) }}">{{ version_digest(p.files)[:16] }}</code></td><td>{{ p.target_path }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="form-inline" style="margin-top:12px">
           <input id="rp-confirm-version" class="input" type="text" placeholder="手输完整版本号二次确认" autocomplete="off">
           {% if self_approval %}
             <input id="rp-approve-reason" class="input" type="text" maxlength="500" placeholder="自己放行的原因（必填）">

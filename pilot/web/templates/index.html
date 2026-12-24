@@ -61,8 +61,13 @@
       <section class="card" id="rp-create-section">
         <h2>新建发版单</h2>
         <form id="rp-create-order-form" class="form-inline">
-          <input id="rp-version-name" class="input" type="text" placeholder="目标版本号，例如 DEMO-G-APP_V01.1Y_B44.10" required>
+          <input id="rp-version-name" class="input" style="flex:1 1 320px" type="text" placeholder="{{ '版本号，不带子版本字母，例如 DEMO-G-APP_V01.1_B44' if shape else '目标版本号，例如 DEMO-G-APP_V01.1Y_B44.10' }}" required>
           <input id="rp-batch" class="input" type="text" maxlength="128" placeholder="批次，例如 B44{{ '' if needs_batch else '（可不填）' }}"{% if needs_batch %} required{% endif %}>
+          {% if shape %}
+          <fieldset class="letters"><legend>子版本</legend>
+            {% for x in shape.letters %}<label class="check"><input type="checkbox" name="letter" value="{{ x }}" checked> {{ x }}</label>{% endfor %}
+          </fieldset>
+          {% endif %}
           <button class="btn" type="submit">创建发版单</button>
         </form>
         <div id="rp-create-toast" class="toast"></div>

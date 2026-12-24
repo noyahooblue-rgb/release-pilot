@@ -9,6 +9,7 @@ from pilot.core.config import PilotConfig
 from pilot.core.human_steps import AFTER_PUBLISH, HumanTask
 from pilot.core.state_machine import Order, Stage
 from pilot.steps.manual_results import COLUMNS
+from pilot.steps.sub_versions import order_versions, package_parts
 
 STEP_NAMES = {
     Stage.COLLECT_PLAN.value: "汇总模块清单",
@@ -58,13 +59,17 @@ def _facts(order: Order, key: str) -> str:
     plan = order.plan
     package: dict[str, Any] = plan.get("package", {})
     if key == Stage.BUILD.value and plan.get("build"):
-        return f"构建编号 {plan['build']['build_id']}，产物 SHA-256 {plan['build']['artifact_sha256']}"
+        builds = plan["build"].get("parts") or [plan["build"]]
+        return "；".join(
+            f"{' '.join(filter(None, (b.get('name'), b.get('letter'), '')))}构建编号 {b['build_id']}，产物 SHA-256 {b['artifact_sha256']}"
+            for b in builds
+        )
     if key == Stage.PACKAGE.value and package:
         return f"共 {package['file_count']} 个文件，在数据目录的 work/packages/{package['order_rel_dir']}"
     if key in (Stage.INGEST.value, Stage.PUBLISHING.value) and package:
         result = plan.get("ingest" if key == Stage.INGEST.value else "publish", {})
         unchecked = "，内容没有和中转站核对过" if result.get("verified") is False else ""
-        return f"目标路径 {package['target_path']}{unchecked}"
+        return f"目标路径 {'、'.join(p['target_path'] for p in package_parts(package))}{unchecked}"
     if key == Stage.PENDING_APPROVAL.value and plan.get("approval"):
         return f"放行人 {plan['approval']['approved_by']}"
     return ""
@@ -101,6 +106,9 @@ def guide_text(order: Order, config: PilotConfig) -> str:
     """The guide as Markdown, readable without this platform."""
     marks = {"done": "已完成", "now": "现在做", "next": "接下来"}
     lines = [f"# {order.version_name} 发版步骤", "", f"单号 {order.id}，开单人 {order.created_by}。", ""]
+    versions = order_versions(order.plan)
+    if versions:
+        lines += [f"包含子版本：{'、'.join(v.name for v in versions)}。", ""]
     if order.stage == Stage.CANCELLED:
         lines += ["这张单已中止。", ""]
     if order.stage == Stage.NEEDS_ACTION and order.reason_message:
