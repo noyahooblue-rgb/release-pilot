@@ -306,7 +306,10 @@ USED = STEP | {"url": "https://demo.example.com/{input.version}"}
         # Named so in the description only, but found by its place.
         ({"steps": [STEP | {"intent": "点击 {input.version}", "target": PLACE}]}, "版本号"),
         ({"steps": [USED]}, "哪里写着版本号"),
-        ({"steps": [USED, TABLE | {"shows": {"input": "batch", "column": "批次"}}]}, "哪里写着版本号"),
+        (
+            {"steps": [USED, TABLE | {"shows": {"input": "batch", "column": "批次"}}]},
+            "哪里写着版本号",
+        ),
         ({"steps": [USED, TABLE | {"shows": "x"}]}, "哪里写着版本号"),
         ({"steps": [USED, TABLE | {"shows": TITLE | {"text": "发版单"}}]}, "哪里写着版本号"),
         ({"steps": [USED | {"shows": "x"}, TABLE]}, "格式"),
