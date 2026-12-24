@@ -18,6 +18,7 @@ from pilot.core.effects import (
     EXTERNAL_REF_RE,
     TRIGGER_BUILD,
     UNRESOLVED,
+    Effect,
     EffectLog,
     EffectState,
     elsewhere_in_tx,
@@ -29,8 +30,13 @@ from pilot.core.human_steps import (
     AFTER_PUBLISH,
     HUMAN_TASK,
     MANUAL_STEP,
+    SENT_BACK,
+    list_digest,
     open_tasks,
+    plan_sent_back,
     result_fillers,
+    review_digest,
+    steps_before,
     tasks_before,
 )
 from pilot.core.sanitize import SecretRedactor
@@ -106,6 +112,27 @@ NEXT_STAGE: dict[Stage, Stage] = {
     Stage.PACKAGE: Stage.INGEST,
     Stage.INGEST: Stage.PENDING_APPROVAL,
 }
+
+
+def _build_marks(plan: dict[str, Any], effect: Effect | None, target: Stage) -> dict[str, Any]:
+    """Going back before the build: remember which build belongs to the list that may now change.
+
+    A build of unknown outcome cannot be named, so its attempt is not taken at all. A known one may
+    be taken again only while the list is still the one it was made from.
+    """
+    if effect is None or target not in (Stage.COLLECT_PLAN, Stage.CHECK_MATERIALS):
+        return {}
+    if effect.state in UNRESOLVED:
+        return {"stale_build": effect.attempt}
+    if effect.state == EffectState.CONFIRMED:
+        dropped = {effect.external_ref: list_digest(plan), **plan.get("dropped_builds", {})}
+        return {"dropped_builds": dropped}
+    return {}
+
+
+def is_stale_build(order: Order, effect: Effect | None) -> bool:
+    """Whether this attempt was started from a module list that was sent back since."""
+    return effect is not None and order.plan.get("stale_build") == effect.attempt
 
 
 class InvalidTransitionError(ValueError):
@@ -496,6 +523,8 @@ class OrderStore:
                 or not (unresolved or taking_over)
             ):
                 raise InvalidTransitionError("只有触发结果不明的构建可以回填构建编号")
+            if unresolved and is_stale_build(cur, effect):
+                raise InvalidTransitionError("退回之前触发的构建用的是旧清单，不能沿用，请重新构建")
             self._adopt_build_in_tx(conn, cur, ref)
             self._audit.record(
                 "manual_action",
@@ -523,6 +552,9 @@ class OrderStore:
         """Make ``ref`` this order's one confirmed build."""
         if not EXTERNAL_REF_RE.fullmatch(ref):
             raise ValueError("构建编号只能包含字母、数字、点、下划线和短横线，最长 128 位")
+        made_from = order.plan.get("dropped_builds", {}).get(ref)
+        if made_from is not None and made_from != list_digest(order.plan):
+            raise ValueError(f"构建 {ref} 是按旧清单出的，清单改过以后不能再用，请按新清单重新构建")
         # Orders of this very version may hand the build on, however often it changed hands.
         owner = conn.execute(
             "SELECT 1 FROM effects e JOIN orders o ON o.id = e.order_id "
@@ -534,10 +566,11 @@ class OrderStore:
         for other in elsewhere_in_tx(conn, order.id, TRIGGER_BUILD):
             set_state_in_tx(conn, other.id, EffectState.ABANDONED)
         effect = latest_in_tx(conn, order.id, TRIGGER_BUILD)
-        if effect is not None and effect.state in UNRESOLVED:
+        stale = is_stale_build(order, effect)
+        if effect is not None and effect.state in UNRESOLVED and not stale:
             set_state_in_tx(conn, effect.id, EffectState.CONFIRMED, ref)
             return
-        if effect is not None and effect.state == EffectState.CONFIRMED:
+        if effect is not None and (stale or effect.state == EffectState.CONFIRMED):
             if effect.external_ref == ref:
                 return
             set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
@@ -609,6 +642,68 @@ class OrderStore:
                 external_ref=cur.external_ref if step == Stage.PUBLISHING else build_id or None,
                 evidence={**evidence, "filled_by": actor},
             )
+        return self.get_order(order_id)
+
+    def send_back(self, order_id: str, step: str, *, actor: str) -> Order:
+        """Return a waiting order to an earlier step and stop there, so that a person can correct it.
+
+        Nothing runs by itself afterwards. Later results and confirmations are void. Going back past
+        the build gives up that build, because it was made from the old module list.
+        """
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            at = cur.failed_stage if cur.stage == Stage.NEEDS_ACTION else cur.stage.value
+            waiting = cur.stage in (Stage.NEEDS_ACTION, Stage.PENDING_APPROVAL)
+            if not waiting or step not in steps_before(at):
+                raise InvalidTransitionError("现在不能退回到这一步，请刷新页面")
+            effect = latest_in_tx(conn, order_id, TRIGGER_BUILD)
+            dropped = ""
+            if (
+                step in (Stage.COLLECT_PLAN.value, Stage.CHECK_MATERIALS.value)
+                and effect is not None
+                and effect.state == EffectState.CONFIRMED
+            ):
+                set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
+                dropped = effect.external_ref
+            plan = {**plan_sent_back(self.human_tasks, cur.plan, step), **_build_marks(cur.plan, effect, Stage(step))}
+            self._save_plan_in_tx(conn, order_id, plan)
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="send_back",
+                status_code=200,
+                detail={"from": at, "to": step, "dropped_build": dropped},
+                conn=conn,
+            )
+            by_hand = step in self._config.manual_steps
+            advice = "可以重试，让程序再做一遍；也可以改成人工完成"
+            if step == Stage.BUILD.value and effect is not None and effect.state == EffectState.CONFIRMED:
+                advice = f"现在用的是构建 {effect.external_ref}；要换一次构建，点“重新构建”"
+            moves: list[tuple[Stage, str, str]] = [
+                (Stage(step), "", ""),
+                (
+                    Stage.NEEDS_ACTION,
+                    MANUAL_STEP if by_hand else SENT_BACK,
+                    "已退回到这一步，请改正后重新提交"
+                    if by_hand
+                    else f"已退回到这一步。{advice}",
+                ),
+            ]
+            if cur.stage == Stage.PENDING_APPROVAL:
+                moves.insert(0, (Stage.NEEDS_ACTION, "", ""))
+            for to_stage, code, message in moves:
+                self._transition_in_tx(
+                    conn,
+                    order_id,
+                    to_stage,
+                    actor=actor,
+                    checkpoint="SENT_BACK",
+                    external_ref="",
+                    reason_code=code,
+                    reason_message=message,
+                    evidence={"from": at},
+                )
         return self.get_order(order_id)
 
     def check_file_name(self, order: Order, name: str, *, actor: str) -> None:
@@ -759,6 +854,8 @@ class OrderStore:
             target = Stage.BUILD
             keep_ref = ""  # forget the old build id on purpose; the audit record says so
         elif action == "rollback":
+            if failed == Stage.PUBLISHING:
+                raise InvalidTransitionError("已经开始推送，不能退回")
             if failed not in PREVIOUS_STAGE:
                 raise InvalidTransitionError(f"cannot rollback from stage {failed.value}")
             target = PREVIOUS_STAGE[failed]
@@ -798,11 +895,14 @@ class OrderStore:
                 )
             set_state_in_tx(conn, effect.id, EffectState.ABANDONED)
 
-        if action == "rollback" and cur.plan.get("tasks"):
-            # What people confirmed for the later steps was about content that may now change.
-            keep = tasks_before(self.human_tasks, target.value)
-            tasks = {k: v for k, v in cur.plan["tasks"].items() if k in keep}
-            self._save_plan_in_tx(conn, order_id, {**cur.plan, "tasks": tasks})
+        if action == "rollback":
+            plan = {**cur.plan, **_build_marks(cur.plan, effect, target)}
+            if plan.get("tasks"):
+                # What people confirmed for the later steps was about content that may now change.
+                keep = tasks_before(self.human_tasks, target.value)
+                plan["tasks"] = {k: v for k, v in plan["tasks"].items() if k in keep}
+            if plan != cur.plan:
+                self._save_plan_in_tx(conn, order_id, plan)
 
         self._audit.record(
             "manual_action",
@@ -868,11 +968,13 @@ class OrderStore:
         approver: str,
         confirm_version_name: str,
         reason: str = "",
+        seen: str = "",
     ) -> Order:
         """PENDING_APPROVAL -> PUBLISHING in ONE transaction (compare-and-set).
 
         Refuses: another stage (a second click while PUBLISHING, or a NEEDS_ACTION order);
-        a mismatched confirmation name; and, while the two-person switch is on, the person who
+        a mismatched confirmation name; content other than what the approver saw (``seen`` is the
+        page's review_digest, required once an order was sent back); and, while the two-person switch is on, the person who
         opened the order. With the switch off the opener may approve, but only with a reason;
         the reason and "self_approved" go into plan.approval and the audit record.
         The switch is read inside the same transaction as the stage change.
@@ -889,6 +991,8 @@ class OrderStore:
                 )
             if confirm_version_name.strip() != cur.version_name:
                 raise ValueError("确认版本号与当前发版单不一致")
+            if (seen or cur.plan.get("sent_back")) and seen != review_digest(cur.plan):
+                raise InvalidTransitionError("你打开页面后内容有变化，请刷新页面重新核对再放行")
             filled = approver in result_fillers(cur.plan)
             self_approved = approver == cur.created_by or filled
             clean_reason = self._clean_text(reason.strip())

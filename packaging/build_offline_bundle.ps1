@@ -14,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+throw "Retired: this bundle has no web pages. Use: python packaging\build_bundle.py"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $TargetDir = Join-Path $RepoRoot $OutputDir
 $WheelDir = Join-Path $TargetDir "wheels"

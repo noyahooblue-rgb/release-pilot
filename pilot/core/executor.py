@@ -65,6 +65,7 @@ class StepExecutor:
         self._pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="rp-step")
         self._lock = threading.Lock()
         self._queued: set[str] = set()
+        self._again: dict[str, str] = {}
         self._closed = False
         self._on_error = on_error
 
@@ -73,9 +74,16 @@ class StepExecutor:
         return self._owner
 
     def submit(self, order_id: str, *, actor: str = "system") -> Future[Any] | None:
-        """Queue one order. A second submit while it is queued or running is a no-op."""
+        """Queue one order. While it is queued or running, a second submit only asks for another look.
+
+        The running worker may already have decided to stop when a person moves the order on, so the
+        request is remembered and checked before that worker lets go of the order.
+        """
         with self._lock:
-            if self._closed or order_id in self._queued:
+            if self._closed:
+                return None
+            if order_id in self._queued:
+                self._again[order_id] = actor
                 return None
             self._queued.add(order_id)
         try:
@@ -105,24 +113,43 @@ class StepExecutor:
 
     def _drive(self, order_id: str, actor: str) -> None:
         try:
-            if not self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec):
-                log.info("order %s is leased by another worker; skipped", order_id)
-                return
-            try:
-                while not self._is_closed():
-                    order = self._store.get_order(order_id)
-                    if order.stage not in RUNNABLE_STAGES:
-                        return
-                    # Renew before each step: a step may legitimately run up to its timeout.
-                    self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec)
-                    after = self._run_one(order, actor)
-                    if after.stage == order.stage and after.checkpoint == order.checkpoint:
-                        return  # no progress: do not spin
-            finally:
-                self._store.release_lease(order_id, owner=self._owner)
-        finally:
+            while True:
+                left = self._drive_once(order_id, actor)
+                while True:
+                    with self._lock:
+                        if order_id not in self._again or self._closed:
+                            self._queued.discard(order_id)
+                            self._again.pop(order_id, None)
+                            return
+                        actor = self._again.pop(order_id)
+                    # A double click must not run a step twice: go on only if somebody moved the order.
+                    if left is not None and self._store.get_order(order_id) != left:
+                        break
+        except BaseException:
             with self._lock:
                 self._queued.discard(order_id)
+                self._again.pop(order_id, None)
+            raise
+
+    def _drive_once(self, order_id: str, actor: str) -> Order | None:
+        """Run steps until the order waits; return it as it was then (None: not ours to run)."""
+        order: Order | None = None
+        if not self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec):
+            log.info("order %s is leased by another worker; skipped", order_id)
+            return None
+        try:
+            while not self._is_closed():
+                order = self._store.get_order(order_id)
+                if order.stage not in RUNNABLE_STAGES:
+                    return order
+                # Renew before each step: a step may legitimately run up to its timeout.
+                self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec)
+                after = self._run_one(order, actor)
+                if after.stage == order.stage and after.checkpoint == order.checkpoint:
+                    return after  # no progress: do not spin
+            return order
+        finally:
+            self._store.release_lease(order_id, owner=self._owner)
 
     def _run_one(self, order: Order, actor: str) -> Order:
         try:

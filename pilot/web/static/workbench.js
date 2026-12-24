@@ -184,6 +184,25 @@
     });
   }
 
+  const backForm = document.getElementById("rp-back-form");
+  if (backForm) {
+    backForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const step = document.getElementById("rp-back-step");
+      const chosen = step.options[step.selectedIndex];
+      const question = "退回到“" + chosen.text + "”，之后的步骤都要重做。" + (chosen.dataset.note || "") + "确定吗？";
+      if (!window.confirm(question)) return;
+      try {
+        await postJson("/api/orders/" + encodeURIComponent(backForm.dataset.orderId) + "/send-back", {
+          step: step.value,
+        });
+        window.location.reload();
+      } catch (err) {
+        showToast(document.getElementById("rp-back-toast"), err.message, true);
+      }
+    });
+  }
+
   document.querySelectorAll(".rp-decision-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
@@ -260,6 +279,7 @@
         await postJson("/api/orders/" + encodeURIComponent(orderId) + "/approve", {
           confirm_version_name: confirmVal,
           reason: reason,
+          seen: btn.dataset.seen || "",
         });
         window.location.reload();
       } catch (err) {

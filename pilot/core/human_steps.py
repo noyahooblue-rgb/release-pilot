@@ -7,6 +7,8 @@ result, which passes the same checks as the program's. A human task is work outs
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +22,21 @@ AFTER_PUBLISH = "DONE"
 #: Why an order waits although nothing went wrong.
 MANUAL_STEP = "MANUAL_STEP"
 HUMAN_TASK = "HUMAN_TASK"
+SENT_BACK = "SENT_BACK"
+
+#: What an order remembers about having been sent back; collecting the list again must not lose it.
+SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds")
+
+#: What each step writes into the plan; a later step's result is void once an earlier one changes.
+_RESULTS = {
+    "COLLECT_PLAN": ("entries",),
+    "CHECK_MATERIALS": ("material_check",),
+    "BUILD": ("build",),
+    "PACKAGE": ("package",),
+    "INGEST": ("ingest",),
+    "PENDING_APPROVAL": ("approval",),
+    "PUBLISHING": ("publish",),
+}
 
 _TASK_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
@@ -77,6 +94,39 @@ def tasks_before(tasks: tuple[HumanTask, ...], step: str) -> set[str]:
     """Ids of the tasks that stay valid when an order goes back to ``step``."""
     upto = STEP_ORDER[: STEP_ORDER.index(step) + 1] if step in STEP_ORDER else STEP_ORDER[:-1]
     return {t.id for t in tasks if t.before in upto}
+
+
+def steps_before(at: str) -> tuple[str, ...]:
+    """Steps an order waiting at ``at`` may be sent back to: those a person can redo.
+
+    None once publishing began: the content may already be on its way.
+    """
+    order = (*STEP_ORDER[:-1], "PENDING_APPROVAL")
+    return tuple(s for s in order[: order.index(at)] if s in MANUAL_STEPS) if at in order else ()
+
+
+def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str) -> dict[str, Any]:
+    """The plan without anything that was decided after ``step``."""
+    later = list(_RESULTS)[list(_RESULTS).index(step) + 1 :]
+    void = {key for s in later for key in _RESULTS[s]}
+    kept = {k: v for k, v in plan.items() if k not in void}
+    # The relay answers a repeated attempt with the finished session of the old content.
+    kept["relay_attempt_no"] = int(plan.get("relay_attempt_no", 1) or 1) + 1
+    kept["sent_back"] = int(plan.get("sent_back", 0)) + 1
+    if "tasks" in kept:
+        valid = tasks_before(tasks, step)
+        kept["tasks"] = {k: v for k, v in kept["tasks"].items() if k in valid}
+    return kept
+
+
+def list_digest(plan: dict[str, Any]) -> str:
+    """Identifies the module list that a build was made from."""
+    return hashlib.sha256(json.dumps(plan.get("entries", []), sort_keys=True).encode()).hexdigest()
+
+
+def review_digest(plan: dict[str, Any]) -> str:
+    """Identifies what an approver was shown, so that a page opened earlier cannot approve something else."""
+    return hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def result_fillers(plan: dict[str, Any]) -> set[str]:

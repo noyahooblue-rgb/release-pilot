@@ -67,7 +67,7 @@
         {% set uncertain = at_build and effect_state in ["PREPARED", "UNKNOWN"] %}
         {% set elsewhere = at_build and not uncertain and order.reason_code == "BUILD_EXISTS_ELSEWHERE" and effect_state != "CONFIRMED" %}
         {% set known_build = build_effect.external_ref if at_build and effect_state == "CONFIRMED" else "" %}
-        {% if session and (uncertain or elsewhere) %}
+        {% if session and (uncertain or elsewhere) and not stale_build %}
           <div class="form-inline" style="margin-bottom:10px">
             <input id="rp-build-id" class="input" type="text" maxlength="128" placeholder="在构建平台查到的构建编号" value="{{ order.evidence.get('build_id', '') if elsewhere else '' }}" autocomplete="off">
             <button class="btn rp-attach-build-btn" data-order-id="{{ order.id }}" type="button">回填并继续</button>
@@ -82,7 +82,7 @@
             <button class="btn btn-secondary rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="skip" type="button">跳过并继续</button>
             {% endif %}
             {% if order.failed_stage == "BUILD" and not planned %}
-              <button class="btn btn-secondary rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="rebuild" data-seen-attempt="{{ build_effect.attempt if build_effect else 0 }}" data-confirm-text="{% if uncertain %}你已到构建平台确认没有这次构建吗？确定后会重新触发一次构建。{% elif elsewhere %}同一版本已触发过构建，确定后会再触发一次，确定吗？{% elif known_build %}会丢弃构建 {{ known_build }} 并重新触发一次构建，确定吗？{% else %}会重新触发一次构建，确定吗？{% endif %}" type="button">重新构建</button>
+              <button class="btn btn-secondary rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="rebuild" data-seen-attempt="{{ build_effect.attempt if build_effect else 0 }}" data-confirm-text="{% if stale_build %}退回之前的那次构建不再使用，确定后会按新清单触发一次构建。{% elif uncertain %}你已到构建平台确认没有这次构建吗？确定后会重新触发一次构建。{% elif elsewhere %}同一版本已触发过构建，确定后会再触发一次，确定吗？{% elif known_build %}会丢弃构建 {{ known_build }} 并重新触发一次构建，确定吗？{% else %}会重新触发一次构建，确定吗？{% endif %}" type="button">重新构建</button>
             {% endif %}
             <button class="btn btn-danger rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="cancel" data-confirm-text="{% if uncertain or known_build %}中止不会停掉构建平台上的构建，它可能仍在跑。{% endif %}中止后发版单不能恢复，确定中止吗？" type="button">中止发版单</button>
           </div>
@@ -112,7 +112,7 @@
         <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}">
           {% if step == "COLLECT_PLAN" %}
             <label>模块清单，每行一个模块，列的顺序：{{ entry_columns | join("、") }}
-              <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开"></textarea>
+              <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开">{{ entries_text }}</textarea>
             </label>
           {% elif step == "CHECK_MATERIALS" %}
             <label>变更手册，可以多选。文件名和清单里的手册一致；重名时改成“模块_文件名”
@@ -120,6 +120,7 @@
             </label>
             <label class="check"><input type="checkbox" data-field="confirmed"> 清单里每个模块都已核对</label>
           {% elif step == "BUILD" %}
+            {% if stale_build %}<div class="alert alert-warn">退回之前触发的那次构建用的是旧清单，不能用。请填按新清单出的构建。</div>{% endif %}
             <label>构建编号<input class="input" type="text" data-field="build_id" maxlength="128" required autocomplete="off"></label>
             <label>构建产物 zip<input class="input" type="file" accept=".zip"></label>
             {% if inbox_files %}
@@ -192,8 +193,22 @@
           {% if self_approval %}
             <input id="rp-approve-reason" class="input" type="text" maxlength="500" placeholder="自己放行的原因（必填）">
           {% endif %}
-          <button class="btn rp-approve-btn" data-order-id="{{ order.id }}" data-version-name="{{ order.version_name }}" type="button">放行发布</button>
+          <button class="btn rp-approve-btn" data-order-id="{{ order.id }}" data-version-name="{{ order.version_name }}" data-seen="{{ review_digest }}" type="button">放行发布</button>
         </div>
+      </section>
+    {% endif %}
+
+    {% if session and back_steps and order.stage.value in ["NEEDS_ACTION", "PENDING_APPROVAL"] %}
+      <section class="card" id="rp-back-card">
+        <h3>前面填错了</h3>
+        <p>退回后，那一步之后的结果和确认都要重做。{% if order.stage.value == "PENDING_APPROVAL" %}中转站里已封版的内容不会撤掉，内容有变时要先由中转站系统管理员处理。{% endif %}</p>
+        <form id="rp-back-form" class="form-inline" data-order-id="{{ order.id }}">
+          <select id="rp-back-step" class="input" aria-label="退回到哪一步">
+            {% for s in back_steps | reverse %}<option value="{{ s }}"{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS"] and build_effect and build_effect.state.value == "CONFIRMED" %} data-note="现在的构建 {{ build_effect.external_ref }} 会作废，清单有变就要重新构建。"{% endif %}>{{ step_names[s] }}</option>{% endfor %}
+          </select>
+          <button class="btn btn-secondary" type="submit">退回到这一步</button>
+        </form>
+        <div id="rp-back-toast" class="toast"></div>
       </section>
     {% endif %}
 

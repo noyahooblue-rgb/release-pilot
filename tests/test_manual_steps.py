@@ -8,6 +8,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,9 +18,17 @@ from fastapi.testclient import TestClient
 from pilot.adapters.asset_platform import RawOrderEntry, ScrapedOrder
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayError
 from pilot.core.config import PilotConfig
+from pilot.core.effects import TRIGGER_BUILD
+from pilot.core.executor import StepExecutor
 from pilot.core.human_steps import MANUAL_STEPS, HumanTask, load_human_tasks, load_manual_steps
 from pilot.core.state_machine import Stage
-from pilot.steps.manual_results import parse_entries, relay_has_version, version_digest
+from pilot.steps.collect_plan import run_collect_plan
+from pilot.steps.manual_results import (
+    entries_text,
+    parse_entries,
+    relay_has_version,
+    version_digest,
+)
 from pilot.web.app import CSRF_HEADER_NAME, create_app
 
 FEATURE = "DEMO-ABC-V1.2.60-20260101"
@@ -452,6 +461,72 @@ def test_a_step_that_broke_can_be_finished_by_hand(tmp_path: Path) -> None:
     assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 409
 
 
+def test_a_mistake_is_corrected_by_going_back(tmp_path: Path) -> None:
+    site = Site(tmp_path, human_tasks=(HumanTask("confirm", "确认", "BUILD"),))
+    store = site.services.orders
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "HUMAN_TASK")
+    store.finish_task(oid, "confirm", actor="x", result="ok")
+    site.services.executor.submit(oid, actor="x")
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    site.wait(oid, "PENDING_APPROVAL", "")
+    assert "前面填错了" in site.opener.get(f"/orders/{oid}").text
+
+    back = lambda step: site.opener.post(f"/api/orders/{oid}/send-back", json={"step": step})  # noqa: E731
+    for never in ("PACKAGE", "PENDING_APPROVAL", "PUBLISHING", "x"):
+        assert back(never).status_code == 409
+    assert back("COLLECT_PLAN").status_code == 200
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    order = store.get_order(oid)
+    assert set(order.plan) & {"material_check", "build", "package", "ingest", "approval"} == set()
+    assert order.plan["tasks"] == {} and order.plan["batch"] == "B44"
+    effect = store.effects.latest(oid, "trigger_build")
+    assert effect is not None and effect.state.value == "ABANDONED"
+    assert "demo-org/demo-pay" in site.opener.get(f"/orders/{oid}").text  # what was typed is still there
+    assert back("COLLECT_PLAN").status_code == 409
+
+    # The whole way again, with the same files and the same build number.
+    site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES)
+    site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+    site.wait(oid, "BUILD", "HUMAN_TASK")
+
+
+def test_going_back_runs_nothing_and_keeps_the_build(tmp_path: Path) -> None:
+    site = Site(tmp_path, manual_steps=frozenset(MANUAL_STEPS) - {"BUILD"})
+    store = site.services.orders
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "BUILD_CREDENTIAL")
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    assert store.send_back(oid, "BUILD", actor="x").reason_code == "SENT_BACK"
+    site.services.executor.submit(oid, actor="x")
+    time.sleep(0.2)
+    assert store.get_order(oid).reason_code == "SENT_BACK"
+    effect = store.effects.latest(oid, "trigger_build")
+    assert effect is not None and (effect.state.value, effect.external_ref) == ("CONFIRMED", "DEMO-9")
+
+
+def test_nothing_goes_back_once_publishing_began(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = site.to_ingest()
+    site.fill(site.opener, oid, "INGEST", unverified_ok=True)
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code == 409
+    assert "前面填错了" not in site.opener.get(f"/orders/{oid}").text
+
+
+def test_the_module_list_survives_being_shown_and_sent_again() -> None:
+    entries = parse_entries(ENTRIES)
+    assert parse_entries(entries_text(entries)) == entries
+
+
 def test_a_build_done_by_hand_is_not_triggered_again(tmp_path: Path) -> None:
     site = Site(tmp_path)
     oid = site.to_ingest()
@@ -533,3 +608,149 @@ def test_task_settings_are_checked() -> None:
     for bad in ([task, task], [{**task, "before": "PENDING_APPROVAL"}], [{**task, "id": "A B"}]):
         with pytest.raises(ValueError, match="人工事项|human_tasks"):
             load_human_tasks(bad)
+
+
+def _ready_to_approve(site: Site) -> str:
+    oid = site.to_ingest()
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+    return oid
+
+
+def _seen(site: Site, oid: str) -> str:
+    page = site.approver.get(f"/orders/{oid}").text
+    return page.split('data-seen="', 1)[1].split('"', 1)[0]
+
+
+def test_a_page_opened_before_the_order_was_sent_back_cannot_approve(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    before = _seen(site, oid)
+    assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code == 200
+    site.upload(site.filler, oid, "new.zip", a_zip(b"NEW"))
+    assert site.fill(site.filler, oid, "BUILD", build_id="DEMO-10", file="new.zip").status_code == 200
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+
+    url, body = f"/api/orders/{oid}/approve", {"confirm_version_name": FEATURE}
+    for old in ({}, {"seen": before}):
+        refused = site.approver.post(url, json={**body, **old})
+        assert refused.status_code == 409 and "刷新页面" in refused.json()["detail"]
+    assert site.approver.post(url, json={**body, "seen": _seen(site, oid)}).status_code == 200
+
+
+def test_no_way_back_once_publishing_began(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    before = site.services.orders.get_order(oid)
+    for path, body in (("action", {"action": "rollback"}), ("send-back", {"step": "BUILD"})):
+        refused = site.opener.post(f"/api/orders/{oid}/{path}", json=body)
+        assert refused.status_code in (400, 409) and "退回" in refused.json()["detail"]
+    assert site.services.orders.get_order(oid) == before
+
+
+@pytest.mark.parametrize("way", ["send-back", "rollback"])
+def test_a_build_of_unknown_outcome_from_the_old_list_is_not_taken(tmp_path: Path, way: str) -> None:
+    site = Site(tmp_path, manual_steps=frozenset(MANUAL_STEPS) - {"BUILD"})
+    store = site.services.orders
+    oid = site.to_build()
+    site.wait(oid, "BUILD", "BUILD_CREDENTIAL")
+    store.effects.mark_unknown(store.effects.begin(oid, TRIGGER_BUILD))
+    if way == "send-back":
+        store.send_back(oid, "CHECK_MATERIALS", actor="x")
+    else:
+        store.manual_action(oid, action="rollback", actor="x")
+        site.services.executor.submit(oid, actor="x")
+        site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+    site.wait(oid, "BUILD", "BUILD_TRIGGER_UNCERTAIN")
+    page = site.opener.get(f"/orders/{oid}").text
+    assert "rp-attach-build-btn" not in page and "旧清单" in page
+    old = site.opener.post(f"/api/orders/{oid}/attach-build", json={"build_id": "OLD-1"})
+    assert old.status_code == 409 and "旧清单" in old.json()["detail"]
+
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    assert site.fill(site.filler, oid, "BUILD", build_id="NEW-1", file="out.zip").status_code == 200
+    now = store.effects.latest(oid, TRIGGER_BUILD)
+    assert now is not None and (now.attempt, now.state, now.external_ref) == (3, "CONFIRMED", "NEW-1")
+
+
+def test_going_back_gives_the_relay_a_new_attempt(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    site.services.orders.send_back(oid, "INGEST", actor="x")
+    assert site.services.orders.get_order(oid).plan["relay_attempt_no"] == 2
+
+
+def test_a_known_build_is_taken_again_only_for_the_same_list(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+
+    def build_again(entries: str) -> httpx.Response:
+        site.services.orders.send_back(oid, "COLLECT_PLAN", actor="x")
+        assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=entries).status_code == 200
+        site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+        site.wait(oid, "BUILD", "MANUAL_STEP")
+        assert site.upload(site.filler, oid, "out.zip", a_zip()).status_code == 201
+        return site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip")
+
+    again = build_again(ENTRIES)
+    assert again.status_code == 200, again.text
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    refused = build_again(ENTRIES.replace("1" * 40, "3" * 40))
+    assert refused.status_code == 400 and "旧清单" in refused.json()["detail"]
+
+
+def test_an_order_moved_on_while_its_worker_is_leaving_still_runs() -> None:
+    ran, leaving, moved = list[str](), threading.Event(), threading.Event()
+
+    class Store:
+        now = ("waiting", Stage.NEEDS_ACTION)
+
+        def try_lease(self, *_: Any, **__: Any) -> bool:
+            return True
+
+        def get_order(self, _oid: str) -> SimpleNamespace:
+            return SimpleNamespace(id="a", checkpoint=self.now[0], stage=self.now[1])
+
+        def release_lease(self, *_: Any, **__: Any) -> None:
+            leaving.set()
+            moved.wait(5)
+
+    class Runner:
+        def run(self, order: Any, actor: str) -> Any:
+            ran.append(actor)
+            store.now = ("done", Stage.NEEDS_ACTION)
+            return store.get_order("a")
+
+    store = Store()
+    executor = StepExecutor(store, Runner())  # type: ignore[arg-type]
+    first = executor.submit("a")
+    assert first is not None and leaving.wait(5)
+    store.now = ("retried", Stage.BUILD)
+    assert executor.submit("a", actor="person") is None
+    moved.set()
+    first.result(5)
+    assert ran == ["person"] and executor.is_idle()
+    executor.shutdown()
+
+
+def test_collecting_by_program_keeps_what_going_back_left_behind(tmp_path: Path) -> None:
+    class Platform:
+        def collect_orders(self, **_: Any) -> list[ScrapedOrder]:
+            row = RawOrderEntry("DEMO-1", FEATURE, "demo-new", "r", "b", "1234567", "docs/a.md", False)
+            return [ScrapedOrder("DEMO-1", FEATURE, [row])]
+
+    site = Site(tmp_path)
+    oid = _ready_to_approve(site)
+    store = site.services.orders
+    before = store.send_back(oid, "COLLECT_PLAN", actor="x").plan
+    store.manual_action(oid, action="retry", actor="x")
+    order = run_collect_plan(store, oid, Platform(), actor="x")  # type: ignore[arg-type]
+    assert [e["module"] for e in order.plan["entries"]] == ["demo-new"]
+    for mark in ("relay_attempt_no", "sent_back", "dropped_builds"):
+        assert order.plan[mark] == before[mark]
