@@ -25,6 +25,7 @@ packaging:
     after: '_V\d+(\.\d+)+'
 
   # 构建流水线。required: false 表示有时不用跑，页面上可以不填。
+  # id 用过之后不要改：平台靠它认出哪个构建编号已经被别的版本用过。name 可以改。
   # archive: one = 一个压缩包里有全部子版本；each = 每个子版本各一个压缩包。
   pipelines:
     - id: source
@@ -38,6 +39,7 @@ packaging:
   # 压缩包里的哪个目录归哪个子版本。填之前先解压一次真实产物看目录。
   # from 是压缩包里的目录，to 是组包后的子目录；{version} 子版本名，{letter} 字母，{base} 开单填的版本号。
   # from 里不写 {version} 或 {letter}，表示这个目录每个子版本都放一份；from 写成 "" 就是整个压缩包。
+  # 开单时没勾选的子版本，它自己目录里的文件不会带上，放行页会写明有几个。
   # 有文件没归到任何子版本，或者某个子版本没拿到自己的文件，平台会停下来，不会猜。
   contents:
     - pipeline: source

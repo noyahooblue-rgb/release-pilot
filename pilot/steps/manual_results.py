@@ -142,6 +142,10 @@ def version_digest(files: list[dict[str, Any]]) -> str:
     return hashlib.sha256(b"\n".join(b"%s\0%d\0%s" % (r, n, h.encode()) for r, n, h in rows)).hexdigest()
 
 
+class NotSealedError(ValueError):
+    """The relay has the version but no digest: its layer is not sealed (any more)."""
+
+
 def relay_has_version(relay: RelayFactory, target_path: str, expected: str) -> tuple[bool, dict[str, Any]]:
     """(checked, answer) for a sealed version. Raises ValueError when the relay contradicts us.
 
@@ -161,7 +165,7 @@ def relay_has_version(relay: RelayFactory, target_path: str, expected: str) -> t
         return False, {}
     digest = str(folder.get("digest", ""))
     if not digest:
-        raise ValueError("这个版本在中转站还没有封版，请先封版")
+        raise NotSealedError("这个版本在中转站还没有封版，请先封版")
     if digest != expected:
         raise ValueError("中转站里的文件和组包清单不一致，请核对是否漏传、多传或传错了包")
     return True, answer

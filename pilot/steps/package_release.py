@@ -379,7 +379,9 @@ def _make_package(
     for build, archive in archives:
         try:
             if versions:
-                _spread(order, build, archive, template, versions, roots, pkg_dir / ".unpacked", known)
+                warnings += _spread(
+                    order, build, archive, template, versions, roots, pkg_dir / ".unpacked", known
+                )
             else:
                 app_dir = pkg_dir / template.app_subdir
                 known.update(
@@ -396,8 +398,17 @@ def _make_package(
                 "PACKAGE_EXTRACT_FAILED", f"解包构建产物失败：{exc}", {"artifact_file": archive.name}
             ) from exc
 
+    if versions and template.shape is not None:
+        used = {build["pipeline"] for build, _ in archives}
+        warnings += [
+            {"code": "PIPELINE_NOT_USED", "message": f"这次没有“{p.name}”的产物，请确认确实不需要"}
+            for p in template.shape.pipelines
+            if p.id not in used
+        ]
+    taken = {str(path).casefold() for path in known}
     for root in roots.values():
-        _add_documents(order, root, template, artifacts_dir, code_repo)
+        _refuse_taken(root / "manifest.json", root, taken)
+        _add_documents(order, root, template, artifacts_dir, code_repo, taken)
 
     def part(name: str) -> dict[str, Any]:
         target = f"{layer_path}/{name}"
@@ -440,6 +451,16 @@ def _make_package(
         "warnings": warnings,
         "versions": parts,
     }
+
+
+def _refuse_taken(path: Path, root: Path, taken: set[str]) -> None:
+    """The platform writes this file itself; the build output must not have brought one like it."""
+    if str(path.resolve()).casefold() in taken:
+        raise _PackagingError(
+            "ARTIFACT_LAYOUT_MISMATCH",
+            f"产物里的 {path.relative_to(root).as_posix()} 和平台要写的文件重名，请核对产物，或请管理员改 contents 规则后重试",
+            {"file": path.relative_to(root).as_posix()},
+        )
 
 
 def _archives(order: Order, artifacts_dir: Path) -> list[tuple[dict[str, Any], Path]]:
@@ -498,19 +519,29 @@ def _spread(
     roots: dict[str, Path],
     scratch: Path,
     known: dict[Path, tuple[int, str]],
-) -> None:
-    """Unpack one archive and give every file to the sub-versions that it belongs to."""
-    if template.shape is None or build["pipeline"] not in {p.id for p in template.shape.pipelines}:
+) -> list[dict[str, Any]]:
+    """Unpack one archive and give every file to the sub-versions that it belongs to.
+
+    Returns what the approver should know: files of sub-versions that this order leaves out.
+    """
+    try:
+        if template.shape is None or build["pipeline"] not in {p.id for p in template.shape.pipelines}:
+            raise ValueError
+        every = template.shape.names(order.version_name)
+    except ValueError:
         raise _PackagingError(
             "CONFIG_CHANGED",
-            "开单之后配置里的流水线改过，这张单的构建对不上了，请退回构建重新回填",
+            "开单之后配置里的子版本或流水线改过，这张单的构建对不上了，请退回构建重新回填",
             {"stage": Stage.PACKAGE.value},
-        )
+        ) from None
     rules = [r for r in template.shape.contents if r.pipeline == build["pipeline"]]
     mine = [v for v in versions if build["letter"] in ("", v.letter)]
+    others = [v for v in every if v not in mine]
     try:
         unpacked = safe_extract_zip(archive, scratch)
-        placed = place_files(sorted(unpacked), rules, order.version_name, mine)
+        placed, left_out = place_files(sorted(unpacked), rules, order.version_name, mine, others)
+        if build["letter"] and left_out:
+            raise LayoutError(f"{build['letter']} 的压缩包里有 {'、'.join(sorted(left_out))} 的文件")
         taken = {str(p).casefold() for p in known}
         for rel, homes in placed.items():
             for v, target in homes:
@@ -526,6 +557,10 @@ def _spread(
                 known[dest] = unpacked[rel]
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    return [
+        {"code": "NOT_SELECTED", "message": f"这张单没有勾选 {name}，产物里它的 {n} 个文件没有带上"}
+        for name, n in sorted(left_out.items())
+    ]
 
 
 def _add_documents(
@@ -534,6 +569,7 @@ def _add_documents(
     template: PackageTemplate,
     artifacts_dir: Path,
     code_repo: CodeRepoClient | None,
+    taken: set[str],
 ) -> None:
     """The change manual of every module, and a marker for each one with SQL."""
     entries = order.plan.get("entries", [])
@@ -551,6 +587,7 @@ def _add_documents(
         repo = str(entry["repo"])
         manual_path = str(entry["manual_path"])
         manual_name = f"{module}_{Path(manual_path).name}"
+        _refuse_taken(doc_dir / manual_name, root, taken)
         copy = artifacts_dir / Path(str(handed_over.get(module, {}).get("file", ""))).name
         try:
             manual_text = code_repo.get_file_text(repo, manual_path) if code_repo is not None else None
@@ -571,6 +608,7 @@ def _add_documents(
         if bool(entry.get("sql_flag", False)):
             # Record SQL manifest marker (read-only metadata; actual scripts stay in repo/zip).
             marker = f"-- module: {module}\n-- repo: {repo}\n-- commit: {entry['commit']}\n"
+            _refuse_taken(sql_dir / f"{module}_sql_manifest.txt", root, taken)
             (sql_dir / f"{module}_sql_manifest.txt").write_text(marker, encoding="utf-8")
 
 

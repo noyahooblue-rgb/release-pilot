@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from test_manual_steps import Site
 
@@ -309,10 +310,37 @@ def test_the_most_specific_directory_decides() -> None:
     )
     assert shape is not None
     y, m = SubVersion("Y", "V1Y"), SubVersion("M", "V1M")
-    placed = place_files(["Y/a", "M/a", "x/a"], list(shape.contents), "V1", [y, m])
+    placed, _ = place_files(["Y/a", "M/a", "x/a"], list(shape.contents), "V1", [y, m])
     assert placed == {"Y/a": [(y, "own/a")], "M/a": [(m, "own/a")], "x/a": [(y, "all/x/a"), (m, "all/x/a")]}
     with pytest.raises(LayoutError, match="V1M"):
         place_files(["Y/a", "x/a"], list(shape.contents), "V1", [y, m])
+    # An order without M: its files are neither anybody else's nor in the way.
+    placed, left_out = place_files(["Y/a", "M/a", "x/a"], list(shape.contents), "V1", [y], [m])
+    assert placed == {"Y/a": [(y, "own/a")], "x/a": [(y, "all/x/a")]} and left_out == {"V1M": 1}
+    # What everybody gets is not a file of its own, even when there is only one sub-version.
+    with pytest.raises(LayoutError, match="V1Y"):
+        place_files(["x/a", "M/a"], list(shape.contents), "V1", [y], [m])
+
+
+def test_a_sub_version_that_was_not_chosen_stays_out_and_the_approver_is_told(release: Release) -> None:
+    oid = release.to_ingest(letters=["Y", "O"])
+    package = release.store.get_order(oid).plan["package"]
+    assert [p["folder"] for p in package["versions"]] == [VY, VO]
+    assert not any("M_B44" in f["rel"] for p in package["versions"] for f in p["files"])
+    told = {w["code"]: w["message"] for w in package["warnings"]}
+    assert f"{VM}，产物里它的 1 个文件没有带上" in told["NOT_SELECTED"]
+    assert "脚本流水线" in told["PIPELINE_NOT_USED"]
+
+
+def test_build_output_never_shares_a_name_with_what_the_platform_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = Release(tmp_path, monkeypatch, TEMPLATE.replace("to: 01_app/common", "to: 03_doc"))
+    oid = release.to_build()
+    files = {**SOURCE, "common/demo-core_a.md": b"theirs"}
+    assert release.build(oid, files).status_code == 200
+    release.site.wait(oid, "PACKAGE", "ARTIFACT_LAYOUT_MISMATCH")
+    assert "03_doc/demo-core_a.md" in release.store.get_order(oid).reason_message
 
 
 @pytest.mark.parametrize(
@@ -495,3 +523,27 @@ def test_changed_content_is_not_pushed(release: Release) -> None:
     stopped = release.publish(oid)
     assert stopped.reason_code == "VERSION_DIGEST_CHANGED" and VO in stopped.reason_message
     assert release.relay.pushes == []
+
+
+def test_a_relay_that_is_away_for_a_moment_does_not_stop_the_push(
+    release: Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oid = release.to_publish()
+    known, away = release.relay.get_job_status, [httpx.ConnectError("away")] * 3
+
+    def status(job_id: str) -> dict[str, Any]:
+        if away:
+            raise away.pop()
+        return known(job_id)
+
+    monkeypatch.setattr(release.relay, "get_job_status", status)
+    assert release.publish(oid).stage == Stage.PUBLISHED
+    assert len(release.relay.pushes) == 1
+
+
+def test_a_layer_opened_again_by_another_order_is_named_as_such(release: Release) -> None:
+    oid = release.to_publish()
+    release.relay.sealed.clear()
+    order = release.publish(oid)
+    assert order.reason_code == "VERSION_NOT_SEALED" and not release.relay.pushes
+    release.relay.sealed |= set(release.relay.stored)

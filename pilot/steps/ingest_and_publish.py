@@ -7,6 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from pilot.adapters.version_relay import (
     DEFAULT_CHUNK_SIZE,
     RelayAuthError,
@@ -22,7 +24,7 @@ from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.handoff import HandoffSender
-from pilot.steps.manual_results import UPLOADED, relay_has_version, version_digest
+from pilot.steps.manual_results import UPLOADED, NotSealedError, relay_has_version, version_digest
 from pilot.steps.sub_versions import package_parts
 
 #: The relay refuses to write into a sealed version (the second one is the offline fake's).
@@ -66,6 +68,11 @@ def _checked(relay: VersionRelayClient, part: dict[str, Any], reason_code: str) 
     try:
         checked, answer = relay_has_version(lambda: relay, part["target_path"], version_digest(part["files"]))
         problem = "" if checked else "现在读不到中转站里这个版本的内容"
+    except NotSealedError as exc:
+        problem = str(exc)
+        if reason_code.startswith("VERSION_"):  # it was sealed before the approval
+            reason_code = "VERSION_NOT_SEALED"
+            problem = "它所在的目录现在没有封版，可能有别的单正在入库。等那张单封版后点重试"
     except ValueError as exc:
         problem = str(exc)
     if problem:
@@ -379,6 +386,9 @@ def approve_and_publish(
     )
 
 
+#: A push takes minutes; the relay may be away for a moment (each wait is twice the one before).
+_POLL_FAILURES = 5
+
 #: Job statuses that mean "still going": keep polling.
 _PUBLISH_RUNNING = frozenset({"sealing", "publishing", "queued", "running", "pending"})
 
@@ -512,14 +522,21 @@ def _publish(
                 evidence={"job_id": job_id, "target_path": target_path, "folders": missing},
             )
 
+        failures = 0
         while True:
             try:
                 job = relay.get_job_status(job_id)
-            except VersionRelayError as exc:
+            except (VersionRelayError, httpx.TransportError) as exc:
                 if isinstance(exc, RelayNotFoundError) and ask_again:
                     job, state = {}, "forgotten"
                     break
+                failures += 1
+                passing = isinstance(exc, httpx.TransportError) or exc.status_code >= 500
+                if passing and failures < _POLL_FAILURES and monotonic_fn() < deadline:
+                    sleep_fn(poll_interval_sec * 2**failures)
+                    continue
                 raise _StopError("PUBLISH_POLL_FAILED", str(exc), {"job_id": job_id}) from exc
+            failures = 0
             state = str(job.get("status", job.get("state", ""))).lower()  # older fakes said "state"
             if state not in _PUBLISH_RUNNING:
                 break

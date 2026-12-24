@@ -147,37 +147,51 @@ def package_parts(package: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def place_files(
-    rels: list[str], rules: list[ContentRule], base: str, versions: list[SubVersion]
-) -> dict[str, list[tuple[SubVersion, str]]]:
-    """Where each file of one archive goes. The most specific directory decides, never two of them.
+    rels: list[str],
+    rules: list[ContentRule],
+    base: str,
+    versions: list[SubVersion],
+    unselected: list[SubVersion] | None = None,
+) -> tuple[dict[str, list[tuple[SubVersion, str]]], dict[str, int]]:
+    """Where each file of one archive goes, and how many files of ``unselected`` ones stay out.
 
-    A file without a place, or a version without a file, stops the release: guessing here would put
-    one sub-version's files into another.
+    The most specific directory decides, never two of them. A file without a place, or a version
+    without a file of its own, stops the release: guessing here would put one sub-version's files
+    into another. ``unselected`` are the sub-versions of this site that this order does not release.
     """
-    dirs: dict[str, list[tuple[SubVersion, str]]] = {}
+    wanted = {v.name for v in versions}
+    #: Directory in the archive -> (sub-version, directory in its package, whether it is only its own).
+    dirs: dict[str, list[tuple[SubVersion, str, bool]]] = {}
     for rule in rules:
-        for v in versions:
+        own = "{version}" in rule.source or "{letter}" in rule.source
+        for v in [*versions, *(unselected or [])]:
             fill = {"version": v.name, "letter": v.letter, "base": base}
-            source, target = rule.source.format(**fill), rule.target.format(**fill)
-            dirs.setdefault(source, []).append((v, target))
+            dirs.setdefault(rule.source.format(**fill), []).append((v, rule.target.format(**fill), own))
     placed: dict[str, list[tuple[SubVersion, str]]] = {}
+    left_out: dict[str, int] = {}
+    served: set[str] = set()
     lost = []
     for rel in rels:
         parts = rel.split("/")
-        for n in range(len(parts) - 1, -1, -1):
-            homes = dirs.get("/".join(parts[:n]))
-            if homes is not None:
-                rest = "/".join(parts[n:])
-                placed[rel] = [(v, f"{target}/{rest}" if target else rest) for v, target in homes]
-                break
-        else:
+        depths = range(len(parts) - 1, -1, -1)
+        at = next((n for n in depths if "/".join(parts[:n]) in dirs), None)
+        if at is None:
             lost.append(rel)
+            continue
+        rest = "/".join(parts[at:])
+        homes = dirs["/".join(parts[:at])]
+        mine = [(v, target, own) for v, target, own in homes if v.name in wanted]
+        if not mine:
+            for name in {v.name for v, _, _ in homes}:
+                left_out[name] = left_out.get(name, 0) + 1
+            continue
+        placed[rel] = [(v, f"{target}/{rest}" if target else rest) for v, target, _ in mine]
+        served |= {v.name for v, _, own in mine if own}
     if lost:
         raise LayoutError(f"有 {len(lost)} 个文件没有归到任何子版本，例如 {'、'.join(sorted(lost)[:3])}")
-    # Files that every sub-version gets do not show that each of them has its own.
-    own = any("{version}" in r.source or "{letter}" in r.source for r in rules)
-    served = {v.name for homes in placed.values() if len(homes) == 1 or not own for v, _ in homes}
+    if not any("{version}" in r.source or "{letter}" in r.source for r in rules):
+        served = {v.name for homes_ in placed.values() for v, _ in homes_}
     empty = [v.name for v in versions if v.name not in served]
     if empty:
         raise LayoutError(f"{'、'.join(empty)} 没有拿到自己的文件")
-    return placed
+    return placed, left_out
