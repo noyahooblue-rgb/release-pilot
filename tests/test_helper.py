@@ -638,19 +638,52 @@ def test_no_browser_outlives_its_helper(tmp_path: Path, ends: bool) -> None:
         window.join(30)
 
 
-def test_a_failure_names_the_request_that_was_held_back() -> None:
-    def failed(*blocked: tuple[str, str, str]) -> str:
-        requests = [SimpleNamespace(method=m, target=t, reason=r) for m, t, r in blocked]
-        reason = SimpleNamespace(value="PAGE_CHANGED")
-        done = SimpleNamespace(reason=reason, failed_step_id="rows", blocked_requests=requests)
-        return why_not(done, str)
+SITE = "http://192.0.2.1"
+UNASKED = "write request outside a login step"
 
-    plain = failed(("CONNECT", "https://fonts.example", "SITE_BLOCKED"))
+
+def failed(*blocked: tuple[str, str, str], reason: str = "PAGE_CHANGED") -> str:
+    requests = [SimpleNamespace(method=m, target=t, reason=r) for m, t, r in blocked]
+    done = SimpleNamespace(
+        reason=SimpleNamespace(value=reason), failed_step_id="rows", blocked_requests=requests
+    )
+    return why_not(done, [f"{SITE}/ask"])
+
+
+def test_a_failure_names_the_request_that_was_held_back() -> None:
+    fonts = ("CONNECT", "https://fonts.example", "SITE_BLOCKED")
+    plain = failed(fonts)
     assert plain == "网页上找不到要点的位置，可能是登录过期，也可能是网页改版（停在 rows）"
-    asked = ("POST", "http://192.0.2.1/api/query", "write request outside the login allowance")
-    text = failed(asked, asked)
-    assert text.startswith(plain) and "重新录制" in text
-    assert text.count("POST http://192.0.2.1/api/query") == 1
+    reports = [("POST", f"{SITE}/usage/{i}", UNASKED) for i in range(4)]
+    ask = ("POST", f"{SITE}/ask", UNASKED)
+    # The query itself counts, however much else the page sends.
+    text = failed(*reports, ask, ask)
+    assert text.startswith(plain) and "重新录制" in text and "usage" not in text
+    assert text.count(f"POST {SITE}/ask") == 1
+    # Without it nobody is told to record again: it may just be the sign-in page.
+    text = failed(*reports)
+    assert "重新录制" not in text and "等 4 个" in text and "/usage/3" not in text
+    text = failed(("POST", f"{SITE}/login", "a confirmed query was redirected"), ask)
+    assert "登录过期，请重新登录" in text and "重新录制" not in text
+    text = failed(fonts, ("CONNECT", "https://sso.example", "SITE_BLOCKED"), reason="SITE_BLOCKED")
+    assert text.endswith("已拦下（停在 rows）：sso.example、fonts.example")
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "eyJFAKE.FAKE9Xy2Zp8Qw4Mn7Vb3Rt6Kl1",
+        "eyJhbGciOiJub25l.FAKE",
+        "0f8fad5b-d9cb-469f-a165-70867728950e",
+        "%46AKE%46AKE%46AKE",
+        "list;jsessionid=FAKE",
+    ],
+)
+def test_no_key_in_an_address_gets_into_a_message(secret: str) -> None:
+    for reason in (UNASKED, "a confirmed query was redirected"):
+        text = failed(("POST", f"http://a:b@192.0.2.1/hook/{secret}/x", reason))
+        assert secret not in text and "a:b" not in text and "FAKE" not in text
+        assert f"POST {SITE}/hook/" in text and "/x" in text
 
 
 def test_an_answer_of_something_else_is_a_lost_connection(tmp_path: Path) -> None:

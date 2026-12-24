@@ -11,16 +11,18 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import IO, Any
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -77,7 +79,6 @@ def perform(
     )
     from web_pilot.engine import run  # type: ignore
     from web_pilot.flow import validate_flow_data  # type: ignore
-    from web_pilot.live_page import shown_address  # type: ignore
 
     vault_path = state / "sign-in.bin"
     vault = EncryptedStorageStateVault(vault_path, ttl_seconds=SIGN_IN_SECONDS)
@@ -112,8 +113,9 @@ def perform(
                 raise HelperError("助手版本太旧，不认识这个任务")
             if digest(payload["flow"]) != payload["sha256"]:
                 raise HelperError("流程文件和启用时的不一致，没有运行")
+            flow = validate_flow_data(check_flow(payload["flow"]))
             done = run(
-                validate_flow_data(check_flow(payload["flow"])),
+                flow,
                 payload["inputs"],
                 None,
                 Path(workdir),
@@ -122,27 +124,53 @@ def perform(
                 storage_state_ttl_seconds=SIGN_IN_SECONDS,
             )
             if done.status != "passed":
-                raise HelperError(why_not(done, shown_address))
+                raise HelperError(why_not(done, [post.url for post in flow.query_posts]))
             return {"rows": done.outputs["rows"]}
     except DemonstrationError as exc:
         raise HelperError(str(exc)) from exc
 
 
-def why_not(done: Any, shown: Callable[[str], str]) -> str:
-    """What to tell the person about a run that failed; `shown` keeps secrets out of an address."""
+def why_not(done: Any, confirmed: Sequence[str]) -> str:
+    """What to tell the person about a run that failed.
+
+    `confirmed` holds the addresses of the POST queries of the flow. Every text here is kept by the
+    platform, so an address goes in without anything that may be a secret.
+    """
     why = REASONS.get(done.reason.value, done.reason.value)
     text = f"{why}（停在 {done.failed_step_id}）"
-    # What was kept from other websites is no news here: a browser asks for such things by itself.
-    held = dict.fromkeys(
-        f"{b.method} {shown(b.target)}" for b in done.blocked_requests if b.reason != "SITE_BLOCKED"
-    )
-    if held:
-        text += (
-            f"。拦下了网页发出的请求：{'、'.join(list(held)[:3])}，"
-            "它和录制时确认过的不一样，或者当时没有确认。"
-            "如果这张表要靠它查出来，请重新录制；这一次先手工填写"
+    outside = [b for b in done.blocked_requests if b.reason == "SITE_BLOCKED"]
+    if done.reason.value == "SITE_BLOCKED":
+        # The last one is what the run stopped at; a browser asks for other things by itself.
+        sites = dict.fromkeys(urlsplit(b.target).hostname or "" for b in reversed(outside))
+        return text + (f"：{_some([site for site in sites if site])}" if any(sites) else "")
+    held = [b for b in done.blocked_requests if b.reason != "SITE_BLOCKED"]
+    if away := [b for b in held if "redirected" in b.reason]:
+        return f"{text}。查询被网站转到了 {_some(_shown(away))}，多半是登录过期，请重新登录再查"
+    changed = [b for b in held if b.target in confirmed]
+    if changed:
+        return (
+            f"{text}。拦下了网页发出的请求：{_some(_shown(changed))}，它和录制时确认过的不一样。"
+            "请重新录制；这一次先手工填写"
         )
-    return text
+    return text + (f"。另外拦下了录制时没有确认过的请求：{_some(_shown(held))}" if held else "")
+
+
+def _shown(requests: Sequence[Any]) -> list[str]:
+    return list(dict.fromkeys(f"{b.method} {without_secrets(b.target)}" for b in requests))
+
+
+def _some(names: Sequence[str]) -> str:
+    return "、".join(names[:3]) + (f" 等 {len(names)} 个" if len(names) > 3 else "")
+
+
+def without_secrets(address: str) -> str:
+    """Site and path; a part of the path that looks like a key or a token is left out."""
+    url = urlsplit(address)
+    parts = [
+        "…" if len(part) >= 16 and re.search(r"\d|eyJ|%", part) else part
+        for part in (part.partition(";")[0] for part in url.path.split("/"))
+    ]
+    return f"{url.scheme}://{url.netloc.rpartition('@')[2]}{'/'.join(parts)}"
 
 
 def _dump(flow: dict[str, Any]) -> str:
