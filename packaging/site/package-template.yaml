@@ -1,0 +1,17 @@
+# 组包规则：版本号决定放进中转站的哪个类型目录，文件决定放进哪个子目录。
+# bucket 必须和中转站第三层目录名一字不差。规则从上往下匹配，先中先用。
+packaging:
+  default_bucket: "正式版本"
+  version_buckets:
+    # 第一条换成你们功能版本号的开头。功能版本要写 formal: false，
+    # 没写的、以及没匹配上的版本，一律按正式版处理，核对更严。
+    - prefix: "DEMO-ABC-"
+      bucket: "功能版本"
+      formal: false
+    # 正式版也写上开头，页面就不会提示“未命中预设规则”。
+    - prefix: "DEMO-G-"
+      bucket: "正式版本"
+  subdirs:
+    app: "01_app"
+    sql: "02_sql"
+    doc: "03_doc"

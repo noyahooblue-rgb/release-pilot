@@ -1,11 +1,14 @@
 <service>
   <id>ReleasePilot</id>
-  <name>ReleasePilot Workbench Service</name>
-  <description>ReleasePilot automated release orchestration workbench (loopback-only by default).</description>
-  <executable>%BASE%\venv\Scripts\python.exe</executable>
-  <arguments>-m pilot --host 127.0.0.1 --port 8088 --data-dir %BASE%\data</arguments>
+  <name>ReleasePilot</name>
+  <description>ReleasePilot release workbench. Settings: site\pilot.yaml</description>
+  <executable>%BASE%\versions\@VERSION@\python\python.exe</executable>
+  <arguments>-I -m pilot --host 127.0.0.1 --config "%BASE%\site\pilot.yaml" --data-dir "%BASE%\data"</arguments>
   <workingdirectory>%BASE%</workingdirectory>
   <env name="PLAYWRIGHT_BROWSERS_PATH" value="%BASE%\playwright-browsers" />
+  <startmode>Automatic</startmode>
+  <stoptimeout>30 sec</stoptimeout>
+  <logpath>%BASE%\logs</logpath>
   <log mode="roll-by-size">
     <sizeThreshold>10240</sizeThreshold>
     <keepFiles>8</keepFiles>

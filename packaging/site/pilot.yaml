@@ -1,0 +1,59 @@
+# 发版平台的现场配置。改完要重启服务：用“改配置.bat”打开，关掉记事本后会自动检查并重启。
+# 这个文件只写在部署机上，不要发到外面。账号和令牌不写在这里，在工作台的“凭据与审计”页录入。
+
+port: 8088
+site_config_dir: site
+
+# 中转站里的项目目录名（四层目录的第一层），必须和中转站上现有的一致。
+# 发版单的目标位置 = 项目 / 批次 / 类型 / 版本号，类型在 package-template.yaml 里定。
+relay_project: ""
+
+# 每一步由人做还是程序做。首次试用：没接通的平台都由人做，组包和入库、推送由程序做。
+# 想让程序少做一点，把 INGEST、PUBLISHING 也改成 manual，就在中转站页面上手工操作再回填。
+step_modes:
+  COLLECT_PLAN: manual      # 汇总模块清单
+  CHECK_MATERIALS: manual   # 核对变更材料
+  BUILD: manual             # 构建
+  INGEST: auto              # 入库并封版（走中转站接口）
+  PUBLISHING: auto          # 放行之后推 JFrog（由中转站推）
+
+# 平台之外、但必须留记录的事。before 写“做完它才能开始哪一步”，DONE 表示发布之后。
+# 不涉及的删掉整条即可。id 用过之后不要改。
+human_tasks:
+  - id: confirm_version
+    name: 在备单平台确认版本、核对提交人
+    before: CHECK_MATERIALS
+    how: 打开待出版本列表，核对本次版本的清单，需要改提交人的先改，再点确认。
+  - id: config_center
+    name: 确认配置中心（本次不涉及就写“不涉及”）
+    before: INGEST
+    how: 按变更材料里的配置清单逐项操作，截图留在你们自己的系统里。
+  - id: report
+    name: 填报单并提交
+    before: DONE
+    how: 按“导出手工步骤”里的内容填报单，核对无误后由人点提交。
+  - id: final_release
+    name: 审批通过并最终发版
+    before: DONE
+    how: 审批人处理完后，回填结果。
+
+# 每步的操作说明，会显示在发版单页面上。把页面名、按钮名换成你们现场的叫法，第一次用的人照着就能做。
+step_guides:
+  COLLECT_PLAN: |
+    1. 打开备单平台的汇总单。
+    2. 按下面框上写的列顺序整理成表格，复制后粘贴进来，每行一个模块。
+  CHECK_MATERIALS: |
+    1. 逐个模块核对变更手册和 SQL 是否齐全。
+    2. 有手册的在页面上传，平台会存一份，组包就用这一份。
+  BUILD: |
+    1. 打开构建平台，选对流水线，按清单填参数，触发构建。
+    2. 构建成功后，把构建编号和下载下来的产物填到下面。
+
+# 内网模型。接口地址和模型名确认后再打开，先不开不影响发版，判断都由人做。
+# 令牌在“凭据与审计”页录入，说明见 app\docs\judge.md。
+# models:
+#   - name: main
+#     base_url: http://192.0.2.20:8000/v1
+#     model: 向管理员问到的模型名
+#     internal: true
+#     credential: model_primary
