@@ -1,0 +1,3 @@
+备单号	类型	模块	文件
+DEMO-1001	普通	demo-pay	
+DEMO-1002	数据库	demo-pay	sql/demo.sql

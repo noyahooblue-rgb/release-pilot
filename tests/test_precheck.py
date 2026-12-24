@@ -1,0 +1,279 @@
+"""The check before a build, on a small repository made for each test."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from pilot.__main__ import main
+from pilot.precheck.check import Result, run_check, ticket_at_start
+from pilot.precheck.cli import LAYOUT as LAYOUT_FILE
+from pilot.precheck.cli import SUMMARY as SUMMARY_FILE
+from pilot.precheck.cli import precheck_command
+from pilot.precheck.inputs import (
+    Layout,
+    PrecheckError,
+    load_answers,
+    load_layout,
+    parse_summary,
+    read_text,
+)
+from pilot.precheck.repo import Clone
+from pilot.precheck.report import html_report
+
+LAYOUT = Layout(deployed=("demo-gate", "demo-pay"), config=("conf/*",), ignore=("*.md",))
+
+
+def pom(name: str, *needs: str, parent: str = "", scope: str = "") -> str:
+    deps = "".join(
+        f"<dependency><artifactId>{n}</artifactId>{f'<scope>{scope}</scope>' if scope else ''}</dependency>"
+        for n in needs
+    )
+    above = f"<parent><artifactId>{parent}</artifactId></parent>" if parent else ""
+    return (
+        f'<project xmlns="http://maven.apache.org/POM/4.0.0">{above}<artifactId>{name}</artifactId>'
+        f"<dependencies>{deps}</dependencies></project>"
+    )
+
+
+class Repo:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.mkdir()
+        self.git("init", "-q", "-b", "dev")
+        # demo-gate -> demo-util -> demo-core; demo-pay -> demo-core
+        self.commit(
+            "DEMO-1 开始",
+            {
+                "demo-gate/pom.xml": pom("demo-gate", "demo-util"),
+                "demo-pay/pom.xml": pom("demo-pay", "demo-core"),
+                "demo-util/pom.xml": pom("demo-util", "demo-core"),
+                "demo-core/pom.xml": pom("demo-core"),
+            },
+        )
+        self.git("tag", "last")
+
+    def git(self, *args: str) -> str:
+        who = ["-c", "user.name=demo", "-c", "user.email=demo@example.com", "-c", "commit.gpgsign=false"]
+        done = subprocess.run(["git", "-C", str(self.path), *who, *args], check=True, capture_output=True)
+        return done.stdout.decode()
+
+    def commit(self, message: str, files: dict[str, str]) -> None:
+        for name, text in files.items():
+            (self.path / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.path / name).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def check(self, summary: str, layout: Layout = LAYOUT, **more: object) -> Result:
+        tickets = parse_summary("备单号\t类型\t模块\t文件\n" + summary)
+        return run_check(Clone(self.path), layout, tickets, base="last", branch="dev", **more)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Repo:
+    return Repo(tmp_path / "code")
+
+
+def whats(findings: list) -> list[str]:  # type: ignore[type-arg]
+    return [f.what for f in findings]
+
+
+def test_registered_work_is_clear(repo: Repo) -> None:
+    repo.commit("DEMO-11 改支付\n\n正文", {"demo-pay/src/A.java": "1", "说明.md": "x"})
+    repo.commit("DEMO-12 加表", {"sql/中文 表.sql": "1"})
+    repo.commit("DEMO-13 加配置", {"conf/a.properties": "1"})
+    result = repo.check(
+        "DEMO-11\t普通\tdemo-pay\t\nDEMO-12\t数据库\tdemo-pay\tsql/中文 表.sql\n"
+        "DEMO-13\t配置文件\tdemo-pay\ta.properties"
+    )
+    assert result.clear, result
+    assert result.building == ["demo-pay"]
+    assert result.commit_count == 3
+
+
+def test_sql_and_config_without_ticket_are_missing(repo: Repo) -> None:
+    repo.commit("加表", {"sql/a.sql": "1"})
+    repo.commit("修正 DEMO-11 配置", {"conf/a.properties": "1"})
+    repo.commit("DEMO-11 改支付", {"demo-pay/A.java": "1"})
+    result = repo.check("DEMO-11\t普通\tdemo-pay\t")
+    assert whats(result.missing) == ["配置文件 不会进包", "SQL 不会进包"]
+    assert "没有写在提交信息的最开头" in result.missing[0].detail
+
+
+def test_deleted_or_later_registered_sql_is_not_called_missing(repo: Repo) -> None:
+    repo.commit("加表", {"sql/a.sql": "1", "sql/b.sql": "1"})
+    repo.commit("DEMO-11 改表", {"sql/a.sql": "2"})
+    (repo.path / "sql/b.sql").unlink()
+    repo.commit("不要了", {})
+    result = repo.check("DEMO-11\t数据库\tdemo-pay\tsql/a.sql")
+    assert result.missing == []
+    assert whats(result.unknown) == ["SQL 有一部分提交没写备单号"]
+
+
+def test_code_goes_in_only_with_its_module(repo: Repo) -> None:
+    """Merged code of a module nobody named stays out; in a named module it goes in unregistered."""
+    repo.commit("没写单号", {"demo-gate/A.java": "1"})
+    repo.commit("也没写", {"demo-pay/A.java": "1"})
+    repo.commit("DEMO-11 改支付", {"demo-pay/B.java": "1"})
+    result = repo.check("DEMO-11\t普通\tdemo-pay\t")
+    assert whats(result.missing) == ["demo-gate 的改动不会进包"]
+    assert whats(result.extra) == ["demo-pay 会带上没登记的改动"]
+    assert "也没写" in result.extra[0].commits[0]
+
+
+def test_ticket_that_names_the_wrong_module(repo: Repo) -> None:
+    repo.commit("DEMO-11 改入口", {"demo-gate/A.java": "1"})
+    repo.commit("DEMO-12 改入口", {"demo-gate/B.java": "1"})
+    result = repo.check("DEMO-11\t普通\tdemo-pay\t\nDEMO-12\t普通\tdemo-gate\t")
+    assert whats(result.extra) == ["demo-gate 的改动靠别人的备单才进包"]
+    only_wrong = repo.check("DEMO-11\t普通\tdemo-pay\t")
+    assert "demo-gate 的改动不会进包" in whats(only_wrong.missing)
+
+
+def test_ticket_without_commit_and_file_without_change(repo: Repo) -> None:
+    repo.commit("DEMO-11 改支付", {"demo-pay/A.java": "1"})
+    result = repo.check("DEMO-11\t数据库\tdemo-pay\tsql/a.sql\nDEMO-14\t普通\tdemo-pay\t")
+    assert whats(result.missing) == ["备单 DEMO-11 登记的文件没有找到", "备单 DEMO-14 没有找到提交"]
+
+
+def test_shared_module_asks_about_every_module_that_uses_it(repo: Repo) -> None:
+    """demo-gate uses demo-core only through demo-util, and still carries its jar."""
+    repo.commit("DEMO-11 改公共", {"demo-core/A.java": "1"})
+    result = repo.check("DEMO-11\t普通\tdemo-pay\t")
+    (question,) = result.open_questions
+    assert (question.module, question.deployed) == ("demo-core", "demo-gate")
+    key = (question.module, question.commit, question.deployed)
+    assert repo.check("DEMO-11\t普通\tdemo-pay\t", answers={key: "没用到"}).clear
+    repo.commit("DEMO-11 再改公共", {"demo-core/A.java": "2"})
+    assert repo.check("DEMO-11\t普通\tdemo-pay\t", answers={key: "没用到"}).open_questions
+    assert repo.check("DEMO-11\t普通\tdemo-pay、demo-gate\t").clear
+
+
+def test_modules_from_poms_and_configuration(repo: Repo) -> None:
+    repo.commit(
+        "DEMO-11 挪依赖",
+        {
+            "pom.xml": pom("demo-parent", "demo-core"),
+            "demo-gate/pom.xml": pom("demo-gate", parent="demo-parent"),
+            "demo-pay/pom.xml": pom("demo-pay", "demo-core", scope="test"),
+            "demo-core/A.java": "1",
+        },
+    )
+    clone = Clone(repo.path)
+    tip = clone.resolve("dev")
+    _, needs = clone.maven_modules(tip, clone.files(tip))
+    assert needs["demo-gate"] == {"demo-core"}, "the parent's dependencies are inherited"
+    assert needs["demo-pay"] == set(), "a test jar is not in lib"
+    told = Layout(("demo-gate", "demo-pay"), uses={"demo-pay": frozenset({"demo-core"})}, config=("conf/*",))
+    result = repo.check("DEMO-11\t普通\tdemo-gate\t", told)
+    assert ("demo-core", "demo-pay") in {(q.module, q.deployed) for q in result.questions}
+
+
+def test_without_poms_the_gap_is_said(tmp_path: Path) -> None:
+    repo = Repo(tmp_path / "plain")
+    for name in ("gate", "pay", "util", "core"):
+        (repo.path / f"demo-{name}/pom.xml").unlink()
+    repo.commit("DEMO-11 换掉", {"demo-gate/A.java": "1", "demo-pay/A.java": "1"})
+    result = repo.check("DEMO-11\t普通\tdemo-pay,demo-gate\t")
+    assert "模块关系不全" in whats(result.unknown)
+    with pytest.raises(PrecheckError, match="demo-none"):
+        repo.check("DEMO-11\t普通\tdemo-pay\t", Layout(("demo-none",)))
+
+
+def test_merge_brings_the_commits_and_shows_hand_edits(repo: Repo) -> None:
+    repo.git("checkout", "-q", "-b", "feature")
+    repo.commit("DEMO-11 特性", {"demo-pay/A.java": "feature"})
+    repo.git("checkout", "-q", "dev")
+    repo.commit("DEMO-12 同一处", {"demo-pay/A.java": "dev"})
+    summary = "DEMO-11\t普通\tdemo-pay\t\nDEMO-12\t普通\tdemo-pay\t"
+    assert whats(repo.check(summary).missing) == ["备单 DEMO-11 没有找到提交"], "not merged yet"
+    with pytest.raises(subprocess.CalledProcessError):
+        repo.git("merge", "-q", "feature")
+    repo.commit("Merge feature", {"demo-pay/A.java": "both"})
+    result = repo.check(summary)
+    assert result.missing == []
+    assert "合并时手工改过文件" in whats(result.unknown)
+
+
+def test_ticket_at_start() -> None:
+    numbers = ["DEMO-1", "DEMO-10"]
+    assert ticket_at_start("DEMO-10：改", numbers) == "DEMO-10"
+    assert ticket_at_start("DEMO-1改", numbers) == "DEMO-1"
+    assert ticket_at_start("DEMO-101 改", numbers) == ""
+    assert ticket_at_start(" DEMO-1 改", numbers) == ""
+
+
+def test_summary_forms() -> None:
+    quoted = '序号\t备单号\t涉及模块\n1\tDEMO-1\t"demo-a\ndemo-b"\n2\tDEMO-1\tdemo-c\n'
+    assert parse_summary(quoted)["DEMO-1"].modules == {"demo-a", "demo-b", "demo-c"}
+    assert parse_summary("备单号|模块|路径\r\nDEMO-1|demo-a|sql\\a.sql\r\n")["DEMO-1"].files == {"sql/a.sql"}
+    for bad, text in [("DEMO-1\tdemo-a", "表头"), ("备单号\t模块\n", "没有备单"), ("备单号\t模块\n\tdemo-a", "没有备单号")]:
+        with pytest.raises(PrecheckError, match=text):
+            parse_summary(bad)
+
+
+def test_layout_refuses_typos(tmp_path: Path) -> None:
+    file = tmp_path / "layout.yaml"
+    for text, message in [
+        ("deploy: [a]", "不认识"),
+        ("sql: ['*.sql']", "deployed"),
+        ("deployed: a", "列表"),
+        ("deployed: [a]\nuses: {b: [c]}", "不在"),
+        ("deployed: [a", "格式"),
+    ]:
+        file.write_text(text, encoding="utf-8")
+        with pytest.raises(PrecheckError, match=message):
+            load_layout(file)
+
+
+def test_command_from_end_to_end(repo: Repo, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo.commit("DEMO-11 改公共", {"demo-core/A.java": "1"})
+    layout, summary, out = tmp_path / "layout.yaml", tmp_path / "汇总单.txt", tmp_path / "结果"
+    layout.write_text("deployed: [demo-gate, demo-pay]\nconfig: ['conf/*']\n", encoding="utf-8")
+    summary.write_bytes("备单号\t模块\nDEMO-11\tdemo-pay\n".encode("gbk"))
+    args = ["precheck", "--repo", str(repo.path), "--base", "last", "--branch", "dev"]
+    args += ["--summary", str(summary), "--layout", str(layout), "--out", str(out)]
+    assert main(args) == 1
+    assert "先不要跑流水线" in capsys.readouterr().out
+    page = (out / "出包前检查.html").read_text(encoding="utf-8")
+    assert "demo-gate" in page
+    answers = out / "公共模块答复.csv"
+    text = answers.read_bytes().decode("utf-8-sig")
+    answers.write_bytes(text.rstrip("\r\n").encode("gbk") + "入口没用到\r\n".encode("gbk"))  # as Excel saves it
+    assert main(args) == 0
+    assert "入口没用到" in load_answers(answers).values()
+    assert main([*args, "--branch", "none"]) == 2
+    assert "请先更新代码" in capsys.readouterr().err
+    before = repo.git("status", "--porcelain")
+    assert before == "", "the clone is only read"
+
+
+def test_page_escapes_what_developers_typed(repo: Repo) -> None:
+    repo.commit("<script>x</script>", {"demo-pay/A.java": "1"})
+    repo.commit("DEMO-11 改", {"demo-pay/B.java": "1"})
+    page = html_report(repo.check("DEMO-11\t普通\tdemo-pay\t"), "x.csv")
+    assert "&lt;script&gt;x" in page and "<script" not in page
+
+
+def test_files_in_the_bundle_are_usable() -> None:
+    folder = Path(__file__).resolve().parents[1] / "packaging" / "precheck"
+    layout = load_layout(folder / LAYOUT_FILE)
+    tickets = parse_summary(read_text(folder / SUMMARY_FILE))
+    assert {m for t in tickets.values() for m in t.modules} <= set(layout.deployed)
+
+
+def test_what_is_left_out_is_said(tmp_path: Path, repo: Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    folder = Path(__file__).resolve().parents[1] / "packaging" / "precheck"
+    args = ["--layout", str(folder / LAYOUT_FILE), "--summary", str(folder / SUMMARY_FILE)]
+    assert precheck_command([*args, "--repo", str(repo.path), "--out", str(tmp_path)]) == 2
+    assert "从哪里开始比" in capsys.readouterr().err
+
+
+def test_runs_without_the_libraries_of_the_platform() -> None:
+    code = "import sys, pilot.precheck.cli; print(sorted(set(sys.modules) & {'fastapi', 'uvicorn', 'httpx'}))"
+    done = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    assert done.stdout.strip() == "[]"

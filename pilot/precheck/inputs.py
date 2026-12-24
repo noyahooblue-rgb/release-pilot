@@ -1,0 +1,172 @@
+"""What the check needs to know: the site's module layout and the summary of this release."""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+#: Header cells of the summary, in the words different pages use for the same column.
+_HEADERS = {
+    "ticket": ("备单号", "备单编号", "备单"),
+    "kind": ("类型", "备单类型"),
+    "modules": ("模块", "涉及模块", "部署模块"),
+    "files": ("文件", "文件路径", "路径", "SQL和配置文件"),
+}
+_SPLIT_RE = re.compile(r"[\n,，、;；]+")
+
+
+class PrecheckError(ValueError):
+    """The check cannot run; the message says what to correct."""
+
+
+def read_text(path: Path) -> str:
+    """Text saved by Excel or Notepad: UTF-8 with or without BOM, or the Chinese Windows code page."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise PrecheckError(f"打不开文件 {path}") from exc
+    for codec in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(codec)
+        except UnicodeDecodeError:
+            continue
+    raise PrecheckError(f"{path.name} 不是文本文件，请另存为 UTF-8 或 GBK 的文本")
+
+
+@dataclass(frozen=True)
+class Layout:
+    deployed: tuple[str, ...]
+    #: Module -> its directory, only where the name of the directory is not the name of the module.
+    dirs: dict[str, str] = field(default_factory=dict)
+    #: Deployed module -> the modules in its lib directory. Overrules what the poms say.
+    uses: dict[str, frozenset[str]] = field(default_factory=dict)
+    sql: tuple[str, ...] = ("*.sql",)
+    config: tuple[str, ...] = ()
+    ignore: tuple[str, ...] = ()
+    #: The local clone, so that it need not be typed each time.
+    repo: str = ""
+
+
+def _names(raw: Any, what: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(x, str | int) and str(x).strip() for x in raw):
+        raise PrecheckError(f"配置里的 {what} 要写成列表")
+    return tuple(str(x).strip() for x in raw)
+
+
+def _mapping(raw: Any, what: str) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PrecheckError(f"配置里的 {what} 要写成“名字: 值”")
+    return {str(k).strip(): v for k, v in raw.items()}
+
+
+def load_layout(path: Path) -> Layout:
+    try:
+        raw = _mapping(yaml.safe_load(read_text(path)), path.name)
+    except yaml.YAMLError as exc:
+        raise PrecheckError(f"{path.name} 的格式不对：{exc}") from exc
+    unknown = raw.keys() - {"deployed", "dirs", "uses", "sql", "config", "ignore", "repo"}
+    if unknown:
+        raise PrecheckError(f"配置里有不认识的项：{'、'.join(sorted(unknown))}")
+    deployed = _names(raw.get("deployed"), "deployed")
+    if not deployed:
+        raise PrecheckError("配置里要用 deployed 写明哪些是部署模块")
+    uses = {k: frozenset(_names(v, f"uses.{k}")) for k, v in _mapping(raw.get("uses"), "uses").items()}
+    if uses.keys() - set(deployed):
+        raise PrecheckError(f"uses 里的 {'、'.join(sorted(uses.keys() - set(deployed)))} 不在 deployed 里")
+    return Layout(
+        deployed=deployed,
+        dirs={k: str(v).replace("\\", "/").strip("/") for k, v in _mapping(raw.get("dirs"), "dirs").items()},
+        uses=uses,
+        sql=_names(raw.get("sql"), "sql") or Layout.sql,
+        config=_names(raw.get("config"), "config"),
+        ignore=_names(raw.get("ignore"), "ignore"),
+        repo=str(raw.get("repo") or "").strip(),
+    )
+
+
+@dataclass
+class Ticket:
+    number: str
+    kinds: set[str] = field(default_factory=set)
+    modules: set[str] = field(default_factory=set)
+    files: set[str] = field(default_factory=set)
+
+
+def _cells(value: str) -> set[str]:
+    return {x.strip() for x in _SPLIT_RE.split(value) if x.strip()}
+
+
+def parse_summary(text: str) -> dict[str, Ticket]:
+    """The summary copied from a web page or a spreadsheet: a header row, then one or more rows a ticket."""
+    text = text.replace("\r\n", "\n")
+    first = next((line for line in text.split("\n") if line.strip()), "")
+    delimiter = max("\t|,", key=first.count)
+    rows = csv.reader(io.StringIO(text), delimiter=delimiter)
+    columns: dict[str, int] | None = None
+    tickets: dict[str, Ticket] = {}
+    for row in rows:
+        cells = [c.strip() for c in row]
+        if not any(cells):
+            continue
+        if columns is None:
+            plain = [c.replace(" ", "") for c in cells]
+            columns = {
+                key: plain.index(name)
+                for key, names in _HEADERS.items()
+                for name in reversed(names)
+                if name in plain
+            }
+            if not {"ticket", "modules"} <= columns.keys():
+                raise PrecheckError("汇总单第一行要有表头，至少有“备单号”和“模块”两列")
+            continue
+
+        def cell(key: str, cells: list[str] = cells, columns: dict[str, int] = columns) -> str:
+            at = columns.get(key, -1)
+            return cells[at] if 0 <= at < len(cells) else ""
+
+        number = cell("ticket")
+        if not number:
+            raise PrecheckError(f"汇总单第 {rows.line_num} 行没有备单号")
+        ticket = tickets.setdefault(number, Ticket(number))
+        ticket.kinds |= _cells(cell("kind"))
+        ticket.modules |= _cells(cell("modules"))
+        ticket.files |= {f.replace("\\", "/").strip("/") for f in _cells(cell("files"))}
+    if not tickets:
+        raise PrecheckError("汇总单里没有备单")
+    return tickets
+
+
+#: Columns of the file where developers say why a module stays with the old jar.
+ANSWER_COLUMNS = ("公共模块", "最新提交", "没填的部署模块", "不用出的原因")
+
+
+def load_answers(path: Path) -> dict[tuple[str, str, str], str]:
+    """(module, commit, deployed module) -> reason. Asked again only when the module changed again."""
+    if not path.is_file():
+        return {}
+    text = read_text(path)
+    rows = list(csv.reader(io.StringIO(text), delimiter="\t" if "\t" in text.split("\n")[0] else ","))
+    if not rows or tuple(c.strip() for c in rows[0][:4]) != ANSWER_COLUMNS:
+        raise PrecheckError(f"{path.name} 的表头被改过，应为：{'、'.join(ANSWER_COLUMNS)}")
+    return {
+        (r[0].strip(), r[1].strip(), r[2].strip()): r[3].strip()
+        for r in rows[1:]
+        if len(r) >= 4 and r[3].strip()
+    }
+
+
+def answers_csv(rows: list[tuple[str, str, str, str]]) -> bytes:
+    """With a BOM: Excel would show the Chinese text as garbage without it."""
+    out = io.StringIO()
+    csv.writer(out).writerows([ANSWER_COLUMNS, *rows])
+    return out.getvalue().encode("utf-8-sig")
