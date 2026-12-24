@@ -485,6 +485,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             if sess and helper_ready
             else None,
             draft=services.helper.draft(sess.username, order) if sess and helper_ready else None,
+            draft_kept=bool(sess and services.helper.drafts(sess.username, order)),
             entries_text=entries_text(order.plan.get("entries", [])),
             step_names=STEP_NAMES,
             review_digest=review_digest(order.plan),
@@ -671,13 +672,13 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
 
-    def helper_draft(order_id: str, username: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    def helper_drafts(order_id: str, username: str, data: dict[str, Any]) -> list[dict[str, Any]]:
         """What the helper found for this person at this step, whether they use it or not."""
-        draft = services.helper.draft(username, services.orders.get_order(order_id))
+        drafts = services.helper.drafts(username, services.orders.get_order(order_id))
         used = str(data.get("helper_job") or "")
-        if used and (draft is None or str(draft["job_id"]) != used):
+        if used and used not in [str(d["job_id"]) for d in drafts]:
             raise InvalidTransitionError("助手查到的内容已经过期，请刷新页面")
-        return draft
+        return drafts
 
     @app.post("/api/orders/{order_id}/manual-result")
     def api_manual_result(
@@ -688,9 +689,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         """The result of a step a person did; checked by the same rules as the program's."""
         sess = require_session(rp_session)
         with order_errors():
-            draft = helper_draft(order_id, sess.username, body.data)
+            drafts = helper_drafts(order_id, sess.username, body.data)
             order = services.pipeline.manual.submit(
-                order_id, step=body.step, actor=sess.username, data=body.data, draft=draft
+                order_id, step=body.step, actor=sess.username, data=body.data, drafts=drafts
             )
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)

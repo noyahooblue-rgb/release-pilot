@@ -174,10 +174,10 @@
             <label class="check"><input type="checkbox" data-field="confirmed"> 已在中转站看到这个版本推送完成</label>
             <label class="check"><input type="checkbox" data-field="unverified_ok"> 读不到中转站时，未核对也继续（正式版不行）</label>
           {% endif %}
-          {% if draft %}
+          {% if draft_kept %}
           <div id="rp-draft-check">
-            <input type="hidden" value="{{ draft.job_id }}">
-            <label class="check"><input type="checkbox" data-field="helper_checked" autocomplete="off"> 助手查到的内容，我已对照网页核对：共 {{ draft.rows }} 行，模块和提交号都对</label>
+            <input type="hidden" value="{{ draft.job_id if draft }}">
+            <label class="check"><input type="checkbox" data-field="helper_checked" autocomplete="off"> 助手查到的内容，我已对照网页核对：{% if draft %}共 {{ draft.rows }} 行，{% endif %}模块和提交号都对</label>
           </div>
           {% endif %}
           <div><button class="btn" type="submit">核对并继续</button></div>

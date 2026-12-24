@@ -278,6 +278,7 @@ def test_what_a_recording_must_have(desk: Desk) -> None:
     assert "等待启用" in page and "other.example.com" not in page
 
 
+PLACE = [{"strategy": "css", "value": "li:nth-child(1)"}]
 STEP = {
     "id": "s1",
     "intent": "打开起始页",
@@ -294,8 +295,13 @@ STEP = {
         ({"steps": [{"id": "a"}]}, "格式"),
         ({"steps": [STEP]}, "版本号"),
         # The page asked for this version by itself; the person never did.
-        ({"steps": [STEP | {"loaded_by": {"answers": ["{input.version}"]}}]}, "版本号"),
+        ({"steps": [STEP | {"loaded_by": {"answers": [{"url": "{input.version}"}]}}]}, "版本号"),
         ({"steps": [STEP | {"url": "https://demo.example.com/{input.batch}"}]}, "版本号"),
+        # Named so in the description only, but found by its place.
+        ({"steps": [STEP | {"intent": "点击 {input.version}", "target": PLACE}]}, "版本号"),
+        ({"steps": [STEP | {"loaded_by": "x"}]}, "格式"),
+        ({"steps": [STEP | {"loaded_by": ["x"]}]}, "格式"),
+        ({"steps": [STEP | {"loaded_by": {"answers": ["x"]}}]}, "格式"),
     ],
 )
 def test_a_flow_that_cannot_serve_every_order_is_never_kept(
@@ -345,6 +351,34 @@ def test_what_the_helper_found_is_never_submitted_unchecked(desk: Desk) -> None:
     own = "demo-new\tdemo-org/demo-new\trelease/b44\t" + "3" * 40 + "\tdocs/a.md\t"
     assert desk.typed(own).status_code == 200
     assert not [e for e in desk.services.audit.query(limit=200) if "helper_draft" in e.detail]
+
+
+@pytest.mark.parametrize("second", ["waiting", "failed", "cancelled", "other commits"])
+def test_looking_again_does_not_drop_the_check_of_the_first_draft(desk: Desk, second: str) -> None:
+    desk.adopt()
+    desk.query()
+    desk.do({"rows": ROWS})
+    again = desk.query().json()["job_id"]
+    if second == "failed":
+        desk.do({"rows": []})
+    elif second == "cancelled":
+        desk.opener.post(f"/api/helper/jobs/{again}/cancel")
+    elif second == "other commits":
+        desk.do({"rows": [r | {"提交": "9" * 40} for r in ROWS]})
+    assert 'data-field="helper_checked"' in desk.opener.get(f"/orders/{desk.oid}").text
+    refused = desk.typed()
+    assert refused.status_code == 400 and "勾选" in refused.json()["detail"]
+    assert desk.typed(helper_checked=True).status_code == 200
+    [used] = [e for e in desk.services.audit.query(limit=200) if "helper_draft" in e.detail]
+    assert used.detail["helper_draft"]["changed"] == 0
+
+
+def test_a_short_commit_that_was_completed_is_still_the_helpers(desk: Desk) -> None:
+    desk.adopt()
+    desk.query()
+    desk.do({"rows": [r | {"提交": r["提交"][:8]} for r in ROWS]})
+    refused = desk.typed()
+    assert refused.status_code == 400 and "勾选" in refused.json()["detail"]
 
 
 def test_a_column_the_website_lacks_is_not_taken_as_no(desk: Desk) -> None:

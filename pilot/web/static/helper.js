@@ -8,13 +8,13 @@
 
   // A reload must not lose what the person has typed into the list.
   function reload() {
-    if (area && area.value !== area.defaultValue) sessionStorage.setItem(kept, area.value);
+    if (area && area.value !== area.defaultValue)
+      sessionStorage.setItem(kept, JSON.stringify([area.defaultValue, area.value]));
     window.location.reload();
   }
-  if (area && sessionStorage.getItem(kept) !== null) {
-    area.value = sessionStorage.getItem(kept);
-    sessionStorage.removeItem(kept);
-  }
+  const [before, typed] = JSON.parse(sessionStorage.getItem(kept) || "[]");
+  sessionStorage.removeItem(kept); // for this one reload only: the order may have gone on
+  if (area && typed !== undefined && before === area.defaultValue) area.value = typed;
 
   // Every button and form here does one call and then shows the new state.
   function run(target, action, where) {

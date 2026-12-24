@@ -8,7 +8,7 @@ import re
 import shutil
 import uuid
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -133,29 +133,43 @@ def parse_entries(text: str, *, sql_stated: bool = False) -> list[dict[str, Any]
     return merged
 
 
+def _same_commit(one: str, other: str) -> bool:
+    """A short commit id is the beginning of the full one."""
+    one, other = one.lower(), other.lower()
+    return bool(one and other) and (one.startswith(other) or other.startswith(one))
+
+
 def _checked_draft(
-    draft: dict[str, Any] | None, data: dict[str, Any], entries: list[dict[str, Any]]
+    drafts: Sequence[dict[str, Any]], data: dict[str, Any], entries: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
-    """How the helper's draft was used, for the record; None when the person typed their own list.
+    """How a draft of the helper was used, for the record; None when the person typed their own list.
 
     Judged by the content, because a browser may bring the text back without the tick beside it.
     """
-    if draft is None:
-        return None
     mine = {str(e["module"]): e for e in entries}
+
+    def same(draft: dict[str, Any]) -> int:
+        """Modules with the commit that the helper found; a website may show only its beginning."""
+        return sum(
+            r["module"] in mine and _same_commit(r["commit"], mine[r["module"]]["commit"])
+            for r in draft["entries"]
+        )
+
+    draft = next((d for d in drafts if str(d["job_id"]) == str(data.get("helper_job"))), None)
+    if draft is None:
+        draft = max(drafts, key=same, default=None)
+        if draft is None or not same(draft):
+            return None
     found = {str(r["module"]): r for r in draft["entries"]}
-    same = [
-        m for m, r in found.items() if m in mine and r["commit"].lower() == mine[m]["commit"].lower()
-    ]
-    if not data.get("helper_job") and not same:
-        return None
     if data.get("helper_checked") is not True:
         raise ValueError("请对照网页核对助手查到的内容，再勾选确认")
     parse_entries(str(data.get("entries", "")), sql_stated=True)
     changed = sum(
         (value.lower() in _YES) != mine[m]["sql_flag"]
         if field == "sql_flag"
-        else value.lower() != str(mine[m][field]).lower()
+        else not _same_commit(value, mine[m][field])
+        if field == "commit"
+        else value != str(mine[m][field])
         for m, row in found.items()
         if m in mine
         for field, value in row.items()
@@ -253,9 +267,9 @@ class ManualResults:
         step: str,
         actor: str,
         data: dict[str, Any],
-        draft: dict[str, Any] | None = None,
+        drafts: Sequence[dict[str, Any]] = (),
     ) -> Order:
-        """``draft`` is what the browser helper found for this person at this step."""
+        """``drafts`` is what the browser helper found for this person at this step."""
         order = self._store.get_order(order_id)
         handlers = {
             Stage.CHECK_MATERIALS.value: self._check,
@@ -271,14 +285,14 @@ class ManualResults:
         if waiting:
             raise ValueError(f"请先完成“{waiting[0].name}”")
         if step == Stage.COLLECT_PLAN.value:
-            return self._collect(order, actor, data, draft)
+            return self._collect(order, actor, data, drafts)
         return handlers[step](order, actor, data)
 
     def _collect(
-        self, order: Order, actor: str, data: dict[str, Any], draft: dict[str, Any] | None
+        self, order: Order, actor: str, data: dict[str, Any], drafts: Sequence[dict[str, Any]]
     ) -> Order:
         entries = parse_entries(str(data.get("entries", "")))
-        used = _checked_draft(draft, data, entries)
+        used = _checked_draft(drafts, data, entries)
         return self._store.complete_by_hand(
             order,
             Stage.COLLECT_PLAN,

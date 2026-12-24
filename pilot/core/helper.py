@@ -100,13 +100,29 @@ def check_flow(text: str) -> dict[str, Any]:
         raise ValueError("流程文件格式不对")
     if flow.get("level") != "readonly":
         raise ValueError("助手只能运行只读流程")
-    # What a step does, without the proof that its data arrived.
-    done = [{k: v for k, v in s.items() if k != "loaded_by"} for s in steps]
+    if not all(_proof_ok(s.get("loaded_by")) for s in steps):
+        raise ValueError("流程文件格式不对")
+    # Only what leads the way counts, not the description or the proof that the data arrived.
+    done = [[s.get("url"), s.get("value"), *_named(s.get("target"))] for s in steps]
     if "{input.version" not in json.dumps(done):
         raise ValueError(
             "这次录制没有用到发版单的版本号，换一张单查到的还是同一份清单。请从搜索版本号开始重新录"
         )
     return flow
+
+
+def _proof_ok(proof: Any) -> bool:
+    return proof is None or (
+        isinstance(proof, dict)
+        and isinstance(answers := proof.get("answers"), list)
+        and all(isinstance(a, dict) for a in answers)
+    )
+
+
+def _named(target: Any) -> list[Any]:
+    """The names by which a step finds its element."""
+    found = [c for c in target if isinstance(c, dict)] if isinstance(target, list) else []
+    return [c.get(k) for c in found if c.get("strategy") != "css" for k in ("name", "value")]
 
 
 def unproven(flow: dict[str, Any]) -> bool:
@@ -487,27 +503,41 @@ class HelperDesk:
         ]
 
     def draft(self, username: str, order: Order) -> dict[str, Any] | None:
-        """What the helper found for the step that this order waits at."""
+        """What the last look found for the step that this order waits at."""
         job = self.latest(username, order_id=order.id, kinds=(QUERY,))
-        if job is None or job.state != DONE or job.payload["step"] != order.failed_stage:
-            return None
+        found = self.drafts(username, order)
+        return found[0] if job is not None and found and found[0]["job_id"] == job.id else None
+
+    def drafts(self, username: str, order: Order) -> list[dict[str, Any]]:
+        """All that was found since the order came to this step, the latest first.
+
+        Any of them may still be in the form, also when a later look failed or runs.
+        """
         with self._db.read() as conn:
-            if job.payload["round"] != _round(conn, order.id):
-                return None  # the order went on and came here again
-        fields = FIELDS[job.payload["step"]]
-        rows = [
-            {f: " ".join(r.get(job.payload["columns"].get(f, ""), "").split()) for f in fields}
-            for r in job.result["rows"]
-        ]
-        return {
-            "job_id": job.id,
-            "rows": len(rows),
-            "entries": rows,
-            "text": "\n".join("\t".join(r.values()) for r in rows),
-            "missing": [name for f, name in fields.items() if f not in job.payload["columns"]],
-            "unproven": unproven(check_flow(job.payload["flow"])),
-            "at": job.finished_at,
-        }
+            rows = conn.execute(
+                "SELECT * FROM helper_jobs WHERE username = ? AND order_id = ? AND kind = ? "
+                "AND state = ? AND json_extract(payload_json, '$.round') = ? ORDER BY id DESC",
+                (username, order.id, QUERY, DONE, _round(conn, order.id)),
+            ).fetchall()
+        jobs = [_job(r) for r in rows]
+        return [_draft(j) for j in jobs if j.payload["step"] == order.failed_stage]
+
+
+def _draft(job: Job) -> dict[str, Any]:
+    fields = FIELDS[job.payload["step"]]
+    rows = [
+        {f: " ".join(r.get(job.payload["columns"].get(f, ""), "").split()) for f in fields}
+        for r in job.result["rows"]
+    ]
+    return {
+        "job_id": job.id,
+        "rows": len(rows),
+        "entries": rows,
+        "text": "\n".join("\t".join(r.values()) for r in rows),
+        "missing": [name for f, name in fields.items() if f not in job.payload["columns"]],
+        "unproven": unproven(check_flow(job.payload["flow"])),
+        "at": job.finished_at,
+    }
 
 
 #: Changes whenever an order enters or leaves a step, whichever way it does.
