@@ -39,7 +39,7 @@ REASONS = {
     "DANGER_BLOCKED": "网页要发出查询以外的请求，已拦下",
     "PAGE_CHANGED": "网页上找不到要点的位置，可能是登录过期，也可能是网页改版",
     "EXPECT_FAILED": "网页内容和预期不同，可能是登录过期，也可能是网页改版",
-    "INCOMPLETE": "表格没有读全",
+    "INCOMPLETE": "表格没有读全，或版本号对不上",
     "TIMEOUT": "网页太久没有反应",
     "HUMAN_NEEDED": "网页要求人来操作，可能是登录过期",
 }
@@ -83,6 +83,7 @@ def perform(
                 payload["url"],
                 name=payload["step"].lower(),
                 inputs=payload["inputs"],
+                versions=[name for name in payload["inputs"] if name.startswith("version")],
                 vault=vault,
                 headless=headless,
             )

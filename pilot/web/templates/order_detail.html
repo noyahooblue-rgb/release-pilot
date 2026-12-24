@@ -120,7 +120,7 @@
                 <button class="btn btn-secondary btn-sm" type="button" data-post="/api/helper/jobs/{{ helper_job.id }}/cancel">取消</button>
               {% else %}
                 {% if draft %}
-                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at[:19] | replace("T", " ") }} UTC），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}{% if draft.unproven %}助手判断不了表格有没有更新完，请逐行对照网页。{% endif %}</div>
+                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at[:19] | replace("T", " ") }} UTC），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}{% if draft.by_title %}<strong>版本号来自标题，请对照网页核对表格内容。</strong>{% endif %}{% if draft.unproven %}助手判断不了表格有没有更新完，请逐行对照网页。{% endif %}</div>
                   <textarea id="rp-draft" hidden>{{ draft.text }}</textarea>
                   <button class="btn btn-sm" type="button" id="rp-use-draft">填入下面的表格</button>
                 {% elif helper_job and helper_job.message %}

@@ -18,12 +18,13 @@ from pilot.helper_client import Helper, perform
 
 pytest.importorskip("web_pilot.demonstrate")
 
-PAGE = """<!doctype html><meta charset="utf-8"><label>版本 <input id="v"></label>
+PAGE = """<!doctype html><meta charset="utf-8"><h1></h1><label>版本 <input id="v"></label>
 <button id="q">查询</button><table id="g"><thead><tr><th>模块</th><th>提交号</th></tr></thead>
 <tbody id="t"></tbody></table><script>
 document.getElementById('q').onclick = async () => {
   const query = new URLSearchParams({version: document.getElementById('v').value, pageNum: 1});
   const rows = await (await fetch('/list?' + query)).json();
+  document.querySelector('h1').textContent = '发版单 ' + query.get('version');
   document.getElementById('t').innerHTML =
     rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('');
 };</script>"""
@@ -56,6 +57,7 @@ def shows_the_way(page: Any) -> None:
     page.get_by_role("button", name="到了，选表格").click()
     page.get_by_text("demo-pay").click()
     page.get_by_role("button", name="只有一页").click()
+    page.get_by_role("heading").click()
     page.get_by_role("button", name="没有，保存").click()
 
 
@@ -99,7 +101,7 @@ def test_recorded_once_and_then_looked_up(tmp_path: Path) -> None:
         found = done(desk.query())
         assert found["state"] == "DONE", found
         page = desk.opener.get(f"/orders/{desk.oid}").text
-        assert f"demo-pay\t\t\t{'2' * 40}" in page
+        assert f"demo-pay\t\t\t{'2' * 40}" in page and "版本号来自标题" in page
     finally:
         server.shutdown()
         server.server_close()

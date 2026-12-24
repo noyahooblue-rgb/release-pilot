@@ -36,7 +36,7 @@ WINSW = (
     "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da",
 )
 #: The web-pilot commit in the helper; it must be on the main branch of that repository.
-WEB_PILOT = "af2f0c5f5202ff367638230b36de39f2c2deaf66"
+WEB_PILOT = "c8902c934ea1a208fff9ef8cdd6bc747c76143fa"
 HELPER_BAT = (
     '@echo off\r\ncd /d "%~dp0"\r\npython\\python.exe -I -X utf8 -m pilot.helper_client\r\npause\r\n'
 )

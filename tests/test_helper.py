@@ -26,6 +26,10 @@ ROWS = [
 WRITE = "POST https://demo.example.com/api/list"
 
 
+TITLE = {"input": "version", "at": "body > h1", "text": "发版单 {input.version}"}
+TABLE = {"id": "t", "intent": "读取表格", "action": "read_table", "shows": TITLE}
+
+
 def flow_text(**changes: Any) -> str:
     flow = {
         "name": "collect_plan",
@@ -34,7 +38,8 @@ def flow_text(**changes: Any) -> str:
         "sites": ["demo.example.com"],
         "inputs": {"version": "随发版单变化"},
         "steps": [
-            {"id": "s1", "intent": "填写 版本", "action": "fill", "value": "{input.version}"}
+            {"id": "s1", "intent": "填写 版本", "action": "fill", "value": "{input.version}"},
+            TABLE,
         ],
     }
     return yaml.safe_dump(flow | changes, allow_unicode=True)
@@ -285,6 +290,7 @@ STEP = {
     "action": "goto",
     "url": "https://demo.example.com/1001",
 }
+USED = STEP | {"url": "https://demo.example.com/{input.version}"}
 
 
 @pytest.mark.parametrize(
@@ -299,6 +305,9 @@ STEP = {
         ({"steps": [STEP | {"url": "https://demo.example.com/{input.batch}"}]}, "版本号"),
         # Named so in the description only, but found by its place.
         ({"steps": [STEP | {"intent": "点击 {input.version}", "target": PLACE}]}, "版本号"),
+        ({"steps": [USED]}, "哪里写着版本号"),
+        ({"steps": [USED, TABLE | {"shows": {"input": "batch", "column": "批次"}}]}, "哪里写着版本号"),
+        ({"steps": [USED, TABLE | {"shows": "x"}]}, "哪里写着版本号"),
         ({"steps": [STEP | {"loaded_by": "x"}]}, "格式"),
         ({"steps": [STEP | {"loaded_by": ["x"]}]}, "格式"),
         ({"steps": [STEP | {"loaded_by": {"answers": ["x"]}}]}, "格式"),
@@ -313,14 +322,15 @@ def test_a_flow_that_cannot_serve_every_order_is_never_kept(
         assert person.get("/helper").status_code == 200
 
 
-def test_a_button_in_the_row_of_the_version_is_enough(desk: Desk) -> None:
-    look = [{"strategy": "role", "role": "button", "name": "查看", "row": "{input.version}"}]
-    steps = [STEP, {"id": "s2", "intent": "点击 查看", "action": "click", "target": look}]
-    recording = desk.record(flow=flow_text(steps=steps))
-    assert desk.state(recording)["state"] == "DONE", desk.state(recording)
-    desk.check(recording)
+@pytest.mark.parametrize("by_title", [True, False])
+def test_a_version_beside_the_table_needs_a_closer_look(desk: Desk, by_title: bool) -> None:
+    shows = TITLE if by_title else {"input": "version", "column": "版本"}
+    steps = [*yaml.safe_load(flow_text())["steps"][:1], TABLE | {"shows": shows}]
+    desk.check(desk.record(flow=flow_text(steps=steps)))
     desk.do({"rows": ROWS})
-    assert "点击 查看（在写着 {input.version} 的那一行）" in desk.boss.get("/helper").text
+    page = desk.boss.get("/helper").text
+    where = "发版单 {input.version}" if by_title else "列的每一格都是 {input.version}"
+    assert where in page and ("版本号只写在表格外面" in page) is by_title
 
 
 def test_an_administrator_agrees_to_the_columns_too(desk: Desk) -> None:
@@ -341,10 +351,9 @@ def test_an_administrator_agrees_to_the_columns_too(desk: Desk) -> None:
 
 
 def test_a_flow_without_proof_says_so(desk: Desk) -> None:
-    proven = {"id": "t", "intent": "读表格", "action": "read_table"}
-    steps = yaml.safe_load(flow_text())["steps"]
+    steps = yaml.safe_load(flow_text())["steps"][:1]
     for answers, warned in (([], True), ([{"url": "https://demo.example.com/api"}], False)):
-        table = proven | {"loaded_by": {"after": "s1", "answers": answers}}
+        table = TABLE | {"loaded_by": {"after": "s1", "answers": answers}}
         desk.check(desk.record(flow=flow_text(steps=[*steps, table])))
         desk.do({"rows": ROWS})
         assert ("判断不了表格有没有更新完" in desk.boss.get("/helper").text) is warned

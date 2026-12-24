@@ -5,6 +5,8 @@
           <tbody>{% for name, column in flow.columns.items() %}<tr><td>{{ name }}</td><td>{{ column or "网页没有，由人补填" }}</td></tr>{% endfor %}</tbody>
         </table>
         <p class="order-meta">只会访问：{{ flow.sites | join("、") }}</p>
+        <p class="order-meta">每次读表格前核对版本号：{{ flow.checks | join("；") }}</p>
+        {% if flow.by_title %}<div class="alert alert-warn">版本号只写在表格外面，表格里没有。每次都要对照网页核对表格内容。</div>{% endif %}
         {% if flow.unproven %}<div class="alert alert-warn">录制时没看到网页是用哪个请求取回表格的，助手判断不了表格有没有更新完。每次都要逐行对照网页。</div>{% endif %}
         <details><summary>流程文件原文</summary><pre style="white-space:pre-wrap">{{ flow.text }}</pre></details>
 {% endmacro %}

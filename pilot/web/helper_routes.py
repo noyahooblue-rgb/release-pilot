@@ -21,6 +21,8 @@ from pilot.core.helper import (
     SIGN_IN,
     HelperDesk,
     Job,
+    by_title,
+    checks,
     seal,
     unproven,
 )
@@ -64,25 +66,19 @@ def _public(job: Job | None) -> dict[str, Any] | None:
     return {"id": job.id, "kind": job.kind, "state": job.state, "message": job.message}
 
 
-def _row(step: dict[str, Any]) -> str:
-    """Which row a step looks in, when its element is called the same in every row."""
-    target = step.get("target")
-    found = [c for c in target if isinstance(c, dict)] if isinstance(target, list) else []
-    rows = dict.fromkeys(str(c["row"]) for c in found if c.get("row"))
-    return f"（在写着 {'、'.join(rows)} 的那一行）" if rows else ""
-
-
 def _summary(step: str, text: str, columns: dict[str, str]) -> dict[str, Any]:
     """A flow as an administrator reads it before adopting it."""
     flow = yaml.safe_load(text)
     return {
         "sites": flow.get("sites", []),
         "steps": [
-            "：".join(str(s[k]) for k in ("intent", "url", "value") if s.get(k)) + _row(s)
+            "：".join(str(s[k]) for k in ("intent", "url", "value") if s.get(k))
             for s in flow["steps"]
         ],
         "columns": {name: columns.get(field, "") for field, name in FIELDS[step].items()},
+        "checks": checks(flow),
         "unproven": unproven(flow),
+        "by_title": by_title(flow),
         "seal": seal(text, columns),
         "text": text,
     }

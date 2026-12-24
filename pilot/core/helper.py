@@ -108,7 +108,36 @@ def check_flow(text: str) -> dict[str, Any]:
         raise ValueError(
             "这次录制没有用到发版单的版本号，换一张单查到的还是同一份清单。请从搜索版本号开始重新录"
         )
+    tables = [s for s in steps if s["action"] == "read_table"]
+    if not tables or not all(_names_version(s.get("shows")) for s in tables):
+        raise ValueError(
+            "这次录制没有指出网页上哪里写着版本号，助手没法核对读到的是不是这张单。请重新录"
+        )
     return flow
+
+
+def _names_version(shows: Any) -> bool:
+    return (
+        isinstance(shows, dict)
+        and str(shows.get("input", "")).startswith("version")
+        and bool(shows.get("column") or (shows.get("at") and shows.get("text")))
+    )
+
+
+def checks(flow: dict[str, Any]) -> list[str]:
+    """What has to be on the page before a table is read, in words."""
+    found = [s["shows"] for s in flow["steps"] if s.get("shows")]
+    return [
+        f"表格“{s['column']}”列的每一格都是 {{input.{s['input']}}}"
+        if s.get("column")
+        else f"表格外写着“{s['text']}”"
+        for s in found
+    ]
+
+
+def by_title(flow: dict[str, Any]) -> bool:
+    """The page names the version beside the table only, not in every row."""
+    return any(not s["shows"].get("column") for s in flow["steps"] if s.get("shows"))
 
 
 def _proof_ok(proof: Any) -> bool:
@@ -122,7 +151,7 @@ def _proof_ok(proof: Any) -> bool:
 def _named(target: Any) -> list[Any]:
     """The names by which a step finds its element."""
     found = [c for c in target if isinstance(c, dict)] if isinstance(target, list) else []
-    return [c.get(k) for c in found if c.get("strategy") != "css" for k in ("name", "value", "row")]
+    return [c.get(k) for c in found if c.get("strategy") != "css" for k in ("name", "value")]
 
 
 def unproven(flow: dict[str, Any]) -> bool:
@@ -525,6 +554,7 @@ class HelperDesk:
 
 def _draft(job: Job) -> dict[str, Any]:
     fields = FIELDS[job.payload["step"]]
+    flow = check_flow(job.payload["flow"])
     rows = [
         {f: " ".join(r.get(job.payload["columns"].get(f, ""), "").split()) for f in fields}
         for r in job.result["rows"]
@@ -535,7 +565,8 @@ def _draft(job: Job) -> dict[str, Any]:
         "entries": rows,
         "text": "\n".join("\t".join(r.values()) for r in rows),
         "missing": [name for f, name in fields.items() if f not in job.payload["columns"]],
-        "unproven": unproven(check_flow(job.payload["flow"])),
+        "unproven": unproven(flow),
+        "by_title": by_title(flow),
         "at": job.finished_at,
     }
 
