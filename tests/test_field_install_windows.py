@@ -5,6 +5,7 @@ Runs only on a throw-away GitHub Windows machine, because it registers a service
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -36,7 +37,9 @@ def talk(command: list[str], answers: list[tuple[str, str]], cwd: Path) -> tuple
         command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
     assert process.stdin is not None and process.stdout is not None
-    watchdog = threading.Timer(300, process.kill)
+    # The whole tree: a child that waits for an answer keeps the output open.
+    kill = ["taskkill", "/PID", str(process.pid), "/T", "/F"]
+    watchdog = threading.Timer(180, lambda: subprocess.run(kill, check=False, capture_output=True))
     watchdog.start()
     said, seen, waiting = b"", 0, list(answers)
     try:
@@ -46,6 +49,9 @@ def talk(command: list[str], answers: list[tuple[str, str]], cwd: Path) -> tuple
                 seen = at + 1
                 process.stdin.write(waiting.pop(0)[1].encode() + b"\r\n")
                 process.stdin.flush()
+            if not waiting and not process.stdin.closed:
+                with contextlib.suppress(OSError):
+                    process.stdin.close()  # "pause" at the end of a .bat goes on, a question fails
         return process.wait(), said.decode(errors="replace")
     finally:
         watchdog.cancel()

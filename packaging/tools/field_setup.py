@@ -230,6 +230,8 @@ def start(root: Path, port: int) -> None:
 
 def backup(root: Path) -> Path:
     target = root / "backups" / time.strftime("%Y%m%d-%H%M%S")
+    while target.exists():  # two within one second
+        target = target.with_name(f"{target.name}-1")
     target.mkdir(parents=True)
     db = root / "data" / "pilot.db"
     if db.is_file():
@@ -247,7 +249,7 @@ def backup(root: Path) -> Path:
 
 def set_user(root: Path, username: str, role: str) -> None:
     print(f"\n给 {username} 设置密码（输入时不显示）：")
-    command = [sys.executable, "-I", "-m", "pilot", "set-user", "--data-dir", str(root / "data")]
+    command = [sys.executable, "-I", "-X", "utf8", "-m", "pilot", "set-user", "--data-dir", str(root / "data")]
     for _ in range(3):
         if run(*command, "--username", username, "--role", role) == 0:
             return
