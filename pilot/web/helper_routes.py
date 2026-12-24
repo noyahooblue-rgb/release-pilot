@@ -23,6 +23,7 @@ from pilot.core.helper import (
     Job,
     by_title,
     checks,
+    posts,
     seal,
     unproven,
 )
@@ -77,6 +78,7 @@ def _summary(step: str, text: str, columns: dict[str, str]) -> dict[str, Any]:
         ],
         "columns": {name: columns.get(field, "") for field, name in FIELDS[step].items()},
         "checks": checks(flow),
+        "posts": posts(flow),
         "unproven": unproven(flow),
         "by_title": by_title(flow),
         "seal": seal(text, columns),

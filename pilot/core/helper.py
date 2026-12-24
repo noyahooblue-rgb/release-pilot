@@ -104,6 +104,8 @@ def check_flow(text: str) -> dict[str, Any]:
         "shows" in s and s["action"] != "read_table" for s in steps
     ):
         raise ValueError("流程文件格式不对")
+    if not isinstance(posts := flow.get("query_posts", []), list) or not all(map(_post_ok, posts)):
+        raise ValueError("流程文件格式不对")
     # Only what leads the way counts, not the description or the proof that the data arrived.
     done = [[s.get("url"), s.get("value"), *_named(s.get("target"))] for s in steps]
     if "{input.version" not in json.dumps(done):
@@ -149,6 +151,63 @@ def _proof_ok(proof: Any) -> bool:
         and isinstance(answers := proof.get("answers"), list)
         and all(isinstance(a, dict) for a in answers)
     )
+
+
+#: What a value that may differ is called; web-pilot writes the marks and compares all the rest.
+_MARKS = {
+    "{page}": "页码",
+    "{time}": "时间",
+    "{number}": "每次不同的数字",
+    "{uuid}": "每次不同的编号",
+    "{any}": "不核对，录制时像密钥或编号",
+}
+
+
+def _post_ok(post: Any) -> bool:
+    """Only what ``posts`` can show; an administrator must not agree to anything unseen."""
+
+    def pairs(given: Any) -> bool:
+        return isinstance(given, list) and all(
+            isinstance(p, list) and len(p) == 2 and all(isinstance(t, str) for t in p)
+            for p in given
+        )
+
+    return (
+        isinstance(post, dict)
+        and post.keys() <= {"url", "content_type", "query", "headers", "form", "json"}
+        and all(isinstance(post.get(k), str) for k in ("url", "content_type"))
+        and all(pairs(post.get(k, [])) for k in ("query", "headers", "form"))
+    )
+
+
+def posts(flow: dict[str, Any]) -> list[dict[str, Any]]:
+    """The POST requests that the helper lets out, whole, for an administrator to judge."""
+
+    def text(value: Any) -> str:
+        if isinstance(value, str):
+            mark = _MARKS.get(value.replace(":int}", "}"))
+            return f"（{mark}）" if mark else value or "（空）"
+        return json.dumps(value, ensure_ascii=False)
+
+    def fields(name: str, value: Any) -> list[str]:
+        if isinstance(value, dict) and value:
+            return [line for k, v in value.items() for line in fields(f"{name}.{k}".strip("."), v)]
+        if isinstance(value, list) and value:
+            return [line for v in value for line in fields(name, v)]
+        return [f"内容 {name} = {text(value)}"]
+
+    return [
+        {
+            "url": post["url"],
+            "lines": [
+                *(f"网址参数 {k} = {text(v)}" for k, v in post.get("query", [])),
+                *(f"请求头 {k} = {text(v)}" for k, v in post.get("headers", [])),
+                *(f"内容 {k} = {text(v)}" for k, v in post.get("form", [])),
+                *(fields("", post["json"]) if "json" in post else []),
+            ],
+        }
+        for post in flow.get("query_posts", [])
+    ]
 
 
 def _named(target: Any) -> list[Any]:

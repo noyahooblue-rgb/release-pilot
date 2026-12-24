@@ -5,6 +5,10 @@
           <tbody>{% for name, column in flow.columns.items() %}<tr><td>{{ name }}</td><td>{{ column or "网页没有，由人补填" }}</td></tr>{% endfor %}</tbody>
         </table>
         <p class="order-meta">只会访问：{{ flow.sites | join("、") }}</p>
+        {% if flow.posts %}
+        <div class="alert alert-warn">这个网站用 POST 请求查询。助手会发出下面这些请求，除了括号里会变的和版本号，一个字不同就拦下。请确认每一条都只是查询，不会改动任何东西；分不清就不要启用。</div>
+        <ul>{% for p in flow.posts %}<li>POST {{ p.url }}{% for line in p.lines %}<br>{{ line }}{% endfor %}</li>{% endfor %}</ul>
+        {% endif %}
         <p class="order-meta">每次读表格前核对版本号：{{ flow.checks | join("；") }}</p>
         {% if flow.by_title %}<div class="alert alert-warn">版本号只写在表格外面，表格里没有。每次都要对照网页核对表格内容。</div>{% endif %}
         {% if flow.unproven %}<div class="alert alert-warn">录制时没看到网页是用哪个请求取回表格的，助手判断不了表格有没有更新完。每次都要逐行对照网页。</div>{% endif %}
