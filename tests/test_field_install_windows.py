@@ -136,7 +136,7 @@ def token_can_be_read(note: str) -> bool:
     """The service hides a stored token in its records only when it could decrypt it at start."""
     with admin() as client:
         body: dict[str, Any] = {"two_person_required": True, "reason": f"{note} {SECRET}"}
-        assert client.put("/api/settings/approval", json=body).status_code == 200
+        assert client.post("/api/settings/approval", json=body).status_code == 200
         records = client.get("/api/audit").text
     assert note in records
     return SECRET not in records
