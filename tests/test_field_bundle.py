@@ -152,30 +152,91 @@ def test_a_failed_backup_leaves_the_old_version_running(
         setup.upgrade(root)
 
 
+class Editing:
+    """An installation whose pilot.yaml is changed to each of ``texts`` in turn, then Ctrl+C."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, texts: list[str]) -> None:
+        self.root = tmp_path / "site"
+        setup.copy_version(make_bundle(tmp_path, "v1"), self.root, "v1")
+        setup.use_version(self.root, "v1", name="Demo", lan=False)
+        (self.root / "site").mkdir()
+        for name in ("pilot.yaml", "package-template.yaml"):
+            (self.root / "site" / name).write_text("8088", encoding="utf-8")
+        self.config = self.root / "site" / "pilot.yaml"
+        self.machine = FakeMachine(monkeypatch, self.root)
+        self.texts = texts
+        self.commands: list[tuple[object, ...]] = []
+        monkeypatch.setattr(setup, "run", lambda *command: self.commands.append(command) or 0)
+        monkeypatch.setattr(setup, "check_port", self.check_port)
+        monkeypatch.setattr(setup, "port_open", lambda port: port in (8088, 9000))
+        monkeypatch.setattr("builtins.input", self.input)
+
+    def input(self, prompt: str) -> str:
+        if "pilot.yaml" in prompt:
+            if not self.texts:
+                raise KeyboardInterrupt
+            self.config.write_text(self.texts.pop(0), encoding="utf-8")
+        return ""
+
+    def check_port(self, _root: Path) -> int:
+        text = self.config.read_text(encoding="utf-8")
+        if not text.isdigit():
+            raise setup.SetupError("写得不对")
+        return int(text)
+
+    def stopped(self) -> bool:
+        return any("stopwait" in command for command in self.commands)
+
+
 def test_a_configuration_that_will_not_start_is_taken_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / "site"
-    setup.copy_version(make_bundle(tmp_path, "v1"), root, "v1")
-    setup.use_version(root, "v1", name="Demo", lan=False)
-    (root / "site").mkdir()
-    for name in ("pilot.yaml", "package-template.yaml"):
-        (root / "site" / name).write_text("old", encoding="utf-8")
-    FakeMachine(monkeypatch, root)
-    config = root / "site" / "pilot.yaml"
+    site = Editing(tmp_path, monkeypatch, ["8099"])
 
-    def start(_root: Path, _port: int) -> None:
-        if config.read_text(encoding="utf-8") != "old":
+    def start(_root: Path, port: int) -> None:
+        if port != 8088:
             raise setup.SetupError("打不开")
 
     monkeypatch.setattr(setup, "start", start)
-    monkeypatch.setattr(
-        "builtins.input", lambda _prompt: config.write_text("new", encoding="utf-8")
-    )
     with pytest.raises(setup.SetupError, match="已换回改之前的配置"):
-        setup.configure(root)
-    assert config.read_text(encoding="utf-8") == "old"
-    assert (root / "site" / "pilot.yaml.failed").read_text(encoding="utf-8") == "new"
+        setup.configure(site.root)
+    assert site.config.read_text(encoding="utf-8") == "8088"
+    assert (site.root / "site" / "pilot.yaml.failed").read_text(encoding="utf-8") == "8099"
+
+
+def test_a_wrong_configuration_never_touches_the_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Editing(tmp_path, monkeypatch, ["oops", "9000"])  # a typing error, then a port in use
+    with pytest.raises(setup.SetupError, match="已取消"):
+        setup.configure(site.root)
+    assert not site.stopped() and site.config.read_text(encoding="utf-8") == "8088"
+    site.texts = ["oops", "8088"]
+    setup.configure(site.root)
+    assert site.stopped() and site.machine.started == ["v1"]
+
+
+def test_an_interrupted_upgrade_goes_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "site"
+    setup.copy_version(make_bundle(tmp_path, "v1"), root, "v1")
+    setup.use_version(root, "v1", name="Demo", lan=False)
+    machine = FakeMachine(monkeypatch, root)
+
+    def interrupted(_root: Path) -> Path:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(setup, "backup", interrupted)
+    monkeypatch.setattr(setup, "HERE", make_bundle(tmp_path, "v2"))
+    with pytest.raises(setup.SetupError, match="已换回 v1"):
+        setup.upgrade(root)
+    assert machine.started == ["v1"]
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(setup, "use_version", full)
+    with pytest.raises(setup.SetupError, match="现在是停着的"):
+        setup.upgrade(root)
 
 
 def test_downloads_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:

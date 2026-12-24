@@ -26,6 +26,7 @@ import sys
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]  # versions/<version>, or the unpacked bundle
@@ -332,13 +333,15 @@ def _install(root: Path, version: str, *, name: str, port: int, lan: bool) -> No
     print(f"下一步：运行 {root} 里的“改配置.bat”，填上中转站的项目目录名。")
 
 
-def start_again(root: Path, port: int, why: object) -> None:
-    """Bring the former state back up; say plainly when even that does not work."""
+def go_back(root: Path, port: int, restore: Callable[[], None]) -> None:
+    """Restore the former state and start it; say plainly when even that does not work."""
     try:
+        run(root / f"{SERVICE}.exe", "stopwait")
+        restore()
         start(root, port)
-    except SetupError as exc:
+    except Exception as exc:
         raise SetupError(
-            f"{why}\n换回之后也没有启动成功，发版平台现在是停着的：{exc}\n"
+            f"换回之后也没有启动成功，发版平台现在是停着的：{exc}\n"
             "急着发版就先照导出的手工步骤做，并把 logs 目录里的日志发给 Claude"
         ) from exc
 
@@ -355,12 +358,10 @@ def switch(root: Path, version: str) -> None:
         print(f"已备份到 {backup(root)}")
         use_version(root, version, name=name, lan=lan)
         start(root, port)
-    except Exception as exc:
-        print("没有换成，正在换回原来的版本……")
-        run(root / f"{SERVICE}.exe", "stopwait")
-        use_version(root, old, name=name, lan=lan)
-        start_again(root, port, exc)
-        raise SetupError(f"{exc}\n已换回 {old}，发版平台仍可使用") from exc
+    except BaseException as exc:  # also when the window is told to stop with Ctrl+C
+        print(f"没有换成：{str(exc) or '已取消'}\n正在换回原来的版本……")
+        go_back(root, port, lambda: use_version(root, old, name=name, lan=lan))
+        raise SetupError(f"{str(exc) or '已取消'}\n已换回 {old}，发版平台仍可使用") from exc
     write(root / "previous.txt", old)
     print(f"已从 {old} 换到 {version}，页面能打开。")
 
@@ -385,43 +386,56 @@ def rollback(root: Path) -> None:
 
 
 def configure(root: Path) -> None:
+    """Edit, check, restart. The files on disk are always those the service runs with."""
     require_admin()
     name, _ = installed(root)
+    if not own_service(root, name):
+        raise SetupError(f"服务 {name} 没有注册")
     files = [root / "site" / filename for filename in ("pilot.yaml", "package-template.yaml")]
     before = {path: path.read_bytes() for path in files}
-    old_port = check_port(root) if healthy_config(root) else None
-    for path in files:
-        run("notepad.exe", path)
-        # Some versions of Notepad return at once, so closing the window is not a reliable sign.
-        input(f"在记事本里改 {path.name}，保存后回到这里按回车……")
-    port = check_port(root)
-    if not own_service(root, name):
-        raise SetupError(f"配置没有问题，但服务 {name} 没有注册")
-    if port != old_port and port_open(port):
-        raise SetupError(f"端口 {port} 已被别的程序占用，请换一个再运行一次。现在的服务没有动")
-    run(root / f"{SERVICE}.exe", "stopwait")
     try:
-        start(root, port)
+        old_port = check_port(root)
     except SetupError as exc:
-        if old_port is None:
-            raise
+        print(f"现在的配置就有问题：{exc}")
+        old_port = 0
+
+    def restore() -> None:
         for path, content in before.items():
             path.with_name(path.name + ".failed").write_bytes(path.read_bytes())
             path.write_bytes(content)
+
+    stopped = False
+    try:
+        port = edit(root, files, old_port)
+        stopped = True
         run(root / f"{SERVICE}.exe", "stopwait")
-        start_again(root, old_port, exc)
+        start(root, port)
+    except BaseException as exc:
+        if stopped and old_port:
+            go_back(root, old_port, restore)
+        else:
+            restore()
         raise SetupError(
-            f"{exc}\n已换回改之前的配置，你改的内容存在 site 目录的 .failed 文件里"
+            f"{str(exc) or '已取消'}\n已换回改之前的配置，你改的内容存在 site 目录的 .failed 文件里"
         ) from exc
     print(f"配置已生效：http://127.0.0.1:{port}")
 
 
-def healthy_config(root: Path) -> bool:
-    try:
-        check_port(root)
-    except SetupError:
-        return False
-    return True
+def edit(root: Path, files: list[Path], old_port: int) -> int:
+    """Let the person edit until the files are right; return the port."""
+    while True:
+        for path in files:
+            run("notepad.exe", path)
+            # Some versions of Notepad return at once, so closing the window is not a reliable sign.
+            input(f"在记事本里改 {path.name}，保存后回到这里按回车……")
+        try:
+            port = check_port(root)
+            if port == old_port or not port_open(port):
+                return port
+            print(f"端口 {port} 已被别的程序占用，请换一个。")
+        except SetupError as exc:
+            print(exc)
+        input("现在的服务没有动。按回车重新打开文件修改，按 Ctrl+C 放弃……")
 
 
 def password(root: Path) -> None:

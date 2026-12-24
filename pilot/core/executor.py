@@ -115,18 +115,16 @@ class StepExecutor:
         try:
             while True:
                 left = self._drive_once(order_id, actor)
-                with self._lock:
-                    if order_id not in self._again or self._closed:
-                        self._queued.discard(order_id)
-                        self._again.pop(order_id, None)
-                        return
-                    actor = self._again.pop(order_id)
-                if left is None or self._store.get_order(order_id) == left:
-                    # Nobody moved it since: a double click must not run a step twice.
+                while True:
                     with self._lock:
-                        if order_id not in self._again:
+                        if order_id not in self._again or self._closed:
                             self._queued.discard(order_id)
+                            self._again.pop(order_id, None)
                             return
+                        actor = self._again.pop(order_id)
+                    # A double click must not run a step twice: go on only if somebody moved the order.
+                    if left is not None and self._store.get_order(order_id) != left:
+                        break
         except BaseException:
             with self._lock:
                 self._queued.discard(order_id)
