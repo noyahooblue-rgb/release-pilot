@@ -126,12 +126,13 @@ def current(root: Path) -> Path:
     return root / "versions" / (root / "current.txt").read_text()
 
 
-def admin() -> httpx.Client:
-    client = httpx.Client(base_url=URL, trust_env=False, timeout=20)
-    answer = client.post("/api/login", json={"username": "admin", "password": PASSWORD})
-    assert answer.status_code == 200, answer.text
-    client.headers["X-CSRF-Token"] = answer.json()["csrf_token"]
-    return client
+@contextlib.contextmanager
+def admin() -> Iterator[httpx.Client]:
+    with httpx.Client(base_url=URL, trust_env=False, timeout=20) as client:
+        answer = client.post("/api/login", json={"username": "admin", "password": PASSWORD})
+        assert answer.status_code == 200, answer.text
+        client.headers["X-CSRF-Token"] = answer.json()["csrf_token"]
+        yield client
 
 
 def runs_as_its_own_account() -> bool:
