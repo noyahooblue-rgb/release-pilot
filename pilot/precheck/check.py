@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
-from pilot.precheck.inputs import CONFIG_KIND, SQL_KIND, Layout, PrecheckError, Ticket
+from pilot.precheck.inputs import CONFIG_KIND, SQL_KIND, Layout, PrecheckError, Summary, Ticket
 from pilot.precheck.repo import Clone, Commit
 
 
@@ -51,6 +51,8 @@ class Result:
     extra: list[Finding] = field(default_factory=list)
     #: The program could not judge these.
     unknown: list[Finding] = field(default_factory=list)
+    #: Tickets of commits that go in, but that this kind of summary does not list: a person has to look.
+    unconfirmed: list[Finding] = field(default_factory=list)
 
     @property
     def open_questions(self) -> list[Question]:
@@ -137,7 +139,7 @@ class _Modules:
 def run_check(
     clone: Clone,
     layout: Layout,
-    tickets: dict[str, Ticket],
+    summary: Summary,
     *,
     base: str,
     branch: str,
@@ -147,7 +149,11 @@ def run_check(
     files = clone.files(tip)
     modules = _Modules(layout, clone, tip, files)
     commits = clone.commits(base_sha, tip)
-    registered = {m for t in tickets.values() for m in t.modules}
+    tickets = summary.tickets
+    registered = summary.modules
+    a_ticket = re.compile(rf"(?:{layout.ticket})(?![A-Za-z0-9])")
+    unconfirmed: dict[str, list[Commit]] = {}
+    ticket_modules: dict[str, set[str]] = {}
     building = {d for d in layout.deployed if d in registered}
     result = Result(base, branch, tip, clone.date(tip), len(commits), len(tickets), sorted(building))
 
@@ -180,6 +186,8 @@ def run_check(
         number = ticket_at_start(commit.message, tickets)
         if number:
             by_ticket.setdefault(number, []).append(commit)
+        # The form does not list the tickets about code, so their numbers cannot be looked up.
+        other = None if number or summary.by_ticket else a_ticket.match(commit.message)
         for path in commit.files:
             if _matches(path, layout.ignore):
                 continue
@@ -202,18 +210,30 @@ def run_check(
             add(changed, module, commit)
             if not carriers & building:
                 add(not_built, module, commit)
+            elif other:
+                add(unconfirmed, other.group(), commit)
+                ticket_modules.setdefault(other.group(), set()).add(module)
             elif not number:
                 add(extra, (module, _why_no_ticket(commit, tickets)), commit)
-            elif not tickets[number].modules & (carriers | {module}):
+            elif summary.by_ticket and not tickets[number].modules & (carriers | {module}):
                 add(wrong_module, (module, number), commit)
 
     def lines(found: list[Commit]) -> tuple[str, ...]:
         return tuple(_line(c) for c in found)
 
-    files_named = any(t.files for t in tickets.values())
+    result.unconfirmed = [
+        Finding(number, "、".join(sorted(ticket_modules[number])), lines(found))
+        for number, found in sorted(unconfirmed.items())
+    ]
+    files_named = bool(summary.files)
     if not files_named and any(t.is_kind(SQL_KIND) or t.is_kind(CONFIG_KIND) for t in tickets.values()):
         result.unknown.append(
-            Finding("没有按文件核对", "汇总单里没有认出写文件的那一列，或者整列是空的。列名要带“文件”或“路径”")
+            Finding(
+                "没有按文件核对",
+                "汇总单里没有认出写文件的那一列，或者整列是空的。列名要带“文件”或“路径”"
+                if summary.by_ticket
+                else "汇总单的“程序清单”是空的",
+            )
         )
     for (number, path), found in sorted(untyped.items()):
         result.unknown.append(
@@ -245,11 +265,21 @@ def run_check(
                     Finding(f"{kind}备单 {number} 的提交里没有{kind}的文件", "请核对是不是用错了备单号")
                 )
         if files_named:
-            extra_files = sorted(f for f in mine & files if not any(_same_file(f, p) for p in ticket.files))
+            listed = ticket.files if summary.by_ticket else summary.files
+            extra_files = sorted(f for f in mine & files if not any(_same_file(f, p) for p in listed))
             if extra_files:
                 result.unknown.append(
                     Finding(f"备单 {number} 提交了没有登记的文件", "、".join(extra_files))
                 )
+    if not summary.by_ticket:
+        touched = {f for c in commits for f in c.files}
+        for path in sorted(summary.files):
+            if not any(_same_file(f, path) for f in touched):
+                result.missing.append(
+                    Finding("程序清单里的文件没有找到改动", f"{path}：可能还没有合并到这个分支，或者路径写错了")
+                )
+            elif not any(_same_file(f, path) for f in files):
+                result.missing.append(Finding("程序清单里的文件已经被删掉", path))
     for path, found in sorted(loose_files.items()):
         kind = "SQL" if _matches(path, layout.sql) else "配置文件"
         why = _why_not_taken(found[0], tickets, SQL_KIND if kind == "SQL" else CONFIG_KIND)

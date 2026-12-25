@@ -56,6 +56,8 @@
       </section>
     {% endif %}
 
+    {% if outdated %}<section class="card"><div class="alert alert-danger">{{ outdated }}</div></section>{% endif %}
+
     {% if order.stage.value == "NEEDS_ACTION" %}
       <section class="card" id="rp-needs-action-card">
         {% set planned = order.reason_code in ["MANUAL_STEP", "HUMAN_TASK"] %}
@@ -113,12 +115,26 @@
 {{ item.note }}{% endif %}{% endfor %}</p>
         <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}">
           {% if step == "COLLECT_PLAN" and by_summary %}
-            <label>汇总单，连表头一起粘贴，要有这几列：备单号、类型、模块；有 SQL 或配置文件时再带上“文件”
-              <textarea class="input" data-field="summary" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开，几个模块用顿号隔开">{{ summary_text }}</textarea>
+            {% if functional %}
+            <label class="check"><input type="checkbox" data-field="same_build" checked> 和功能版本 {{ functional.version_name }} 是同一次构建，汇总单照用它的，下面不用填</label>
+            {% if later %}
+            <label>它之后这个批次又开了 {{ later | join("、") }}，没有填这个正式版本号。确实不算，写明原因（放行人会看到）
+              <input class="input" type="text" data-field="later_reason" maxlength="500" autocomplete="off">
             </label>
-            <label>本次的任务，每行一个，开头写任务号，和文档的文件名或目录名一致
-              <textarea class="input" data-field="release_tasks" rows="4" required spellcheck="false">{{ order.plan.get("release_tasks", []) | join("\n") }}</textarea>
+            {% endif %}
+            {% endif %}
+            <label>汇总单：把备单平台上的内容贴到对应的名称后面，名称不要删，没有的留空；程序清单每行一个文件
+              <textarea class="input" data-field="summary" rows="10" spellcheck="false">{{ summary_text }}</textarea>
             </label>
+            {% if not is_formal %}
+            <label>这次构建同时出正式版本时，填不带子版本字母的正式版本号；不出就留空
+              <input class="input" type="text" data-field="formal_version" maxlength="128" autocomplete="off" value="{{ order.plan.get("formal_version", "") }}">
+            </label>
+            <p class="order-meta">填了正式版本号，平台会把本批次以前各单出过的备单号、模块和任务都补进来，并列出补了哪些。</p>
+            <label>批次里已经撤掉、不要补进来的备单号、模块或任务编号（没有就留空）
+              <input class="input" type="text" data-field="left_out" maxlength="500" autocomplete="off" value="{{ order.plan.get("batch_added", {}).get("left_out", []) | join(",") }}">
+            </label>
+            {% endif %}
           {% elif step == "COLLECT_PLAN" %}
             {% if helper_ready %}
             <div{% if helper_job and helper_job.open %} data-job="{{ helper_job.id }}"{% endif %}>
@@ -161,12 +177,19 @@
             </label>
             <label class="check"><input type="checkbox" data-field="confirmed"> 清单里每个模块都已核对</label>
           {% elif step == "BUILD" and sub_versions and shape %}
-            {% for name, value in build_parameters %}
-            <label>{{ name }}<input class="input" type="text" readonly value="{{ value }}"></label>
+            {% if order.plan.get("same_build_as") %}<div class="alert alert-ok">和 {{ order.plan.same_build_as }} 是同一次构建，不用再跑流水线。构建编号填那张单里的，产物上传正式版本的。</div>{% endif %}
+            {% if is_formal and build_parameters %}<div class="alert alert-warn">正式版本通常和最后一个功能版本同一次构建。请先在功能版本的单子里填上这个正式版本号；单独构建时，留空的几格平台不知道该填什么。</div>{% endif %}
+            {% for pipeline, fields in build_parameters %}
+            <fieldset>
+              <legend>填到{{ pipeline }}</legend>
+              {% for name, value in fields %}
+              <label>{{ name }}<input class="input" type="text" readonly value="{{ value }}"{% if not value %} placeholder="留空"{% endif %}></label>
+              {% endfor %}
+            </fieldset>
             {% endfor %}
             {% for p in shape.pipelines %}
             <fieldset data-pipeline="{{ p.id }}">
-              <legend>{{ p.name }}{{ "（只在有" ~ p.kind ~ "备单时填）" if p.kind else "" if p.required else "（这次没有就都不填）" }}</legend>
+              <legend>上传产物：{{ p.name }}{{ "（只在有" ~ p.kind ~ "备单时填）" if p.kind else "" if p.required else "（这次没有就都不填）" }}</legend>
               {% if p.built %}<label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"></label>{% endif %}
               {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
               <label>{{ x ~ " 版产物 zip" if x else "产物 zip，里面包含全部子版本" }}<input class="input" type="file" accept=".zip" data-letter="{{ x }}"></label>
@@ -314,7 +337,18 @@
     <section class="card">
       <h3>发版模块清单</h3>
       {% set entries = order.plan.get("entries", []) if order.plan else [] %}
-      {% if order.plan.get("tickets") %}
+      {% if order.plan.get("tickets") or order.plan.get("form") %}
+        <p class="order-meta">模块：{{ entries | map(attribute="module") | join("、") }}</p>
+        {% if order.plan.get("form") and order.plan.form.files %}<p class="order-meta">程序清单：{{ order.plan.form.files | join("、") }}</p>{% endif %}
+        {% if order.plan.get("later_ignored") %}<div class="alert alert-warn">没有用后来的 {{ order.plan.later_ignored.versions | join("、") }}，原因：{{ order.plan.later_ignored.reason }}</div>{% endif %}
+        {% if order.plan.get("formal_version") %}
+        {% set added = order.plan.batch_added %}
+        <div class="alert alert-warn">同时出正式版本 {{ order.plan.formal_version }}，按整个批次出全。
+          {% if not added.orders %}平台里没有这个批次以前的单，请自己核对汇总单是不是整个批次的。
+          {% elif added.tickets or added.modules or added.tasks %}对照以前的 {{ added.orders | length }} 张单，补进来：{{ (added.tickets + added.modules + added.tasks) | join("、") }}。
+          {% else %}对照以前的 {{ added.orders | length }} 张单，没有要补的。{% endif %}
+          {% if added.left_out %}按填写的没有补：{{ added.left_out | join("、") }}。{% endif %}</div>
+        {% endif %}
         <p class="order-meta">任务：{{ order.plan.get("release_tasks", []) | join("；") }}</p>
         <div class="table-wrap">
           <table class="data-table">

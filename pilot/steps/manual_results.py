@@ -19,6 +19,12 @@ from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayClient,
 from pilot.core.credential_provider import CredentialUnavailableError
 from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, Stage
 from pilot.steps.collect_plan import merge_and_check_entries
+from pilot.steps.formal_version import (
+    check_formal_name,
+    refuse_outdated,
+    take_over,
+    with_whole_batch,
+)
 from pilot.steps.package_release import (
     PackageTemplate,
     PathTraversalError,
@@ -295,8 +301,17 @@ class ManualResults:
     ) -> Order:
         template = self._template()
         if template.documents is not None:
-            kinds = {p.kind for p in template.shape.pipelines if p.kind} if template.shape else set()
-            plan = summary_result(str(data.get("summary", "")), str(data.get("release_tasks", "")), kinds)
+            if data.get("same_build") is True:
+                plan = take_over(self._store, order, str(data.get("later_reason", "")))
+            else:
+                kinds = {p.kind for p in template.shape.pipelines if p.kind} if template.shape else set()
+                plan = summary_result(str(data.get("summary", "")), kinds)
+                formal = check_formal_name(order, str(data.get("formal_version", "")), template)
+                plan |= {"formal_version": formal, "batch_added": {}, "same_build_as": ""}
+                plan |= {"taken_list": "", "later_ignored": {}}
+                if formal:
+                    plan = with_whole_batch(self._store, order, plan, str(data.get("left_out", "")))
+            plan["formal"] = template.is_formal(order.version_name)
             return self._store.complete_by_hand(
                 order,
                 Stage.COLLECT_PLAN,
@@ -318,7 +333,7 @@ class ManualResults:
         """One archive with the task documents and the manuals of the whole release."""
         template = self._template()
         assert template.documents is not None
-        if not order.plan.get("tickets"):
+        if order.plan.get("form") is None and not order.plan.get("tickets"):
             raise ValueError("这张单是按旧的模块清单开的，请退回“汇总模块清单”，粘贴汇总单后再继续")
         source, uploader = self.inbox(order.id).existing(str(data.get("file", "")).strip(), order.plan)
         self._artifacts.mkdir(parents=True, exist_ok=True)
@@ -492,6 +507,7 @@ class ManualResults:
                 if not zipfile.is_zipfile(source):
                     raise ValueError(f"{label}的产物必须是完整的 zip 文件")
                 wanted.append((p.id, letter, source, files[letter], uploader))
+        refuse_outdated(self._store, order, ids)
         if not ids:
             raise ValueError("还没有填任何一条流水线的构建编号和产物")
         if len({name for *_, name, _ in wanted}) != len(wanted):
@@ -515,6 +531,7 @@ class ManualResults:
                         "artifact_by": uploader,
                     }
                 )
+            self._refuse_old_artifact(order, parts, {p.id for p in shape.pipelines if p.required})
             used = {name for *_, name, _ in wanted}
             done = self._store.complete_by_hand(
                 order,
@@ -541,6 +558,19 @@ class ManualResults:
                 source.unlink()
         return done
 
+    @staticmethod
+    def _refuse_old_artifact(order: Order, parts: list[dict[str, str]], pipelines: set[str]) -> None:
+        """Another build number with the very same archive: the old file was picked again."""
+        old = {(p["pipeline"], p["letter"]): p for p in order.plan.get("build", {}).get("parts", [])}
+        for part in parts:
+            last = old.get((part["pipeline"], part["letter"]))
+            if part["pipeline"] not in pipelines or not last or last["build_id"] == part["build_id"]:
+                continue
+            if last["artifact_sha256"] == part["artifact_sha256"]:
+                raise ValueError(
+                    f"{part['name']}的产物和构建 {last['build_id']} 的一模一样，请上传构建 {part['build_id']} 的产物"
+                )
+
     def _checked_in_relay(
         self, order: Order, data: dict[str, Any], *, pushed: bool = False
     ) -> tuple[bool, str]:
@@ -561,6 +591,7 @@ class ManualResults:
         return True, layer_sha
 
     def _ingest(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
+        refuse_outdated(self._store, order)
         package = order.plan.get("package", {})
         checked, layer_sha = self._checked_in_relay(order, data)
         return self._store.complete_by_hand(

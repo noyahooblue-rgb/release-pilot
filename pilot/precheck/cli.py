@@ -12,7 +12,7 @@ from pilot.precheck.inputs import (
     answers_csv,
     load_answers,
     load_layout,
-    parse_summary,
+    read_summary,
     read_text,
 )
 from pilot.precheck.repo import Clone
@@ -40,19 +40,19 @@ def precheck_command(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, help="本机的代码目录，先更新到最新；不写就用配置里的 repo")
     parser.add_argument("--base", help="从哪里开始比：上一批次的分支，或上一次出包时的提交号")
     parser.add_argument("--branch", help="这次出包用的分支")
-    parser.add_argument("--summary", default=Path(SUMMARY), type=Path, help="从备单平台复制下来的汇总单（带表头）")
+    parser.add_argument("--summary", default=Path(SUMMARY), type=Path, help="从备单平台复制下来的汇总单")
     parser.add_argument("--layout", default=Path(LAYOUT), type=Path, help="模块配置（YAML）")
     parser.add_argument("--out", default=Path("."), type=Path, help="结果放到哪个目录")
     args = parser.parse_args(argv)
     answers_path = args.out / ANSWERS
     try:
         layout = load_layout(args.layout)
-        tickets = parse_summary(read_text(args.summary))
+        summary = read_summary(read_text(args.summary))
         answers = load_answers(answers_path)
         result = run_check(
             Clone(args.repo or Path(layout.repo or _ask("代码目录"))),
             layout,
-            tickets,
+            summary,
             base=args.base or _ask("从哪里开始比（上一批次的分支，或上一次出包时的提交号）"),
             branch=args.branch or _ask("这次出包用的分支"),
             answers=answers,

@@ -24,7 +24,7 @@ packaging:
     # 得到 DEMO-G-APP_V01.1Y_B44 这三个名字。必须和你们现在的命名一致。
     after: '_V\d+(\.\d+)+'
 
-  # 有这一节，就按备单平台的汇总单发版：粘贴汇总单和任务清单，文档打成一个 zip 上传，
+  # 有这一节，就按备单平台的汇总单发版：粘贴汇总单，文档打成一个 zip 上传，
   # zip 里的目录原样放进每个子版本的 03_doc。删掉这一节，就回到逐个模块填提交号和手册的旧做法。
   # 下面写的是文件名或目录名里必须出现的字。缺了会提示，写明原因才能继续，放行人看得到原因。
   documents:
@@ -32,23 +32,52 @@ packaging:
     task: []                          # 每个任务都要有的文档。任务号本身一定会核对
     task_formal: [测试报告, 验收报告] # 正式版每个任务另外要有的
 
-  # 构建流水线。required: false 表示有时不用跑，页面上可以不填。
+  # 构建流水线，按先后顺序写。required: false 表示有时不用跑，页面上可以不填。
   # id 用过之后不要改：平台靠它认出哪个构建编号已经被别的版本用过。name 可以改。
   # when: 汇总单里有这一类备单时必须有产物，没有这一类时不许有。
-  # build_id: false 表示不是流水线产出的，不用填构建编号。
+  # build_id: false 表示不用单独填构建编号。
   # archive: one = 一个压缩包里有全部子版本；each = 每个子版本各一个压缩包。
+  #
+  # parameters 是流水线页面上每一格的名字和该填的值，平台算好后列在单子上，照着复制。
+  # 每次都不变的格子不用写。大括号里能写：
+  #   version 开单填的版本号；Y、O、M 对应子版本的完整名字；
+  #   formal、formal_Y、formal_O、formal_M 是同时出的正式版本，不出正式版时这一格留空；
+  #   is_formal 这次同不同时出正式版，true 或 false；
+  #   modules 涉及的模块；branch 汇总单里的分支；
+  #   tickets:数据库 这一类的备单号；has:数据库 有没有这一类备单，true 或 false。
+  # 前缀直接写在大括号外面，例如 "tsf_{Y}"。
   pipelines:
-    - id: source
-      name: 源码流水线
-      archive: one
-    - id: script
-      name: 独立脚本包流水线
-      archive: one
-      when: 数据库
     - id: config
-      name: 配置文件包
+      name: 第一条流水线（源码，合并代码、组配置文件）
       archive: each
       when: 配置文件
+      parameters:
+        label: "{version}"
+        label_Y: "{Y}"
+        label_O: "{O}"
+        label_M: "{M}"
+        tobranch: "{branch}"
+        Joblist: "{tickets:配置文件}"
+    - id: app
+      name: 第二条流水线（独立脚本包，编译部署模块）
+      archive: one
+      parameters:
+        label: "tsf_{version}"
+        label_Y: "tsf_{Y}"
+        label_O: "tsf_{O}"
+        label_M: "tsf_{M}"
+        tobranch: "{branch}"
+        name_jar: "{modules}"
+        Joblist: "{tickets:数据库}"
+        pack_database: "{has:数据库}"
+        is_SP_or_ZP: "{is_formal}"
+        sp_label_Y: "tsf_{formal_Y}"
+        sp_label_O: "tsf_{formal_O}"
+        sp_label_M: "tsf_{formal_M}"
+    - id: sql
+      name: 第二条流水线出的 SQL 包
+      archive: one
+      when: 数据库
       build_id: false
 
   # 压缩包里的哪个目录归哪个子版本。填之前先解压一次真实产物看目录。
@@ -57,11 +86,12 @@ packaging:
   # only 表示只放进这几个子版本；这张单没有它们时平台会停下来问，不会悄悄漏掉。
   # 开单时没勾选的子版本，它自己目录里的文件不会带上，放行页会写明有几个。
   # 有文件没归到任何子版本，或者某个子版本没拿到自己的文件，平台会停下来，不会猜。
+  # 待确认：下面的目录还没有对照过真实产物。
   contents:
-    - pipeline: source
+    - pipeline: app
       from: "{version}"
       to: "01_app"
-    - pipeline: script
+    - pipeline: sql
       from: ""
       to: "02_sql"
       only: [Y] # 待确认：Y 是不是亚太、不出 Y 时 SQL 放哪里，都还没有核实

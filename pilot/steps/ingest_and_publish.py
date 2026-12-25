@@ -24,6 +24,7 @@ from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
 from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.steps.formal_version import refuse_outdated
 from pilot.steps.handoff import HandoffSender
 from pilot.steps.manual_results import UPLOADED, NotSealedError, relay_has_version, version_digest
 from pilot.steps.sub_versions import package_parts
@@ -249,6 +250,10 @@ def run_ingest_and_seal(
                     evidence={"task": waiting[0].id, "target_path": target_path},
                 )
             _refuse_sealing_others(store, relay_client, order, layer_path)
+            try:
+                refuse_outdated(store, order)
+            except ValueError as exc:
+                raise _StopError("BUILD_NOT_SHARED", str(exc), {}) from exc
 
             # Hard rule: INGEST never calls publish=True. The whole type layer is sealed once.
             sealed = relay_client.seal(
@@ -430,6 +435,7 @@ def approve_and_publish(
     target_path = str(order.plan.get("ingest", {}).get("target_path", "")).strip()
     if order.stage == Stage.PENDING_APPROVAL and not target_path:
         raise ValueError("发版单缺少已封版目标路径，无法放行")
+    refuse_outdated(store, order)
 
     # Raises ValueError (name mismatch / missing reason), SelfApprovalError (PermissionError),
     # or InvalidTransitionError (not PENDING_APPROVAL, including a repeated call).
@@ -588,6 +594,13 @@ def _publish(
             return {"job_id": job_id, "target_path": target_path, "versions": ours}
 
         if not job_id:
+            if len(missing) == len(ours):  # nothing is out yet
+                try:
+                    refuse_outdated(store, order)
+                except ValueError as exc:
+                    raise _StopError(
+                        "BUILD_NOT_SHARED", f"还没有推送。{exc}。已经放行的单退不回去，请中止它，再重新开单", {}
+                    ) from exc
             job_id = _request_push(relay, ingest, layer_path, missing if _by_digest(parts[0]) else [])
             store.update_checkpoint(
                 order.id,

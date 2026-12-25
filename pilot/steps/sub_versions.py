@@ -37,6 +37,8 @@ class Pipeline:
     kind: str = ""
     #: Files made by hand elsewhere, not by a build: there is no build number to ask for.
     built: bool = True
+    #: Fields of the build page and what to type into them, see ``_parameters``.
+    parameters: tuple[tuple[str, str], ...] = ()
 
     @property
     def action(self) -> str:
@@ -88,6 +90,25 @@ def _text_path(raw: Any, where: str) -> str:
     return path
 
 
+#: Words in the parameters of a pipeline besides the letters: numbers of a kind, whether there are any.
+TOKEN_RE = re.compile(r"\{([^{}]*)\}")
+PLAIN_TOKENS = frozenset({"version", "formal", "modules", "branch", "is_formal"})
+
+
+def _parameters(raw: Any, pipeline: str, letters: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """``parameters`` of one pipeline; ``{tickets:kind}`` and ``{has:kind}`` go by the kind of ticket."""
+    if not isinstance(raw or {}, dict):
+        raise ValueError(f"流水线 {pipeline} 的 parameters 要写成“名字: 值”")
+    known = PLAIN_TOKENS | set(letters) | {f"formal_{x}" for x in letters}
+    for name, value in (raw or {}).items():
+        text = str(value)
+        words = TOKEN_RE.findall(text)
+        strange = [w for w in words if w not in known and not re.fullmatch(r"(tickets|has):\S+", w)]
+        if strange or re.search(r"[{}]", TOKEN_RE.sub("", text)):
+            raise ValueError(f"流水线 {pipeline} 的 parameters.{name} 里有不认识的内容：{text}")
+    return tuple((str(name), str(value)) for name, value in (raw or {}).items())
+
+
 def load_shape(section: dict[str, Any]) -> ReleaseShape | None:
     """``sub_versions``, ``pipelines`` and ``contents`` of the packaging template."""
     sub = section.get("sub_versions")
@@ -123,8 +144,17 @@ def load_shape(section: dict[str, Any]) -> ReleaseShape | None:
                 each=kind == "each",
                 kind=ticket_kind,
                 built=item.get("build_id") is not False,
+                parameters=_parameters(item.get("parameters"), str(item["id"]), letters),
             )
         )
+    kinds = {p.kind for p in pipelines if p.kind}
+    for p in pipelines:
+        for name, value in p.parameters:
+            used = {w.partition(":")[2] for w in TOKEN_RE.findall(value) if ":" in w}
+            if used - kinds:
+                raise ValueError(
+                    f"流水线 {p.id} 的 parameters.{name} 里的备单类型 {'、'.join(sorted(used - kinds))} 没有在任何 when 里写"
+                )
     ids = {p.id for p in pipelines}
     if not pipelines or len(ids) != len(pipelines):
         raise ValueError("pipelines 不能为空，id 不能重复")
