@@ -329,6 +329,7 @@ def test_every_step_done_by_hand(tmp_path: Path, eyes: Callable[[TestClient], Ey
     page.get_by_role("button", name="核对并继续").click()
     under = "(e) => e.getBoundingClientRect().top - document.querySelector('.topbar').offsetHeight"
     assert field.evaluate(under) >= 0
+    assert field.locator("xpath=ancestor::label").evaluate(under) >= 0, "nor its name"
 
     site.upload(site.filler, oid, "out.zip", a_zip())
     assert site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 200
