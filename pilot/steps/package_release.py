@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from pilot.adapters.code_repo import CodeRepoClient, CodeRepoError
+from pilot.core.disk import is_disk_full, need_room
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.sub_versions import (
     LayoutError,
@@ -369,6 +370,10 @@ def run_package_step(
             actor=actor,
             evidence=exc.evidence,
         )
+    except OSError as exc:
+        if is_disk_full(exc):  # half a package is of no use, and the database needs the room
+            safe_cleanup_workdir(work_root, f"pkg_{order.id}")
+        raise
     store.update_plan(order_id, plan={**order.plan, "package": package}, actor=actor)
     return store.transition(
         order_id,
@@ -421,6 +426,8 @@ def _make_package(
     order_rel_dir = f"pkg_{order.id}"
     pkg_dir = _ensure_within(work_root, work_root / order_rel_dir)
     safe_cleanup_workdir(work_root, order_rel_dir)
+    work_root.mkdir(parents=True, exist_ok=True)
+    need_room(work_root, sum(_unpacked_size(archive) for _, archive in archives))
     roots = {name: pkg_dir / name if versions else pkg_dir for name in names}
     for root in roots.values():
         for sub in (template.app_subdir, template.sql_subdir, template.doc_subdir):
@@ -564,6 +571,14 @@ def _archives(order: Order, artifacts_dir: Path) -> list[tuple[dict[str, Any], P
             )
         found.append((item, artifacts_dir / name))
     return found
+
+
+def _unpacked_size(archive: Path) -> int:
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            return sum(info.file_size for info in zf.infolist())
+    except zipfile.BadZipFile:  # reported when it is unpacked
+        return 0
 
 
 def _layer_path(project: str, batch: str, bucket: str, names: list[str]) -> str:

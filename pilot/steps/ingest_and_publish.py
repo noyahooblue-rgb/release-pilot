@@ -32,6 +32,11 @@ from pilot.steps.sub_versions import package_parts
 #: The relay refuses to write into a sealed version (the second one is the offline fake's).
 _SEALED_CODES = frozenset({"version_sealed", "ALREADY_SEALED"})
 
+#: The relay's 409 while the layer is being pushed for other versions than ours.
+_LAYER_BUSY = "publishing"
+
+RELAY_UNREACHABLE = "RELAY_UNREACHABLE"
+
 
 class _StopError(Exception):
     """The step cannot go on; carries what the order shows to the person."""
@@ -60,6 +65,11 @@ def _relay_failure(exc: VersionRelayError, other: str = "") -> tuple[str, int]:
     return "RELAY_ERROR", exc.status_code
 
 
+def _unreachable(exc: httpx.HTTPError) -> str:
+    what = "中转站太久没有回应" if isinstance(exc, httpx.TimeoutException) else "连不上中转站"
+    return f"{what}，可能没有启动、正在重启或网络不通。请先确认中转站的页面能打开，再点重试，会从断开的地方接着做"
+
+
 def _by_digest(part: dict[str, Any]) -> bool:
     """Whether the relay can tell the digest of this version: only below a type layer (4 levels)."""
     return bool(part.get("layer_path")) and part["layer_path"] != part["target_path"]
@@ -68,7 +78,7 @@ def _by_digest(part: dict[str, Any]) -> bool:
 def _checked(relay: VersionRelayClient, part: dict[str, Any], reason_code: str) -> dict[str, Any]:
     """The relay's ``folder`` of one version whose sealed content is exactly what was packaged."""
     try:
-        checked, answer = relay_has_version(lambda: relay, part["target_path"], version_digest(part["files"]))
+        checked, answer = relay_has_version(lambda: relay, part["target_path"], version_digest(part["files"]), explain=True)
         problem = "" if checked else "现在读不到中转站里这个版本的内容"
     except NotSealedError as exc:
         problem = str(exc)
@@ -292,6 +302,14 @@ def run_ingest_and_seal(
             reason_message=str(exc),
             actor=actor,
             evidence={"status_code": status, "code": exc.code},
+        )
+    except httpx.HTTPError as exc:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code=RELAY_UNREACHABLE,
+            reason_message=_unreachable(exc),
+            actor=actor,
+            evidence={"error_type": type(exc).__name__},
         )
 
     session_id = session_ids[-1] if session_ids else ""
@@ -517,6 +535,23 @@ def run_publish_step(
             actor=actor,
             evidence=exc.evidence,
         )
+    except VersionRelayError as exc:
+        code, status = _relay_failure(exc, exc.code or "PUBLISH_TRIGGER_FAILED")
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code=code,
+            reason_message=str(exc),
+            actor=actor,
+            evidence={"status_code": status, "code": exc.code},
+        )
+    except httpx.HTTPError as exc:
+        return store.fail_to_needs_action(
+            order_id,
+            reason_code=RELAY_UNREACHABLE,
+            reason_message=_unreachable(exc),
+            actor=actor,
+            evidence={"error_type": type(exc).__name__},
+        )
     return store.transition(
         order_id,
         Stage.PUBLISHED,
@@ -577,6 +612,7 @@ def _publish(
     ours = [str(part.get("folder", "")) for part in parts]
     job_id = order.external_ref.strip()
     ask_again = "MANUAL_RETRY" in order.checkpoint
+    queued_at: float | None = None
 
     def progress(missing: list[str]) -> str:
         if len(ours) == 1:
@@ -585,11 +621,7 @@ def _publish(
         return f"。已推送：{'、'.join(pushed) or '无'}；没推送：{'、'.join(missing) or '无'}"
 
     while True:
-        try:
-            missing, told = _missing(relay, order, parts)
-        except VersionRelayError as exc:
-            code, status = _relay_failure(exc, exc.code or "PUBLISH_TRIGGER_FAILED")
-            raise _StopError(code, str(exc), {"status_code": status, "code": exc.code}) from exc
+        missing, told = _missing(relay, order, parts)
         if not missing:
             return {"job_id": job_id, "target_path": target_path, "versions": ours}
 
@@ -601,7 +633,25 @@ def _publish(
                     raise _StopError(
                         "BUILD_NOT_SHARED", f"还没有推送。{exc}。已经放行的单退不回去，请中止它，再重新开单", {}
                     ) from exc
-            job_id = _request_push(relay, ingest, layer_path, missing if _by_digest(parts[0]) else [])
+            try:
+                job_id = _request_push(relay, ingest, layer_path, missing if _by_digest(parts[0]) else [])
+            except RelayConflictError as exc:
+                if exc.code != _LAYER_BUSY:
+                    raise
+                # The relay pushes one order of a layer at a time: queue behind the other one.
+                now = monotonic_fn()
+                if now >= deadline:
+                    raise _StopError(
+                        "PUBLISH_WAITING",
+                        "同一个目录里别的版本还在推送，这张单还没有开始推。点重试继续等",
+                        {"layer_path": layer_path},
+                    ) from exc
+                queued_at = now if queued_at is None else queued_at
+                sleep_fn(poll_interval_sec)
+                continue
+            if queued_at is not None:  # our own push gets its full time
+                deadline += monotonic_fn() - queued_at
+                queued_at = None
             store.update_checkpoint(
                 order.id,
                 checkpoint="PUBLISH_TRIGGERED",
@@ -623,7 +673,8 @@ def _publish(
                 if passing and failures < _POLL_FAILURES and monotonic_fn() < deadline:
                     sleep_fn(poll_interval_sec * 2**failures)
                     continue
-                raise _StopError("PUBLISH_POLL_FAILED", str(exc), {"job_id": job_id}) from exc
+                text = _unreachable(exc) if isinstance(exc, httpx.HTTPError) else str(exc)
+                raise _StopError("PUBLISH_POLL_FAILED", text, {"job_id": job_id}) from exc
             failures = 0
             state = str(job.get("status", job.get("state", ""))).lower()  # older fakes said "state"
             if state not in _PUBLISH_RUNNING:
@@ -685,17 +736,13 @@ def _publish(
 
 
 def _request_push(relay: VersionRelayClient, ingest: dict[str, Any], layer_path: str, folders: list[str]) -> str:
-    try:
-        answer = relay.seal(
-            path=layer_path,
-            publish=True,
-            folders=folders or None,
-            client_ref=str(ingest.get("client_ref", "")).strip(),
-            attempt_no=int(ingest.get("attempt_no", 1) or 1),
-        )
-    except VersionRelayError as exc:
-        code, status = _relay_failure(exc, exc.code or "PUBLISH_TRIGGER_FAILED")
-        raise _StopError(code, str(exc), {"status_code": status, "code": exc.code}) from exc
+    answer = relay.seal(
+        path=layer_path,
+        publish=True,
+        folders=folders or None,
+        client_ref=str(ingest.get("client_ref", "")).strip(),
+        attempt_no=int(ingest.get("attempt_no", 1) or 1),
+    )
     job_id = str(answer.get("job_id", "")).strip()
     if not job_id:
         raise _StopError("PUBLISH_TRIGGER_FAILED", "中转站未返回发布任务号", {"layer_path": layer_path})

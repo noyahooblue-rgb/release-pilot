@@ -28,6 +28,7 @@ from pilot.core.config import PilotConfig
 from pilot.core.credential_provider import VaultCredentialProvider
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
 from pilot.core.db import Database
+from pilot.core.disk import DISK_FULL, DISK_FULL_TEXT, KEEP_FREE_BYTES, is_disk_full
 from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.executor import RUNNABLE_STAGES, StepExecutor, host_owner_prefix
 from pilot.core.helper import FIELDS, QUERY, HelperDesk
@@ -70,8 +71,6 @@ from pilot.web.helper_routes import AGENT_PREFIX, helper_router
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
 MAX_UPLOAD_BYTES = 16 * 1024**3
-#: Uploads stop here, so that the database and running steps can still write.
-KEEP_FREE_BYTES = 2 * 1024**3
 
 SESSION_COOKIE_NAME = "rp_session"
 #: Readable by the page's own script (not HttpOnly); sent back in CSRF_HEADER_NAME on every write.
@@ -436,6 +435,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def sanitized_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        if is_disk_full(exc):
+            return JSONResponse(status_code=507, content={"code": DISK_FULL, "message": DISK_FULL_TEXT})
         msg = services.redactor.redact(str(exc), scrub_paths=True)
         return JSONResponse(status_code=500, content={"code": "INTERNAL_ERROR", "message": msg})
 
