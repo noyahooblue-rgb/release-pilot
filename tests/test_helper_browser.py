@@ -39,6 +39,8 @@ POST_PAGE = PAGE.replace(
 
 
 class Site(BaseHTTPRequestHandler):
+    changed = False
+
     def log_message(self, *_: Any) -> None: ...
 
     def answer(self, body: str, kind: str) -> None:
@@ -51,7 +53,8 @@ class Site(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         url = urlsplit(self.path)
         if url.path != "/list":
-            return self.answer(POST_PAGE if url.path == "/post" else PAGE, "text/html")
+            asks = CHANGED if self.changed else POST_PAGE
+            return self.answer(asks if url.path == "/post" else PAGE, "text/html")
         self.table(parse_qs(url.query)["version"][0])
 
     def do_POST(self) -> None:
@@ -62,6 +65,10 @@ class Site(BaseHTTPRequestHandler):
         found = version == FEATURE
         rows = [["demo-core", "1" * 40], ["demo-pay", "2" * 40]] if found else []
         self.answer(json.dumps(rows), "application/json")
+
+
+#: The website after an update: it sends one field more.
+CHANGED = POST_PAGE.replace("{op: 'list',", "{op: 'list', extra: 1,")
 
 
 def shows_the_way(page: Any) -> None:
@@ -88,7 +95,9 @@ def by_a_robot(kind: str, payload: dict[str, Any], state: Path) -> dict[str, Any
 
 
 @pytest.mark.parametrize("path", ["", "post"])
-def test_recorded_once_and_then_looked_up(tmp_path: Path, path: str) -> None:
+def test_recorded_once_and_then_looked_up(
+    tmp_path: Path, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -126,6 +135,11 @@ def test_recorded_once_and_then_looked_up(tmp_path: Path, path: str) -> None:
         assert found["state"] == "DONE", found
         page = desk.opener.get(f"/orders/{desk.oid}").text
         assert f"demo-pay\t\t\t{'2' * 40}" in page and "版本号来自标题" in page
+
+        monkeypatch.setattr(Site, "changed", True)
+        again = done(desk.query())
+        assert again["state"] == ("FAILED" if path else "DONE")
+        assert ("/ask，它和录制时确认过的不一样" in again["message"]) is bool(path), again
     finally:
         server.shutdown()
         server.server_close()
