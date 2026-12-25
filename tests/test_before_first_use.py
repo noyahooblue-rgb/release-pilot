@@ -338,3 +338,9 @@ def test_waiting_for_a_person_does_not_look_like_a_fault(tmp_path: Any) -> None:
     site.services.orders.fail_to_needs_action(oid, reason_code="RELAY_FORBIDDEN", reason_message="没有权限")
     page = site.opener.get(f"/orders/{oid}").text
     assert "这一步出错了" in page and "badge-danger" in page and "错误代码：RELAY_FORBIDDEN" in page
+
+
+def test_a_broken_template_does_not_take_the_page_down(on_site: OnSite) -> None:
+    oid = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    on_site.release.template.write_text("contents: [", encoding="utf-8")
+    assert on_site.site.opener.get(f"/orders/{oid}").status_code == 200

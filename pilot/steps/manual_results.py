@@ -625,9 +625,8 @@ class ManualResults:
             if (self._artifacts / Path(str(p["artifact_file"])).name).is_file()
         }
 
-    def archives_to_offer(self, order: Order) -> dict[tuple[str, str], dict[str, Any]]:
+    def archives_to_offer(self, order: Order, shape: ReleaseShape | None) -> dict[tuple[str, str], dict[str, Any]]:
         """``last_archives`` without those that would only be refused, because the list changed since."""
-        shape = self._template().shape
         if shape is None:
             return {}
         dropped = order.plan.get("dropped_builds", {})
