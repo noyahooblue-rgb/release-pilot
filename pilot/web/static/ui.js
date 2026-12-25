@@ -169,7 +169,7 @@
         modal.append(make("div", "modal-body", label));
         ok.disabled = true;
         // Typed by hand, not pasted: the point is that the person reads it.
-        input.addEventListener("paste", (e) => e.preventDefault());
+        ["paste", "drop"].forEach((kind) => input.addEventListener(kind, (e) => e.preventDefault()));
         input.addEventListener("input", () => {
           const typed = input.value.trim();
           ok.disabled = typed !== requireText;
@@ -309,7 +309,10 @@
     show();
   });
   // A file dropped beside its row must not replace the page and what was typed.
-  ["dragover", "drop"].forEach((kind) => document.addEventListener(kind, (e) => e.preventDefault()));
+  // Words that are dragged into a field are left alone.
+  ["dragover", "drop"].forEach((kind) => document.addEventListener(kind, (e) => {
+    if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+  }));
 
   // "Back" shows the page as it was left, turning buttons included.
   window.addEventListener("pageshow", (e) => { if (e.persisted) window.location.reload(); });

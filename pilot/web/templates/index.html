@@ -58,13 +58,14 @@
     </section>
     <div id="rp-list-toast"></div>
 
-    {% macro row(o) %}
+    {% macro row(o, why=False) %}
       {% set head, tail = o.version_name | build_no %}
       <article class="lrow" data-order-id="{{ o.id }}">
         <span class="no">{{ head }}{{ tail }}</span>
         <div>
           <a class="fname" href="/orders/{{ o.id }}">{{ o.version_name }}</a>
           <div class="sub">{{ o.created_by }} 创建{% if o.plan.get("batch") %}，批次 {{ o.plan.batch }}{% endif %}，更新于 {{ o.updated_at | local_time }}</div>
+          {% if why and o.stage.value == "NEEDS_ACTION" and o.reason_message %}<div class="sub">{{ o.reason_message | plain }}</div>{% endif %}
         </div>
         <span>
           {% if tasks_left.get(o.id) %}<span class="cap badge badge-warn">还有 {{ tasks_left[o.id] }} 件人工事项</span>{% endif %}
@@ -91,7 +92,8 @@
           <div class="foot">
             {% if can_approve and o.stage.value == "PENDING_APPROVAL" %}
               <a class="btn btn-primary btn-lg" href="/orders/{{ o.id }}">打开核对</a>
-              <button class="btn btn-lg rp-approve-btn" data-order-id="{{ o.id }}" data-version-name="{{ o.version_name }}" type="button">放行发布</button>
+              {# Whoever approves an order of their own must write a reason, and the place for it is on its page. #}
+              {% if o.id not in own %}<button class="btn btn-lg rp-approve-btn" data-order-id="{{ o.id }}" data-version-name="{{ o.version_name }}" type="button">放行发布</button>{% endif %}
             {% else %}
               <a class="btn btn-primary btn-lg" href="/orders/{{ o.id }}">{{ "看看哪里错了" if stage_badge_class(o) == "badge-danger" else "打开" if o.stage.value == "PENDING_APPROVAL" else "去处理" }}</a>
             {% endif %}
@@ -99,7 +101,7 @@
         </article>
         {% endfor %}
       </div>
-      {% if todo | length > 6 %}<div class="rows" style="margin-top:24px">{% for o in todo[6:] %}{{ row(o) }}{% endfor %}</div>{% endif %}
+      {% if todo | length > 6 %}<div class="rows" style="margin-top:24px">{% for o in todo[6:] %}{{ row(o, why=True) }}{% endfor %}</div>{% endif %}
     </section>
     {% endif %}
 

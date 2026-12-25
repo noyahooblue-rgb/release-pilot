@@ -56,10 +56,10 @@ class GuideItem:
     note: str = ""
 
 
-def _position(order: Order) -> int:
+def _position(order: Order, stopped_at: str = "") -> int:
     if order.stage == Stage.PUBLISHED:
         return len(_ORDER)
-    key = order.failed_stage if order.stage == Stage.NEEDS_ACTION else order.stage.value
+    key = order.failed_stage if order.stage == Stage.NEEDS_ACTION else stopped_at or order.stage.value
     return _ORDER.index(key) if key in _ORDER else 0
 
 
@@ -85,9 +85,12 @@ def _facts(order: Order, key: str) -> str:
     return ""
 
 
-def build_guide(order: Order, config: PilotConfig, *, summary: bool = False) -> list[GuideItem]:
-    """``summary``: releases of this site come from the summary of their tickets."""
-    here = _position(order)
+def build_guide(
+    order: Order, config: PilotConfig, *, summary: bool = False, stopped_at: str = ""
+) -> list[GuideItem]:
+    """``summary``: releases of this site come from the summary of their tickets.
+    ``stopped_at``: the step at which a cancelled order was left."""
+    here = _position(order, stopped_at)
     done_tasks = order.plan.get("tasks", {})
     items: list[GuideItem] = []
 

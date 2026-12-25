@@ -8,6 +8,18 @@
     return m ? decodeURIComponent(m[1]) : "";
   }
 
+  // Offers the login in another tab, so that nothing on this page is lost. Returns what to say here.
+  async function signedOut() {
+    const again = await confirm({
+      title: "登录已过期",
+      lead: "这一页上填的内容还在。在新标签页重新登录，再回到这里提交一次。",
+      confirmText: "去登录",
+      cancelText: "留在这里",
+    });
+    if (again) window.open("/", "_blank");
+    return new Error("登录已过期，重新登录后再提交一次");
+  }
+
   async function postJson(url, payload) {
     const resp = await fetch(url, {
       method: "POST",
@@ -16,16 +28,7 @@
       body: JSON.stringify(payload || {}),
     });
     const data = await resp.json().catch(() => ({}));
-    if (resp.status === 401 && url !== "/api/login") {
-      const again = await confirm({
-        title: "登录已过期",
-        lead: "这一页上填的内容还在。在新标签页重新登录，再回到这里提交一次。",
-        confirmText: "去登录",
-        cancelText: "留在这里",
-      });
-      if (again) window.open("/", "_blank");
-      throw new Error("登录已过期，重新登录后再提交一次");
-    }
+    if (resp.status === 401 && url !== "/api/login") throw await signedOut();
     if (!resp.ok) {
       const err = new Error(data.detail || data.message || "操作失败（HTTP " + resp.status + "）");
       err.question = data.question; // the server wants a yes before it goes on
@@ -169,6 +172,7 @@
       xhr.onerror = () => reject(new Error("上传中断，请重传"));
       xhr.onload = () => {
         if (xhr.status < 300) return resolve();
+        if (xhr.status === 401) return signedOut().then(reject);
         let detail = "上传失败（HTTP " + xhr.status + "）";
         try {
           detail = JSON.parse(xhr.responseText).detail || detail;
@@ -430,10 +434,27 @@
     });
   });
 
-  // Running stages refresh themselves so the page follows the executor.
+  // Running stages refresh themselves so the page follows the executor. What the person folded open or
+  // shut stays so; the rest is as the server says, because the next stage may open something else.
+  const FOLDS = "rp-folds:" + window.location.pathname;
+  const folds = [...document.querySelectorAll("details")].map((el) => {
+    const step = el.closest("li") ? el.closest("li").querySelector(".nm").textContent : "";
+    return { el, key: step + "|" + el.querySelector("summary").firstChild.textContent.trim(), start: el.open };
+  });
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(FOLDS) || "{}");
+    sessionStorage.removeItem(FOLDS);
+    folds.forEach(({ el, key }) => { if (key in kept) el.open = kept[key]; });
+  } catch (_e) { /* no storage: as the server says */ }
   const running = document.querySelector("[data-rp-running='1']");
   if (running) {
-    window.setTimeout(() => window.location.reload(), 5000);
+    window.setTimeout(() => {
+      const changed = folds.filter(({ el, start }) => el.open !== start).map(({ el, key }) => [key, el.open]);
+      try {
+        sessionStorage.setItem(FOLDS, JSON.stringify(Object.fromEntries(changed)));
+      } catch (_e) { /* no storage */ }
+      window.location.reload();
+    }, 5000);
   }
 
   const confirmInput = document.getElementById("rp-confirm-version");

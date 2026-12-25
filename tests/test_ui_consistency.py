@@ -17,12 +17,14 @@ from fastapi.testclient import TestClient
 from playwright.sync_api import Browser, Page, Route, sync_playwright
 from test_helper import AGENT, COLUMNS, HEADERS, POST, ROWS, WRITE, Desk, flow_text
 from test_judge import INSIDE, LOG, J
+from test_manual_steps import ENTRIES, FEATURE, TASKS, Site, a_zip
 from test_precheck import Repo
 from test_summary_release import BASE, OnSite, SummaryRelease, form
 
 from pilot.core.config import PilotConfig
 from pilot.core.effects import TRIGGER_BUILD
 from pilot.core.helper import seal
+from pilot.core.human_steps import HumanTask
 from pilot.core.judge import JudgeSetting
 from pilot.core.state_machine import Stage
 from pilot.precheck.report import html_report
@@ -244,6 +246,8 @@ def test_an_order_from_the_draft_to_the_end(
     opener.look("finished", page, "全部完成")
     web.opener.post(f"/api/orders/{started}/action", json={"action": "cancel"})
     opener.look("cancelled", f"/orders/{started}", "已中止")
+    assert "中止前停在“汇总模块清单”" in opener.page.content()
+    assert opener.page.locator('.step[data-state="fault"]').count() == 1
     opener.look("a list with everything", "/", "已结束")
 
 
@@ -284,8 +288,135 @@ def test_builds_that_did_not_end_as_planned(tmp_path: Path, eyes: Callable[[Test
     admin.look("a list with a failure", "/", "看看哪里错了")
     admin.look("settings with a model", "/settings", "判断方式")
 
+    # The seventh order to deal with is only a line, and still says why it stopped.
+    for n in range(60, 66):
+        store.fail_to_needs_action(order(f"DEMO-ABC-V1.2.{n}-20260101"), reason_code="X", reason_message=f"原因{n}")
+    admin.look("many to deal with", "/", "原因65")
+    assert admin.page.locator(".lrow", has_text="没有收到构建平台的回答").count() == 1
+
     app.state.services.orders.get_order = None  # whatever breaks inside
     admin.look("the platform fails", f"/orders/{failed}", "平台出错了")
+
+    def broken(_token: object) -> None:
+        raise OSError("disk I/O error")
+
+    services.auth.get_session = broken
+    admin.look("the database fails", "/", "平台出错了")
+
+
+def test_every_step_done_by_hand(tmp_path: Path, eyes: Callable[[TestClient], Eyes]) -> None:
+    site = Site(tmp_path, human_tasks=TASKS)
+    opener, page = eyes(site.opener), eyes(site.opener).page
+    oid = site.open_order()
+    order = f"/orders/{oid}"
+    site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "COLLECT_PLAN", entries=ENTRIES).status_code == 200
+    site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    opener.look("materials by hand", order, "变更手册")
+    for name in ("demo-core_变更手册.md", "demo-pay_pay.md"):
+        assert site.upload(site.opener, oid, name, b"x").status_code == 201
+    assert site.fill(site.opener, oid, "CHECK_MATERIALS", confirmed=True).status_code == 200
+    site.wait(oid, "BUILD", "HUMAN_TASK")
+    opener.look("a task before the build", order, "在备单平台确认版本")
+    site.opener.post(f"/api/orders/{oid}/tasks/confirm_version", json={"result": "已确认"})
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    opener.look("a build by hand", order, "构建编号")
+
+    # The field to be filled in is brought into view, and not behind the bar at the top.
+    page.set_viewport_size({"width": 1280, "height": 500})
+    page.goto(HOST + order)
+    field = page.locator(":invalid:not(form):not(fieldset)").first
+    page.get_by_role("button", name="核对并继续").click()
+    under = "(e) => e.getBoundingClientRect().top - document.querySelector('.topbar').offsetHeight"
+    assert field.evaluate(under) >= 0
+
+    site.upload(site.filler, oid, "out.zip", a_zip())
+    assert site.fill(site.filler, oid, "BUILD", build_id="DEMO-9", file="out.zip").status_code == 200
+    site.wait(oid, "INGEST", "MANUAL_STEP")
+    opener.look("into the relay by hand", order, "入库并封版")
+    assert site.fill(site.opener, oid, "INGEST", unverified_ok=True).status_code == 200
+    site.wait(oid, "PENDING_APPROVAL", "")
+    site.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": FEATURE})
+    site.wait(oid, "PUBLISHING", "MANUAL_STEP")
+    assert site.fill(site.opener, oid, "PUBLISHING", unverified_ok=True, confirmed=True).status_code == 200
+    opener.look("tasks after publishing", order, "已推送，还有事要记录")
+
+
+def test_every_task_is_checked_by_somebody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eyes: Callable[[TestClient], Eyes]
+) -> None:
+    release = SummaryRelease(tmp_path, monkeypatch)
+    task = HumanTask("developer_check", "开发核对", "SEAL", by_task=True)
+    monkeypatch.setattr(release.store, "human_tasks", (task,))
+    oid = release.to_uploaded()
+    tick = {"item": "DEMO-T1", "who": "甲", "round": 0}
+    assert release.site.opener.post(f"/api/orders/{oid}/tasks/developer_check/items", json=tick).status_code == 200
+    eyes(release.site.opener).look("one of two checked", f"/orders/{oid}", "还差 1 个任务")
+
+
+def test_what_is_folded_open_stays_open_while_the_page_follows(tmp_path: Path, eyes: Callable[[TestClient], Eyes]) -> None:
+    desk = Desk(tmp_path)
+    store = desk.services.orders
+    oid = store.create_order(version_name="DEMO-ABC-V1.2.61-20260101", actor="opener", plan={}).id
+    store.transition(oid, Stage.COLLECT_PLAN, actor="opener")
+    page = eyes(desk.opener).page
+    page.clock.install()
+    page.goto(f"{HOST}/orders/{oid}")
+    fold = page.locator("details", has_text="状态流转")
+    assert fold.get_attribute("open") is None
+    fold.locator("summary").click()
+    for _ in range(2):
+        with page.expect_navigation():
+            page.clock.run_for(5100)
+        assert fold.get_attribute("open") is not None
+    fold.locator("summary").click()
+    with page.expect_navigation():
+        page.clock.run_for(5100)
+    assert fold.get_attribute("open") is None
+
+
+def test_approving_from_the_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eyes: Callable[[TestClient], Eyes]) -> None:
+    release = SummaryRelease(tmp_path, monkeypatch)
+    site = OnSite(release)
+    oid = site.to_build(BASE, summary=form())
+    release.fill(oid, "BUILD", builds=site.builds(oid, "10"))
+    site.site.wait(oid, "INGEST", "HUMAN_TASK")
+    site.seal(oid)
+    person = eyes(site.site.approver)
+    page = person.page
+    page.goto(HOST + "/")
+    page.locator(".rp-approve-btn").click()
+    box = page.locator(".modal input")
+    # The version is read and typed. Words from elsewhere on the page cannot be dragged into it.
+    drop = """(e, type) => { const d = new DataTransfer(); d.setData("text/plain", "x");
+      if (type === "Files") d.items.add(new File(["x"], "x.zip"));
+      return !e.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: d })); }"""
+    assert box.evaluate(drop, "text")
+    page.keyboard.press("Escape")
+    page.locator(".modal").wait_for(state="detached")
+    # Beside the dialog: words may be dragged, a file must not replace the page.
+    assert not page.locator("body").evaluate(drop, "text")
+    assert page.locator("body").evaluate(drop, "Files")
+
+    # An order of one's own needs a reason, so the list only opens it.
+    store = site.site.services.orders
+    monkeypatch.setattr(store, "two_person_required", lambda: False)
+    page.reload()
+    assert page.locator(".rp-approve-btn").count() == 1
+    with store._db.transaction() as conn:
+        conn.execute("UPDATE orders SET created_by = 'approver' WHERE id = ?", (oid,))
+    page.reload()
+    assert page.locator(".rp-approve-btn").count() == 0
+    assert page.get_by_role("link", name="打开核对").count() == 1
+
+
+def test_a_login_that_ended(tmp_path: Path) -> None:
+    client = TestClient(create_app(PilotConfig(data_dir=tmp_path)), raise_server_exceptions=False)
+    person = {"accept": "text/html"}
+    guide = client.get("/api/orders/x/guide", headers=person, follow_redirects=False)
+    assert (guide.status_code, guide.headers["location"]) == (303, "/"), "a person who opens a download"
+    assert client.get("/api/orders/x/guide").status_code == 401, "a program"
+    assert client.get("/docs", headers=person, follow_redirects=False).status_code == 303
 
 
 def test_the_report_of_the_check(tmp_path: Path, browser: Browser) -> None:

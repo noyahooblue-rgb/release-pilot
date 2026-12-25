@@ -15,7 +15,7 @@
   {% set planned = order.reason_code in ["MANUAL_STEP", "HUMAN_TASK"] %}
   {% set fault = stopped and order.reason_code not in your_turn %}
   {% set running = stage in ["COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "PACKAGE", "INGEST", "PUBLISHING"] %}
-  {% set at = order.failed_stage or stage %}
+  {% set at = order.failed_stage or stopped_at or stage %}
   {% set step_name = step_names.get(at, "") %}
   <main class="container">
     <header class="page-head">
@@ -59,7 +59,7 @@
           <p>{{ "版本已经到制品库，做完下面的事再记录结果。" if open_tasks else "版本已经到制品库，人工事项也都记录了。" }}</p>
           {% else %}
           <h2>已中止</h2>
-          <p>这张单不能恢复。还要发这个版本，请重新开单。</p>
+          <p>{% if step_name %}中止前停在“{{ step_name }}”。{% endif %}这张单不能恢复。还要发这个版本，请重新开单。</p>
           {% endif %}
         </div>
         {% if session %}
@@ -85,10 +85,10 @@
         <button class="btn btn-primary rp-attach-build-btn" data-order-id="{{ order.id }}" type="button">回填并继续</button>
       </div>
       {% endif %}
-      {% set ns = namespace(state="done" if stage == "PUBLISHED" or (at != "DRAFT" and stage != "CANCELLED") else "next") %}
+      {% set ns = namespace(state="done" if stage == "PUBLISHED" or at not in ["DRAFT", "CANCELLED"] else "next") %}
       <ol class="steps">
         {% for key, label in pipeline_stages %}
-          {% if key == at and stage != "PUBLISHED" %}{% set ns.state = "next" %}{% set state = "fault" if fault else "current" %}{% else %}{% set state = ns.state %}{% endif %}
+          {% if key == at and stage != "PUBLISHED" %}{% set ns.state = "next" %}{% set state = "fault" if fault or stage == "CANCELLED" else "current" %}{% else %}{% set state = ns.state %}{% endif %}
           <li class="step" data-state="{{ state }}"{% if state in ["current", "fault"] %} aria-current="step"{% endif %}><span class="n">{% if state == "done" %}{{ icon("check") }}{% else %}{{ loop.index }}{% endif %}</span><span class="lbl">{{ label }}</span></li>
         {% endfor %}
       </ol>

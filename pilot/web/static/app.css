@@ -6,7 +6,7 @@
    ========================================================================== */
 
 *, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
+html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; scroll-padding-top: calc(var(--topbar-h) + 20px); }
 body { margin: 0; min-height: 100vh; font-family: var(--font-sans); font-size: var(--fs-15); line-height: var(--lh); color: var(--text-1);
   background: var(--bg-page); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
 h1, h2, h3, h4, p { margin: 0; }
@@ -343,11 +343,13 @@ pre { margin: 0; padding: 14px 16px; border-radius: var(--r-ctl); background: va
 .shake { animation: shake .45s var(--ease-enter); }
 
 /* ---------- 提示条、提示气泡、确认框 ---------- */
-.toasts { position: fixed; top: 68px; left: 0; right: 0; z-index: 70; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
+.toasts { position: fixed; top: 10px; left: 0; right: 0; z-index: 70; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
 .toasts > div { display: inline-flex; align-items: center; gap: 10px; max-width: min(640px, calc(100vw - 48px)); min-height: 40px; padding: 8px 16px 8px 12px; border-radius: 20px; font-size: var(--fs-13); font-weight: var(--fw-semibold); pointer-events: auto; background: var(--bg-elevated); box-shadow: var(--shadow-float); overflow-wrap: anywhere; }
 .toasts svg.i { color: var(--_ink); }
 .tip { position: fixed; z-index: 120; max-width: 420px; padding: 8px 12px; border-radius: 12px; font-size: var(--fs-13); background: var(--bg-elevated); box-shadow: var(--shadow-float); overflow-wrap: anywhere; pointer-events: none; opacity: 0; transition: opacity var(--dur-s-out) var(--ease-exit); }
 .tip.is-on { opacity: 1; transition: opacity var(--dur-s) var(--ease-enter); }
+/* 滚动条的那一条，遮罩盖不到，用同样的颜色涂。 */
+html:has(.modal-scrim) { background-color: color-mix(in srgb, rgb(from var(--scrim) r g b / 1), var(--bg-page)); }
 .modal-scrim { position: fixed; inset: 0; z-index: 80; background: var(--scrim); }
 .modal { position: fixed; z-index: 81; inset: 0; margin: auto; width: min(520px, calc(100vw - 24px)); height: fit-content; max-height: calc(100dvh - 32px); border-radius: var(--r-sheet); display: flex; flex-direction: column; overflow: hidden; background: var(--bg-elevated); box-shadow: var(--shadow-dialog); }
 .modal-head { flex: none; padding: 28px 28px 0; }

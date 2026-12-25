@@ -433,7 +433,8 @@ def _wants_page(request: Request) -> bool:
 def create_app(config: PilotConfig | None = None) -> FastAPI:
     cfg = config or PilotConfig()
     services = PilotServices(cfg)
-    app = FastAPI(title="ReleasePilot", version="0.1.0")
+    # The pages for developers load their parts from the internet, which the site does not have.
+    app = FastAPI(title="ReleasePilot", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.services = services
     app.router.on_shutdown.append(services.shutdown)
     services.start_background()
@@ -484,7 +485,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             return resp
         sess = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
         if sess is None:
-            if path.startswith("/api/"):
+            # A download is an address of the interface that a person opens.
+            by_person = method == "GET" and "text/html" in request.headers.get("accept", "")
+            if path.startswith("/api/") and not by_person:
                 return JSONResponse(status_code=401, content={"detail": "请先登录"})
             return RedirectResponse(url="/", status_code=303)
         # 3) CSRF token of this very session on every write.
@@ -518,7 +521,10 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     )
 
     def problem_page(request: Request, status: int, title: str, detail: str) -> HTMLResponse:
-        sess = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+        try:
+            sess = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+        except Exception:  # the database may be what broke; the page must still say so
+            sess = None
         page = templates.env.get_template("problem.html").render(session=sess, title=title, detail=detail)
         return HTMLResponse(content=page, status_code=status)
 
@@ -623,6 +629,13 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             stage_label=_stage_label,
             step_names=STEP_NAMES,
             batches=known_batches(orders),
+            own={
+                o.id
+                for o in orders
+                if sess
+                and not services.orders.two_person_required()
+                and (o.created_by == sess.username or sess.username in result_fillers(o.plan))
+            },
             stage_badge_class=_stage_badge_class,
             two_person_required=services.orders.two_person_required(),
             needs_batch=bool(cfg.relay_project),
@@ -660,13 +673,18 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         )
         at_start = by_summary and waiting_at == Stage.COLLECT_PLAN.value
         functional = functional_order(services.orders, order) if at_start else None
+        stopped_at = ""
+        if order.stage == Stage.CANCELLED:
+            stopped_at = next(
+                (t.from_stage for t in reversed(transitions) if t.from_stage != Stage.NEEDS_ACTION), ""
+            )
         html = templates.env.get_template("order_detail.html").render(
             request=request,
             session=sess,
             order=order,
             transitions=transitions,
             audit_events=audit_events,
-            guide=build_guide(order, cfg, summary=by_summary),
+            guide=build_guide(order, cfg, summary=by_summary, stopped_at=stopped_at),
             by_summary=by_summary,
             document_folders=document_folders(),
             summary_text=order.plan.get("summary_input") or EMPTY_FORM,
@@ -676,6 +694,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             functional=functional,
             later=later_versions(services.orders, order, functional) if functional else [],
             manual_step=order.failed_stage in MANUAL_STEPS and order.reason_code != HUMAN_TASK,
+            stopped_at=stopped_at,
             open_tasks=next_tasks(
                 services.orders.waiting_tasks(
                     order.plan, AFTER_PUBLISH if order.stage == Stage.PUBLISHED else order.failed_stage
