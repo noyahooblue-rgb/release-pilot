@@ -152,7 +152,8 @@
   function keepDraft(form, step, round) {
     const key = "rp-draft:" + form.dataset.orderId + ":" + step;
     const fields = [...form.querySelectorAll("[data-field], [data-build-id], [data-without], select[data-letter]")]
-      .filter((el) => !el.readOnly && el.type !== "hidden" && el.dataset.field !== "helper_checked");
+      .filter((el) => !el.readOnly && el.type !== "hidden" && !["helper_checked", "confirmed", "unverified_ok"]
+        .includes(el.dataset.field)); // a person says these about what is there now, not about last time
     const names = fields.map((el) => {
       const group = el.closest("[data-pipeline]");
       const { field, letter, without } = el.dataset;
@@ -217,6 +218,12 @@
     }
     const sent = new Map(); // picker -> [file, name]: a refused form does not upload the same file again
     const uploadOnce = async (picker, file, name) => {
+      try {
+        await file.slice(0, 1).arrayBuffer();
+      } catch (_e) {
+        // The file on the disk is another one than when it was picked; the browser refuses to read it.
+        throw new Error(file.name + " 选好之后又变过，或者已经不在原处，请重新选一次");
+      }
       const before = sent.get(picker);
       if (before && before[0] === file) return;
       const toast = document.getElementById("rp-manual-toast");
@@ -279,7 +286,7 @@
 
   document.querySelectorAll(".rp-item-form").forEach((form) => {
     const input = form.querySelector("input");
-    const draft = input && keepDraft(form, form.dataset.taskId + ":" + form.dataset.item, "");
+    const draft = input && keepDraft(form, form.dataset.taskId + ":" + form.dataset.item, form.dataset.round);
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!input && !window.confirm("撤回“" + form.dataset.item + "”的核对记录吗？")) return;
@@ -287,7 +294,7 @@
         await postJson(
           "/api/orders/" + encodeURIComponent(form.dataset.orderId) +
             "/tasks/" + encodeURIComponent(form.dataset.taskId) + "/items",
-          { item: form.dataset.item, who: input ? input.value : "" },
+          { item: form.dataset.item, who: input ? input.value : "", round: Number(form.dataset.round) },
         );
         if (draft) draft.drop();
         window.location.reload();
@@ -309,14 +316,14 @@
   }
 
   document.querySelectorAll(".rp-task-form").forEach((taskForm) => {
-    const draft = keepDraft(taskForm, taskForm.dataset.taskId, "");
+    const draft = keepDraft(taskForm, taskForm.dataset.taskId, taskForm.dataset.round);
     taskForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         await postJson(
           "/api/orders/" + encodeURIComponent(taskForm.dataset.orderId) +
             "/tasks/" + encodeURIComponent(taskForm.dataset.taskId),
-          { result: taskForm.querySelector("input").value },
+          { result: taskForm.querySelector("input").value, round: Number(taskForm.dataset.round) },
         );
         draft.drop();
         window.location.reload();

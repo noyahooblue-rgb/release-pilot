@@ -210,12 +210,15 @@ class ManualResultRequest(BaseModel):
 
 class TaskResultRequest(BaseModel):
     result: str
+    #: ``sent_back`` of the page the person is looking at
+    round: int | None = None
 
 
 class ItemTickRequest(BaseModel):
     item: str
     #: Who checked it; empty takes the record back.
     who: str = ""
+    round: int
 
 
 class JudgeSettingRequest(BaseModel):
@@ -837,7 +840,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         with order_errors():
             order = services.orders.finish_task(
-                order_id, task_id, actor=sess.username, result=body.result
+                order_id, task_id, actor=sess.username, result=body.result, seen_round=body.round
             )
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)
@@ -854,7 +857,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         with order_errors():
             return asdict(
-                services.orders.tick_item(order_id, task_id, body.item, actor=sess.username, who=body.who)
+                services.orders.tick_item(
+                    order_id, task_id, body.item, actor=sess.username, who=body.who, seen_round=body.round
+                )
             )
 
     @app.put("/api/orders/{order_id}/files/{name}", status_code=201)

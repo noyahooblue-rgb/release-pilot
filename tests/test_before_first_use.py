@@ -13,6 +13,7 @@ from pilot.core.human_steps import HumanTask, load_human_tasks
 from pilot.steps.batches import batch_doubt, batch_question
 from pilot.steps.manual_results import KEEP_LAST
 from pilot.steps.notices import reachable
+from pilot.steps.summary_plan import absent_from_archive
 
 
 @pytest.fixture
@@ -50,10 +51,45 @@ def test_a_functional_version_is_only_warned(on_site: OnSite) -> None:
     assert on_site.package(oid)[1] == ["LISTED_FILE_ABSENT"]
 
 
-def to_formal_build(on_site: OnSite) -> str:
+def test_listed_sql_without_a_database_ticket_is_noticed(on_site: OnSite) -> None:
+    release = on_site.release
+    formal = to_formal_build(on_site, form(files="db/a.sql"))
+    builds = on_site.builds(formal, "10")
+    assert "数据库备单号可能漏填了" in release.refused(formal, "BUILD", builds=builds)
+    release.fill(formal, "BUILD", builds=builds, lacking_reason="这个脚本不用执行")
+    assert "LACKING_EXPLAINED" in on_site.package(formal)[1]
+    functional = on_site.to_build(BASE, summary=form(files="db/a.sql"))
+    release.fill(functional, "BUILD", builds=on_site.builds(functional, "20"))
+    assert on_site.package(functional)[1] == ["LISTED_WITHOUT_ARCHIVE"]
+
+
+def test_a_formal_version_whose_list_names_no_sql_needs_a_reason(on_site: OnSite) -> None:
+    oid = to_formal_build(on_site, form(sql="DEMO-2"))
+    builds = on_site.builds(oid, "10", {"b.sql": b"1"})
+    assert "没法核对" in on_site.release.refused(oid, "BUILD", builds=builds)
+    on_site.release.fill(oid, "BUILD", builds=builds, lacking_reason="打开看过")
+    assert "LACKING_EXPLAINED" in on_site.package(oid)[1]
+
+
+@pytest.mark.parametrize(
+    ("inside", "absent"),
+    [
+        (["x/init.sql"], ["db/y/init.sql"]),
+        (["y/init.sql"], ["db/x/init.sql"]),
+        (["out/db/x/init.sql", "out/db/y/init.sql"], []),
+        (["1/init.sql", "2/init.sql"], []),  # arranged in another way
+        ([], ["db/x/init.sql", "db/y/init.sql"]),
+    ],
+)
+def test_files_of_the_same_name_are_counted(inside: list[str], absent: list[str]) -> None:
+    plan = {"form": {"files": ["db/x/init.sql", "db/y/init.sql", "web/a.js"]}}
+    assert absent_from_archive(plan, (".sql",), inside) == absent
+
+
+def to_formal_build(on_site: OnSite, summary: str = form(sql="DEMO-2", files="db/a.sql\ndb/b.sql")) -> str:
     site, release = on_site.site, on_site.release
     oid = release.open(FORMAL)
-    release.fill(oid, "COLLECT_PLAN", summary=form(sql="DEMO-2", files="db/a.sql\ndb/b.sql"))
+    release.fill(oid, "COLLECT_PLAN", summary=summary)
     site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
     site.upload(site.opener, oid, "docs.zip", zipped(SITE_DOCS))
     release.fill(oid, "CHECK_MATERIALS", file="docs.zip", reason="示例")
@@ -138,11 +174,34 @@ def test_archives_of_an_old_list_are_not_kept(on_site: OnSite) -> None:
     site.wait(oid, "BUILD", "MANUAL_STEP")
     kept = {"app": {"build_id": "10", "files": dict.fromkeys("YOM", KEEP_LAST)}, "sql": {"files": {"": KEEP_LAST}}}
     assert "旧清单" in release.refused(oid, "BUILD", builds=kept)
+    # A new number with the archives of the old build.
+    stale = on_site.builds(oid, "10") | {"sql": kept["sql"]}
+    stale["app"]["build_id"] = "11"
+    assert "一模一样" in release.refused(oid, "BUILD", builds=stale)
     # The SQL did not change, so that archive may stay.
     release.relay.stored = {}  # as if the administrator had removed the unsealed files
     new = on_site.builds(oid, "11")
     release.fill(oid, "BUILD", builds={**new, "sql": kept["sql"]})
     on_site.package(oid)
+
+
+def test_a_kept_archive_that_the_functional_version_replaced_is_mentioned(on_site: OnSite) -> None:
+    release = on_site.release
+    functional = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"), formal_version=FORMAL)
+    release.fill(functional, "BUILD", builds=on_site.builds(functional, "10", {"a.sql": b"1"}))
+    on_site.package(functional)
+    formal = on_site.to_build(FORMAL, same_build=True, summary="")
+    release.fill(formal, "BUILD", builds=on_site.builds(formal, "10", {"a.sql": b"1"}))
+    on_site.package(formal)
+    for oid in (functional, formal):
+        back(on_site, oid, "BUILD")
+    release.relay.stored = {}
+    kept: dict[str, Any] = {"app": {"build_id": "10", "files": dict.fromkeys("YOM", KEEP_LAST)}}
+    new = on_site.upload(functional, "database-DEMO.zip", {"a.sql": b"2"})
+    release.fill(functional, "BUILD", builds={**kept, "sql": {"files": {"": new}}})
+    on_site.package(functional)
+    release.fill(formal, "BUILD", builds={**kept, "sql": {"files": {"": KEEP_LAST}}})
+    assert "KEPT_BUT_CHANGED_THERE" in on_site.package(formal)[1]
 
 
 def test_a_kept_archive_must_still_be_the_same_file(on_site: OnSite) -> None:
@@ -176,7 +235,7 @@ def test_every_task_needs_somebody_who_checked_it(tmp_path: Any, monkeypatch: py
     url = f"/api/orders/{oid}/tasks/developer_check"
 
     def tick(item: str, who: str) -> int:
-        return int(site.opener.post(f"{url}/items", json={"item": item, "who": who}).status_code)
+        return int(site.opener.post(f"{url}/items", json={"item": item, "who": who, "round": 0}).status_code)
 
     done = site.opener.post(url, json={"result": "都好了"})
     assert done.status_code == 400 and "DEMO-T1、DEMO-T2" in done.json()["detail"]
@@ -190,9 +249,26 @@ def test_every_task_needs_somebody_who_checked_it(tmp_path: Any, monkeypatch: py
     release.approve_ready(oid)
     assert store.get_order(oid).plan["tasks"]["developer_check"]["result"] == "DEMO-T1：甲；DEMO-T2：丙"
     assert tick("DEMO-T1", "丁") == 409, "it is sealed: the record stays"
-    # Other content has to be checked again.
+
+
+def test_a_page_about_the_old_package_records_nothing(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = SummaryRelease(tmp_path, monkeypatch)
+    site, store = release.site, release.store
+    task = HumanTask("developer_check", "开发核对", "SEAL", by_task=True)
+    monkeypatch.setattr(store, "human_tasks", (task,))
+    oid = release.to_uploaded()
+    url = f"/api/orders/{oid}/tasks/developer_check"
+    tick = {"item": "DEMO-T1", "who": "甲", "round": 0}
+    assert site.opener.post(f"{url}/items", json=tick).status_code == 200
     assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code == 200
     assert store.get_order(oid).plan["task_items"] == {}
+    release.relay.stored = {}  # as if the administrator had removed the unsealed files
+    release.fill(oid, "BUILD", builds=release.builds(oid))
+    site.wait(oid, "INGEST", "HUMAN_TASK")
+    old = site.opener.post(f"{url}/items", json=tick)
+    assert old.status_code == 409 and "刷新页面重新核对" in old.json()["detail"]
+    assert site.opener.post(url, json={"result": "", "round": 0}).status_code == 409
+    assert site.opener.post(f"{url}/items", json={**tick, "round": 1}).status_code == 200
 
 
 def test_by_task_is_read_from_the_configuration() -> None:
@@ -227,6 +303,9 @@ def release_page(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Summar
 
 def test_addresses_only_others_can_open_are_shared() -> None:
     assert reachable("http://user:secret@192.0.2.7:8080/api/v1") == "http://192.0.2.7:8080"
+    assert reachable("http://relay.example:8080/x") == "http://relay.example:8080"
+    for local in ("http://127.0.1.1:80", "http://0.0.0.0:80", "http://[::1]:80", "http://192.0.2.7:80 80", "http://[x"):
+        assert reachable(local) == ""
     assert reachable("http://localhost:8080") == reachable("http://127.0.0.1") == reachable("") == ""
 
 

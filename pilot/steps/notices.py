@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -9,8 +10,6 @@ from pilot.core.config import PilotConfig
 from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
 from pilot.core.state_machine import Order, Stage
 from pilot.steps.sub_versions import package_parts
-
-LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
 
 @dataclass(frozen=True)
@@ -23,11 +22,21 @@ class Notice:
 
 def reachable(url: str) -> str:
     """``url`` without a path or an account; "" when only this computer can open it."""
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    if parsed.scheme not in ("http", "https") or host in LOOPBACK:
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:  # typed wrong by whoever stored it: the pages have to work all the same
         return ""
-    port = f":{parsed.port}" if parsed.port else ""
+    if parsed.scheme not in ("http", "https") or host in ("", "localhost"):
+        return ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        pass  # a name
+    else:
+        if address.is_loopback or address.is_unspecified:
+            return ""
     return f"{parsed.scheme}://{f'[{host}]' if ':' in host else host}{port}"
 
 

@@ -21,6 +21,7 @@ from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, 
 from pilot.steps.collect_plan import merge_and_check_entries
 from pilot.steps.formal_version import (
     check_formal_name,
+    functional_order,
     refuse_outdated,
     take_over,
     with_whole_batch,
@@ -42,6 +43,8 @@ from pilot.steps.sub_versions import (
 )
 from pilot.steps.summary_plan import (
     absent_from_archive,
+    bare_names,
+    listed_files,
     missing_documents,
     refuse_other_folders,
     refuse_wrong_sources,
@@ -554,13 +557,17 @@ class ManualResults:
             raise ValueError("同一个文件选了两次，每个位置要各传各的产物")
         lacking = self._absent_files(order, wanted, shape, str(data.get("lacking_reason", "")))
         self._artifacts.mkdir(parents=True, exist_ok=True)
+        theirs = self._functional_archives(order)
         copies: list[Path] = []
         parts: list[dict[str, Any]] = []
         try:
             for pipeline, letter, source, given_name, uploader in wanted:
                 if (pipeline, letter) in kept:
                     name = shape.pipeline(pipeline).name
-                    parts.append({**kept[pipeline, letter], "name": name, "kept": True})
+                    part = {**kept[pipeline, letter], "name": name, "kept": True}
+                    if part.get("theirs") and part["theirs"] != theirs.get((pipeline, letter)):
+                        part["theirs_changed"] = True
+                    parts.append(part)
                     continue
                 # Hash the platform's own copy: the file in the inbox can still be changed by others.
                 copies.append(self._artifacts / f"{order.id}_manual_{uuid.uuid4().hex[:8]}.zip")
@@ -575,6 +582,7 @@ class ManualResults:
                         "artifact_sha256": sha256_stream(copies[-1])[1],
                         "artifact_by": uploader,
                         "given_name": given_name,
+                        **({"theirs": theirs[pipeline, letter]} if (pipeline, letter) in theirs else {}),
                     }
                 )
             self._refuse_old_artifact(order, parts, {p.id for p in shape.pipelines if p.required})
@@ -610,10 +618,16 @@ class ManualResults:
     def last_archives(self, order: Order) -> dict[tuple[str, str], dict[str, Any]]:
         """(pipeline, letter) -> the archive that the order had there before, if it is still on the disk."""
         return {
-            (str(p["pipeline"]), str(p["letter"])): {k: v for k, v in p.items() if k not in ("kept", "used_before")}
+            (str(p["pipeline"]), str(p["letter"])): {k: v for k, v in p.items() if k not in ("kept", "used_before", "theirs_changed")}
             for p in order.plan.get("last_build", [])
             if (self._artifacts / Path(str(p["artifact_file"])).name).is_file()
         }
+
+    def _functional_archives(self, order: Order) -> dict[tuple[str, str], str]:
+        """(pipeline, letter) -> hash of the archive in the functional version that a formal one goes with."""
+        other = functional_order(self._store, order) if order.plan.get("same_build_as") else None
+        parts = other.plan.get("build", {}).get("parts", []) if other else []
+        return {(str(p["pipeline"]), str(p["letter"])): str(p["artifact_sha256"]) for p in parts}
 
     def _last(
         self, last: dict[tuple[str, str], dict[str, Any]], pipeline: str, letter: str, build_id: str, label: str
@@ -635,28 +649,40 @@ class ManualResults:
         """A formal version runs in production, so a listed file may only be left out with a written reason."""
         if not self._template().is_formal(order.version_name):
             return {}
-        absent: set[str] = set()
-        for pipeline, _, source, _, _ in wanted:
-            endings = shape.pipeline(pipeline).listed
-            if endings:
-                try:
-                    absent |= absent_from_archive(order.plan, endings, zip_names(source))
-                except (zipfile.BadZipFile, PathTraversalError) as exc:
-                    raise ValueError(f"{shape.pipeline(pipeline).name}的产物读不出来：{exc}") from exc
-        if not absent:
+        what: list[str] = []
+        for p in shape.pipelines:
+            if not p.listed:
+                continue
+            wants = "、".join(p.listed)
+            # Nothing handed over counts as an empty archive: perhaps the ticket was forgotten too.
+            given = [source for pipeline, _, source, _, _ in wanted if pipeline == p.id]
+            try:
+                insides = [zip_names(source) for source in given] or [[]]
+            except (zipfile.BadZipFile, PathTraversalError) as exc:
+                raise ValueError(f"{p.name}的产物读不出来：{exc}") from exc
+            absent = sorted({x for inside in insides for x in absent_from_archive(order.plan, p.listed, inside)})
+            if absent and given:
+                what.append(f"“{p.name}”里没有找到程序清单上的 {'、'.join(absent)}")
+            elif absent:
+                what.append(f"程序清单上有 {'、'.join(absent)}，却没有“{p.name}”，{p.kind}备单号可能漏填了")
+            elif given and not bare_names(listed_files(order.plan), p.listed):
+                what.append(f"程序清单里一个 {wants} 文件都没有写，没法核对“{p.name}”")
+        if not what:
             return {}
         reason = reason.strip()[:500]
         if not reason:
             raise ValueError(
-                f"正式版本的包里没有找到程序清单上的 {'、'.join(sorted(absent))}。请核对是不是拿了增量包或旧包，"
-                "换成整个批次的全量包；确实不用出，就在“写明原因”那一格写清楚，放行人会看到"
+                f"正式版本要和程序清单对得上：{'；'.join(what)}。请核对汇总单，包要用整个批次的全量包，不是增量包或旧包；"
+                "确实没有问题，就在“写明原因”那一格写清楚，放行人会看到"
             )
-        return {"files": sorted(absent), "reason": reason}
+        return {"what": what, "reason": reason}
 
     @staticmethod
     def _refuse_old_artifact(order: Order, parts: list[dict[str, Any]], pipelines: set[str]) -> None:
         """Another build number with the very same archive: the old file was picked again."""
-        old = {(p["pipeline"], p["letter"]): p for p in order.plan.get("build", {}).get("parts", [])}
+        # After going back to the list there is no build any more, only what is remembered of it.
+        parts_before = order.plan.get("build", {}).get("parts") or order.plan.get("last_build", [])
+        old = {(p["pipeline"], p["letter"]): p for p in parts_before}
         for part in parts:
             last = old.get((part["pipeline"], part["letter"]))
             if part["pipeline"] not in pipelines or not last or last["build_id"] == part["build_id"]:

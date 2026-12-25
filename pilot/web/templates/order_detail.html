@@ -111,7 +111,7 @@
               <tr>
                 <td><strong>{{ item }}</strong></td>
                 <td>
-                  <form class="form-inline rp-item-form" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}" data-item="{{ item }}">
+                  <form class="form-inline rp-item-form" data-order-id="{{ order.id }}" data-round="{{ order.plan.get("sent_back", 0) }}" data-task-id="{{ open_task.id }}" data-item="{{ item }}">
                     {% if ticked.get(item) %}
                     <span class="badge badge-ok">已核对</span> {{ ticked[item].who }}
                     <span class="order-meta">{{ ticked[item].by }} 记于 {{ ticked[item].at | local_time }}</span>
@@ -130,7 +130,7 @@
         </div>
         {% endif %}
         {% set left = items | reject("in", ticked | default({})) | list if items else [] %}
-        <form class="form-inline rp-task-form" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}" style="margin-top:12px">
+        <form class="form-inline rp-task-form" data-order-id="{{ order.id }}" data-round="{{ order.plan.get("sent_back", 0) }}" data-task-id="{{ open_task.id }}" style="margin-top:12px">
           <input class="input" style="flex:1" data-field="result" aria-label="结果" type="text" maxlength="500" placeholder="{{ '补充说明（可不填）' if items else '结果，例如单号或“已确认”' }}"{% if not items %} required{% endif %} autocomplete="off">
           <button class="btn" type="submit"{% if left %} disabled{% endif %}>{{ "还差 " ~ left | length ~ " 个任务" if left else "已完成" }}</button>
         </form>
@@ -257,7 +257,7 @@
             </fieldset>
             {% endfor %}
             {% if asks_for_reason %}
-            <label>程序清单上有、数据库包里却没有的文件，确实不用出时写明原因（放行人会看到）
+            <label>程序清单和产物对不上、但确实没有问题时，写明原因（放行人会看到）
               <input class="input" type="text" data-field="lacking_reason" maxlength="500" autocomplete="off">
             </label>
             {% endif %}
