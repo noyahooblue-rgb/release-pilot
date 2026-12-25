@@ -323,6 +323,15 @@ class OrderStore:
             for r in rows
         ]
 
+    def times_reopened(self, order_id: str) -> int:
+        """How often the order has left NEEDS_ACTION."""
+        with self._db.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM order_transitions WHERE order_id = ? AND from_stage = ?",
+                (order_id, Stage.NEEDS_ACTION.value),
+            ).fetchone()
+        return int(row[0])
+
     def transition(
         self,
         order_id: str,
@@ -701,12 +710,15 @@ class OrderStore:
             advice = "可以重试，让程序再做一遍；也可以改成人工完成"
             if step == Stage.BUILD.value and kept:
                 advice = f"现在用的是构建 {'、'.join(kept)}；要换一次构建，点“重新构建”"
+            by_hand_message = "已退回到这一步，请改正后重新提交"
+            if step == Stage.BUILD.value and cur.plan.get("build", {}).get("filled_by"):
+                by_hand_message += "。上次交的产物不再保留，没改的也要重新上传"
             moves: list[tuple[Stage, str, str]] = [
                 (Stage(step), "", ""),
                 (
                     Stage.NEEDS_ACTION,
                     MANUAL_STEP if by_hand else SENT_BACK,
-                    "已退回到这一步，请改正后重新提交"
+                    by_hand_message
                     if by_hand
                     else f"已退回到这一步。{advice}",
                 ),

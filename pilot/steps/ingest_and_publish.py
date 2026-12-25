@@ -103,13 +103,15 @@ def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) ->
     The relay refuses a changed file but keeps one that the new package no longer has, and sealing
     would take it in. This platform never removes anything there, so a person has to.
     """
-    for part in parts:
-        if _is_unsealed(relay, part["target_path"]):
-            raise _StopError(
-                "RELAY_OLD_CONTENT",
-                f"中转站里还是上一次的 {part['folder']}，还没有封版。请中转站的系统管理员先在页面上删掉这个版本目录，再点重试",
-                {"target_path": part["target_path"]},
-            )
+    old = [part for part in parts if _is_unsealed(relay, part["target_path"])]
+    if old:
+        names = "、".join(str(part["folder"]) for part in old)
+        raise _StopError(
+            "RELAY_OLD_CONTENT",
+            f"中转站里还是上一次的 {names}，还没有封版。"
+            f"请中转站的系统管理员先在页面上删掉{'这个版本目录' if len(old) == 1 else f'这 {len(old)} 个版本目录'}，再点重试",
+            {"target_path": [part["target_path"] for part in old]},
+        )
 
 
 def _refuse_sealing_others(
