@@ -16,7 +16,9 @@
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.detail || data.message || "操作失败（HTTP " + resp.status + "）");
+      const err = new Error(data.detail || data.message || "操作失败（HTTP " + resp.status + "）");
+      err.question = data.question; // the server wants a yes before it goes on
+      throw err;
     }
     return data;
   }
@@ -67,11 +69,16 @@
         return;
       }
       try {
-        const order = await postJson("/api/orders", {
+        const wanted = {
           version_name,
           plan: batch ? { batch } : {},
           letters: letters.length ? [...letters].filter((x) => x.checked).map((x) => x.value) : null,
+        };
+        const order = await postJson("/api/orders", { ...wanted, ask: true }).catch((err) => {
+          if (!err.question) throw err;
+          return window.confirm(err.question) ? postJson("/api/orders", wanted) : null;
         });
+        if (!order) return;
         showToast(toast, "已创建发版单：" + order.id, false);
         window.location.href = "/orders/" + encodeURIComponent(order.id);
       } catch (err) {
@@ -140,8 +147,90 @@
     });
   }
 
+  // What was typed and not sent yet survives a reload and a closed browser, on this computer only.
+  // ``round`` changes when the order was sent back, so that an old text does not come back with it.
+  function keepDraft(form, step, round) {
+    const key = "rp-draft:" + form.dataset.orderId + ":" + step;
+    const fields = [...form.querySelectorAll("[data-field], [data-build-id], [data-without], select[data-letter]")]
+      .filter((el) => !el.readOnly && el.type !== "hidden" && !["helper_checked", "confirmed", "unverified_ok"]
+        .includes(el.dataset.field)); // a person says these about what is there now, not about last time
+    const names = fields.map((el) => {
+      const group = el.closest("[data-pipeline]");
+      const { field, letter, without } = el.dataset;
+      return [group ? group.dataset.pipeline : "", field || letter || without || "", el.tagName, el.type].join("|");
+    });
+    const value = (el) => (el.type === "checkbox" ? el.checked : el.value);
+    // The server's own text: when that changed, what was typed belongs to something else.
+    const start = fields.map((el) => {
+      if (el.type === "checkbox") return el.defaultChecked;
+      if (el.tagName === "SELECT") return ([...el.options].find((o) => o.defaultSelected) || el.options[0]).value;
+      return el.defaultValue;
+    });
+    let kept = null;
+    try {
+      kept = JSON.parse(localStorage.getItem(key) || "null");
+    } catch (_e) {
+      /* unreadable: start afresh */
+    }
+    const restored = [];
+    if (kept && kept.round === round) {
+      fields.forEach((el, i) => {
+        const was = kept.fields[names[i]];
+        if (!was || was[0] !== start[i] || was[1] === start[i]) return;
+        if (el.tagName === "SELECT" && ![...el.options].some((o) => o.value === was[1])) return;
+        if (el.type === "checkbox") el.checked = was[1];
+        else el.value = was[1];
+        restored.push(el);
+      });
+    }
+    form.addEventListener("input", () => {
+      const now = {};
+      fields.forEach((el, i) => {
+        if (value(el) !== start[i]) now[names[i]] = [start[i], value(el)];
+      });
+      try {
+        localStorage.setItem(key, JSON.stringify({ round, fields: now }));
+      } catch (_e) {
+        /* no room or not allowed: then there is no draft */
+      }
+    });
+    return { restored: restored.length, drop: () => localStorage.removeItem(key) };
+  }
+
   const manualForm = document.getElementById("rp-manual-form");
   if (manualForm) {
+    const draft = keepDraft(manualForm, manualForm.dataset.step, manualForm.dataset.round);
+    if (draft.restored) {
+      const note = document.createElement("div");
+      note.className = "alert alert-ok";
+      note.textContent = "已带出上次填了还没提交的内容。选过的本地文件要重新选。";
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "btn btn-secondary btn-sm";
+      clear.style.marginLeft = "10px";
+      clear.textContent = "不要了，清空";
+      clear.addEventListener("click", () => {
+        draft.drop();
+        window.location.reload();
+      });
+      note.append(clear);
+      manualForm.prepend(note);
+    }
+    const sent = new Map(); // picker -> [file, name]: a refused form does not upload the same file again
+    const uploadOnce = async (picker, file, name) => {
+      try {
+        await file.slice(0, 1).arrayBuffer();
+      } catch (_e) {
+        // The file on the disk is another one than when it was picked; the browser refuses to read it.
+        throw new Error(file.name + " 选好之后又变过，或者已经不在原处，请重新选一次");
+      }
+      const before = sent.get(picker);
+      if (before && before[0] === file) return;
+      const toast = document.getElementById("rp-manual-toast");
+      await uploadFile(manualForm.dataset.orderId, file, (pct) =>
+        showToast(toast, "正在上传 " + file.name + "：" + pct + "%", false), name);
+      if (!picker.multiple) sent.set(picker, [file, name]);
+    };
     // Values to copy into another system: one click selects the whole of it.
     manualForm.querySelectorAll("input[readonly], textarea[readonly]").forEach((el) => {
       el.addEventListener("click", () => el.select());
@@ -166,8 +255,7 @@
             if (!file) continue;
             // The archives of two sub-versions often have the same file name.
             const name = [group.dataset.pipeline, picker.dataset.letter, file.name].filter(Boolean).join("_");
-            await uploadFile(manualForm.dataset.orderId, file, (pct) =>
-              showToast(toast, "正在上传 " + file.name + "：" + pct + "%", false), name);
+            await uploadOnce(picker, file, name);
             files[picker.dataset.letter] = name;
           }
           data.builds = data.builds || {};
@@ -179,8 +267,7 @@
         }
         const picker = data.builds ? null : manualForm.querySelector('input[type="file"]');
         for (const file of picker ? picker.files : []) {
-          await uploadFile(manualForm.dataset.orderId, file, (pct) =>
-            showToast(toast, "正在上传 " + file.name + "：" + pct + "%", false));
+          await uploadOnce(picker, file, file.name);
           if (!picker.multiple) data.file = file.name;
         }
         showToast(toast, "正在核对", false);
@@ -188,6 +275,7 @@
           step: manualForm.dataset.step,
           data,
         });
+        draft.drop();
         window.location.reload();
       } catch (err) {
         button.disabled = false;
@@ -196,15 +284,48 @@
     });
   }
 
+  document.querySelectorAll(".rp-item-form").forEach((form) => {
+    const input = form.querySelector("input");
+    const draft = input && keepDraft(form, form.dataset.taskId + ":" + form.dataset.item, form.dataset.round);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!input && !window.confirm("撤回“" + form.dataset.item + "”的核对记录吗？")) return;
+      try {
+        await postJson(
+          "/api/orders/" + encodeURIComponent(form.dataset.orderId) +
+            "/tasks/" + encodeURIComponent(form.dataset.taskId) + "/items",
+          { item: form.dataset.item, who: input ? input.value : "", round: Number(form.dataset.round) },
+        );
+        if (draft) draft.drop();
+        window.location.reload();
+      } catch (err) {
+        showToast(form.nextElementSibling, err.message, true);
+      }
+    });
+  });
+
+  const copyNotice = document.getElementById("rp-copy-notice");
+  if (copyNotice) {
+    copyNotice.addEventListener("click", () => {
+      const text = document.getElementById("rp-notice");
+      text.select();
+      // navigator.clipboard is missing here: inside the company the page comes over plain http.
+      const done = document.execCommand("copy");
+      showToast(text.nextElementSibling, done ? "已复制，可以粘贴到聊天工具里发出去" : "复制不了，文字已选中，请按 Ctrl+C", !done);
+    });
+  }
+
   document.querySelectorAll(".rp-task-form").forEach((taskForm) => {
+    const draft = keepDraft(taskForm, taskForm.dataset.taskId, taskForm.dataset.round);
     taskForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         await postJson(
           "/api/orders/" + encodeURIComponent(taskForm.dataset.orderId) +
             "/tasks/" + encodeURIComponent(taskForm.dataset.taskId),
-          { result: taskForm.querySelector("input").value },
+          { result: taskForm.querySelector("input").value, round: Number(taskForm.dataset.round) },
         );
+        draft.drop();
         window.location.reload();
       } catch (err) {
         showToast(taskForm.nextElementSibling, err.message, true);

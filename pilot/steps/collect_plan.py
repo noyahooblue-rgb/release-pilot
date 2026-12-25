@@ -177,7 +177,7 @@ def run_collect_plan(
     # What was set when the order was opened, and what people confirmed, outlives a new collection.
     kept: dict[str, Any] = {
         k: order.plan[k]
-        for k in ("batch", "sub_versions", "target_orders", "tasks", "files", *SENT_BACK_MARKS)
+        for k in ("batch", "sub_versions", "target_orders", "tasks", "task_items", "files", *SENT_BACK_MARKS)
         if k in order.plan
     }
     plan: dict[str, Any] = {

@@ -8,6 +8,7 @@ import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -33,7 +34,10 @@ from pilot.core.helper import FIELDS, QUERY, HelperDesk
 from pilot.core.human_steps import (
     AFTER_PUBLISH,
     HUMAN_TASK,
+    MANUAL_STEP,
     MANUAL_STEPS,
+    SENT_BACK,
+    items_of,
     next_tasks,
     open_tasks,
     result_fillers,
@@ -54,10 +58,12 @@ from pilot.core.state_machine import (
     Stage,
     is_stale_build,
 )
+from pilot.steps.batches import batch_doubt, batch_question, known_batches
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 from pilot.steps.formal_version import functional_order, later_versions, refuse_outdated
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
-from pilot.steps.manual_results import COLUMNS, entries_text, version_digest
+from pilot.steps.manual_results import COLUMNS, KEEP_LAST, entries_text, version_digest
+from pilot.steps.notices import notice_for, reachable
 from pilot.steps.sub_versions import ReleaseShape, order_versions, package_parts
 from pilot.steps.summary_plan import EMPTY_FORM, build_parameters, full_parameters
 from pilot.web.helper_routes import AGENT_PREFIX, helper_router
@@ -92,8 +98,15 @@ STAGE_LABELS: dict[str, str] = {
     Stage.PENDING_APPROVAL.value: "待审批放行",
     Stage.PUBLISHING.value: "发布中",
     Stage.PUBLISHED.value: "已完成",
-    Stage.NEEDS_ACTION.value: "需人工介入",
+    Stage.NEEDS_ACTION.value: "出错停下",
     Stage.CANCELLED.value: "已中止",
+}
+
+#: Reasons to stop that are part of the plan: nothing went wrong.
+YOUR_TURN = {
+    MANUAL_STEP: "等人填结果",
+    HUMAN_TASK: "等人完成事项",
+    SENT_BACK: "已退回，等人改正",
 }
 
 PIPELINE_STAGES: list[tuple[str, str]] = [
@@ -146,6 +159,7 @@ STEP_RESULT_KEYS = frozenset(
     {"sub_versions", "approval", "tasks", "files", "tickets", "release_tasks", "material_check", "build", "package"}
     | {"ingest", "publish", "form", "summary_input", "formal", "formal_version", "batch_added"}
     | {"same_build_as", "taken_list", "later_ignored", "held_back", "full_kinds", "used_archives", "sealed_before"}
+    | {"last_build", "task_items", "batch_doubt"}
 )
 
 
@@ -159,6 +173,8 @@ class CreateOrderRequest(BaseModel):
     plan: dict[str, Any] = {}
     #: Which sub-versions to release, where the site has several; None: all of them.
     letters: list[str] | None = None
+    #: Whether to ask back when the batch looks mistyped, instead of only telling the approver.
+    ask: bool = False
 
 
 class ApproveOrderRequest(BaseModel):
@@ -194,6 +210,15 @@ class ManualResultRequest(BaseModel):
 
 class TaskResultRequest(BaseModel):
     result: str
+    #: ``sent_back`` of the page the person is looking at
+    round: int | None = None
+
+
+class ItemTickRequest(BaseModel):
+    item: str
+    #: Who checked it; empty takes the record back.
+    who: str = ""
+    round: int
 
 
 class JudgeSettingRequest(BaseModel):
@@ -302,14 +327,28 @@ def _is_same_origin(header_url: str, request: Request) -> bool:
     return req_name in loopbacks and hdr_name in loopbacks and req_port == hdr_port
 
 
-def _stage_badge_class(stage_val: str) -> str:
-    if stage_val == Stage.PUBLISHED.value:
+def _stage_label(order: Order) -> str:
+    if order.stage == Stage.NEEDS_ACTION and order.reason_code in YOUR_TURN:
+        return "等你操作"
+    return STAGE_LABELS.get(order.stage.value, order.stage.value)
+
+
+def _stage_badge_class(order: Order) -> str:
+    if order.stage == Stage.PUBLISHED:
         return "badge-ok"
-    if stage_val in {Stage.NEEDS_ACTION.value, Stage.CANCELLED.value}:
-        return "badge-danger"
-    if stage_val == Stage.PENDING_APPROVAL.value:
+    if order.stage == Stage.PENDING_APPROVAL or order.reason_code in YOUR_TURN:
         return "badge-warn"
+    if order.stage in (Stage.NEEDS_ACTION, Stage.CANCELLED):
+        return "badge-danger"
     return ""
+
+
+def _local_time(stamp: str) -> str:
+    """A stored UTC time on the clock of this computer, which stands in the same office as its users."""
+    try:
+        return datetime.fromisoformat(stamp).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return stamp
 
 
 def create_app(config: PilotConfig | None = None) -> FastAPI:
@@ -321,6 +360,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     services.start_background()
 
     templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
+    templates.env.filters["local_time"] = _local_time
     static_dir = WEB_DIR / "static"
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -430,6 +470,15 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         except (OSError, ValueError, yaml.YAMLError):
             return True
 
+    def asks_for_reason(order: Order) -> bool:
+        """Whether the archives are compared with the list of files strictly, as for a formal version."""
+        shape = shape_for_page()
+        return shape is not None and any(p.listed for p in shape.pipelines) and is_formal(order)
+
+    def relay_address() -> str:
+        meta = next((m for m in services.credentials.list_meta() if m.system == "version_relay"), None)
+        return reachable(meta.endpoint) if meta else ""
+
     def parameters_for_page(order: Order) -> list[tuple[str, list[tuple[str, str]]]]:
         """What to type into the build platform; of a version that another build brings along, only the rest."""
         if order.plan.get("same_build_as"):
@@ -461,7 +510,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             "active": sum(
                 1 for o in orders if o.stage not in {Stage.PUBLISHED, Stage.CANCELLED, Stage.NEEDS_ACTION}
             ),
-            "needs_action": sum(1 for o in orders if o.stage == Stage.NEEDS_ACTION),
+            "your_turn": sum(1 for o in orders if o.stage == Stage.NEEDS_ACTION and o.reason_code in YOUR_TURN),
+            "failed": sum(1 for o in orders if o.stage == Stage.NEEDS_ACTION and o.reason_code not in YOUR_TURN),
             "pending_approval": sum(1 for o in orders if o.stage == Stage.PENDING_APPROVAL),
             "done": sum(1 for o in orders if o.stage == Stage.PUBLISHED),
         }
@@ -472,7 +522,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             summary=summary,
             can_approve=can_approve,
             can_manage_credentials=can_manage_credentials,
-            stage_labels=STAGE_LABELS,
+            stage_label=_stage_label,
+            step_names=STEP_NAMES,
+            batches=known_batches(orders),
             stage_badge_class=_stage_badge_class,
             two_person_required=services.orders.two_person_required(),
             needs_batch=bool(cfg.relay_project),
@@ -533,6 +585,11 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             )
             if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
             else [],
+            items_of=items_of,
+            notice=notice_for(order, cfg, page=reachable(str(request.base_url)), relay=relay_address()),
+            last_archives=services.pipeline.manual.last_archives(order) if waiting_at == Stage.BUILD.value else {},
+            keep_last=KEEP_LAST,
+            asks_for_reason=waiting_at == Stage.BUILD.value and asks_for_reason(order),
             entry_columns=COLUMNS,
             helper_ready=helper_ready,
             helper_job=services.helper.latest(sess.username, order_id=order_id, kinds=(QUERY,))
@@ -561,6 +618,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             can_approve=can_approve,
             can_manage_credentials=can_manage_credentials,
             stage_labels=STAGE_LABELS,
+            stage_label=_stage_label,
+            your_turn=YOUR_TURN,
             pipeline_stages=PIPELINE_STAGES,
             stage_badge_class=_stage_badge_class,
         )
@@ -647,13 +706,22 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     def api_create_order(
         body: CreateOrderRequest,
         rp_session: str | None = Cookie(default=None),
-    ) -> dict[str, Any]:
+    ) -> Any:
         sess = require_session(rp_session)
         written_by_steps = STEP_RESULT_KEYS & body.plan.keys()
         if written_by_steps:
             raise HTTPException(status_code=400, detail=f"开单时不能带步骤结果：{'、'.join(sorted(written_by_steps))}")
         try:
             plan = dict(body.plan)
+            batch = str(plan.get("batch", "")).strip()
+            if batch:
+                known = known_batches(services.orders.list_orders(limit=500))
+                question = batch_question(body.version_name, batch, known) if body.ask else ""
+                if question:
+                    return JSONResponse(status_code=409, content={"detail": question, "question": question})
+                doubt = batch_doubt(body.version_name, batch)
+                if doubt:
+                    plan["batch_doubt"] = doubt
             shape = services.pipeline.package_template().shape
             if shape is not None:
                 plan["sub_versions"] = [asdict(v) for v in shape.names(body.version_name.strip(), body.letters)]
@@ -772,11 +840,27 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         sess = require_session(rp_session)
         with order_errors():
             order = services.orders.finish_task(
-                order_id, task_id, actor=sess.username, result=body.result
+                order_id, task_id, actor=sess.username, result=body.result, seen_round=body.round
             )
         if order.stage in RUNNABLE_STAGES:
             services.executor.submit(order_id, actor=sess.username)
         return asdict(order)
+
+    @app.post("/api/orders/{order_id}/tasks/{task_id}/items")
+    def api_tick_item(
+        order_id: str,
+        task_id: str,
+        body: ItemTickRequest,
+        rp_session: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        """One item of a task that is recorded for every requirement of the release."""
+        sess = require_session(rp_session)
+        with order_errors():
+            return asdict(
+                services.orders.tick_item(
+                    order_id, task_id, body.item, actor=sess.username, who=body.who, seen_round=body.round
+                )
+            )
 
     @app.put("/api/orders/{order_id}/files/{name}", status_code=201)
     async def api_hand_over_file(

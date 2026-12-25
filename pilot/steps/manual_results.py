@@ -21,6 +21,7 @@ from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, 
 from pilot.steps.collect_plan import merge_and_check_entries
 from pilot.steps.formal_version import (
     check_formal_name,
+    functional_order,
     refuse_outdated,
     take_over,
     with_whole_batch,
@@ -41,6 +42,9 @@ from pilot.steps.sub_versions import (
     wrong_archive_name,
 )
 from pilot.steps.summary_plan import (
+    absent_from_archive,
+    bare_names,
+    listed_files,
     missing_documents,
     refuse_other_folders,
     refuse_wrong_sources,
@@ -55,6 +59,10 @@ _COMMIT_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 
 #: ``folder.status_key`` of a version whose files are all in the artifact repository.
 UPLOADED = "uploaded"
+
+#: Instead of a file name: the archive that this order had in that place before it was sent back.
+#: No uploaded file can have this name.
+KEEP_LAST = "*last*"
 
 RelayFactory = Callable[[], VersionRelayClient]
 
@@ -493,6 +501,8 @@ class ManualResults:
         inbox = self.inbox(order.id)
         ids: dict[str, str] = {}
         wanted: list[tuple[str, str, Path, str, str]] = []
+        last = self.last_archives(order)
+        kept: dict[tuple[str, str], dict[str, Any]] = {}
         without: list[dict[str, str]] = []
         for p in shape.pipelines:
             item = given.get(p.id) or {}
@@ -525,7 +535,11 @@ class ManualResults:
                 if not files.get(letter):
                     hint = "；确实不涉及就勾上“不涉及”" if p.each and p.kind else ""
                     raise ValueError(f"还缺{label}的产物{hint}")
-                source, uploader = inbox.existing(files[letter], order.plan)
+                if files[letter] == KEEP_LAST:
+                    source, files[letter], uploader = self._last(last, p.id, letter, build_id, label)
+                    kept[p.id, letter] = last[p.id, letter]
+                else:
+                    source, uploader = inbox.existing(files[letter], order.plan)
                 if not zipfile.is_zipfile(source):
                     raise ValueError(f"{label}的产物必须是完整的 zip 文件")
                 built_as = str(order.plan.get("same_build_as", ""))
@@ -538,13 +552,23 @@ class ManualResults:
         refuse_outdated(self._store, order, ids)
         if not ids:
             raise ValueError("还没有填任何一条流水线的构建编号和产物")
-        if len({name for *_, name, _ in wanted}) != len(wanted):
+        new = [w for w in wanted if (w[0], w[1]) not in kept]
+        if len({name for *_, name, _ in new}) != len(new):
             raise ValueError("同一个文件选了两次，每个位置要各传各的产物")
+        lacking = self._absent_files(order, wanted, shape, str(data.get("lacking_reason", "")))
         self._artifacts.mkdir(parents=True, exist_ok=True)
+        theirs = self._functional_archives(order)
         copies: list[Path] = []
-        parts: list[dict[str, str]] = []
+        parts: list[dict[str, Any]] = []
         try:
             for pipeline, letter, source, given_name, uploader in wanted:
+                if (pipeline, letter) in kept:
+                    name = shape.pipeline(pipeline).name
+                    part = {**kept[pipeline, letter], "name": name, "kept": True}
+                    if part.get("theirs") and part["theirs"] != theirs.get((pipeline, letter)):
+                        part["theirs_changed"] = True
+                    parts.append(part)
+                    continue
                 # Hash the platform's own copy: the file in the inbox can still be changed by others.
                 copies.append(self._artifacts / f"{order.id}_manual_{uuid.uuid4().hex[:8]}.zip")
                 shutil.copyfile(source, copies[-1])
@@ -558,11 +582,12 @@ class ManualResults:
                         "artifact_sha256": sha256_stream(copies[-1])[1],
                         "artifact_by": uploader,
                         "given_name": given_name,
+                        **({"theirs": theirs[pipeline, letter]} if (pipeline, letter) in theirs else {}),
                     }
                 )
             self._refuse_old_artifact(order, parts, {p.id for p in shape.pipelines if p.required})
             used_archives = self._used_archives(order, parts, shape)
-            used = {name for *_, name, _ in wanted}
+            used = {name for *_, name, _ in new}
             done = self._store.complete_by_hand(
                 order,
                 Stage.BUILD,
@@ -574,6 +599,7 @@ class ManualResults:
                         "filled_by": actor,
                         "parts": parts,
                         "without": without,
+                        **({"lacking": lacking} if lacking else {}),
                     },
                     "used_archives": used_archives,
                     "files": {k: v for k, v in order.plan["files"].items() if k not in used},
@@ -584,15 +610,79 @@ class ManualResults:
             for copy in copies:
                 copy.unlink(missing_ok=True)
             raise
-        for _, _, source, _, _ in wanted:
+        for _, _, source, _, _ in new:
             with contextlib.suppress(OSError):  # the platform's own copies are the ones that count
                 source.unlink()
         return done
 
+    def last_archives(self, order: Order) -> dict[tuple[str, str], dict[str, Any]]:
+        """(pipeline, letter) -> the archive that the order had there before, if it is still on the disk."""
+        return {
+            (str(p["pipeline"]), str(p["letter"])): {k: v for k, v in p.items() if k not in ("kept", "used_before", "theirs_changed")}
+            for p in order.plan.get("last_build", [])
+            if (self._artifacts / Path(str(p["artifact_file"])).name).is_file()
+        }
+
+    def _functional_archives(self, order: Order) -> dict[tuple[str, str], str]:
+        """(pipeline, letter) -> hash of the archive in the functional version that a formal one goes with."""
+        other = functional_order(self._store, order) if order.plan.get("same_build_as") else None
+        parts = other.plan.get("build", {}).get("parts", []) if other else []
+        return {(str(p["pipeline"]), str(p["letter"])): str(p["artifact_sha256"]) for p in parts}
+
+    def _last(
+        self, last: dict[tuple[str, str], dict[str, Any]], pipeline: str, letter: str, build_id: str, label: str
+    ) -> tuple[Path, str, str]:
+        """(file, its given name, who gave it). Whether it still fits the list is asked with all the others."""
+        part = last.get((pipeline, letter))
+        if part is None:
+            raise ValueError(f"{label}上次的产物已经不在了，请重新上传")
+        if part["build_id"] != build_id:
+            raise ValueError(f"{label}沿用的是构建 {part['build_id']} 的产物，构建编号要填 {part['build_id']}；换了构建就上传新的产物")
+        path = self._artifacts / Path(str(part["artifact_file"])).name
+        if sha256_stream(path)[1] != part["artifact_sha256"]:
+            raise ValueError(f"{label}上次的产物被改动过，请重新上传")
+        return path, str(part.get("given_name", "")), str(part["artifact_by"])
+
+    def _absent_files(
+        self, order: Order, wanted: list[tuple[str, str, Path, str, str]], shape: ReleaseShape, reason: str
+    ) -> dict[str, Any]:
+        """A formal version runs in production, so a listed file may only be left out with a written reason."""
+        if not self._template().is_formal(order.version_name):
+            return {}
+        what: list[str] = []
+        for p in shape.pipelines:
+            if not p.listed:
+                continue
+            wants = "、".join(p.listed)
+            # Nothing handed over counts as an empty archive: perhaps the ticket was forgotten too.
+            given = [source for pipeline, _, source, _, _ in wanted if pipeline == p.id]
+            try:
+                insides = [zip_names(source) for source in given] or [[]]
+            except (zipfile.BadZipFile, PathTraversalError) as exc:
+                raise ValueError(f"{p.name}的产物读不出来：{exc}") from exc
+            absent = sorted({x for inside in insides for x in absent_from_archive(order.plan, p.listed, inside)})
+            if absent and given:
+                what.append(f"“{p.name}”里没有找到程序清单上的 {'、'.join(absent)}")
+            elif absent:
+                what.append(f"程序清单上有 {'、'.join(absent)}，却没有“{p.name}”，{p.kind}备单号可能漏填了")
+            elif given and not bare_names(listed_files(order.plan), p.listed):
+                what.append(f"程序清单里一个 {wants} 文件都没有写，没法核对“{p.name}”")
+        if not what:
+            return {}
+        reason = reason.strip()[:500]
+        if not reason:
+            raise ValueError(
+                f"正式版本要和程序清单对得上：{'；'.join(what)}。请核对汇总单，包要用整个批次的全量包，不是增量包或旧包；"
+                "确实没有问题，就在“写明原因”那一格写清楚，放行人会看到"
+            )
+        return {"what": what, "reason": reason}
+
     @staticmethod
-    def _refuse_old_artifact(order: Order, parts: list[dict[str, str]], pipelines: set[str]) -> None:
+    def _refuse_old_artifact(order: Order, parts: list[dict[str, Any]], pipelines: set[str]) -> None:
         """Another build number with the very same archive: the old file was picked again."""
-        old = {(p["pipeline"], p["letter"]): p for p in order.plan.get("build", {}).get("parts", [])}
+        # After going back to the list there is no build any more, only what is remembered of it.
+        parts_before = order.plan.get("build", {}).get("parts") or order.plan.get("last_build", [])
+        old = {(p["pipeline"], p["letter"]): p for p in parts_before}
         for part in parts:
             last = old.get((part["pipeline"], part["letter"]))
             if part["pipeline"] not in pipelines or not last or last["build_id"] == part["build_id"]:
@@ -631,7 +721,7 @@ class ManualResults:
                     if other.id == order.id or other.stage == Stage.CANCELLED:
                         # Right when only the code changed, wrong when the SQL did: people are told.
                         for part in parts:
-                            if part["pipeline"] == mine["pipeline"]:
+                            if part["pipeline"] == mine["pipeline"] and not part.get("kept"):
                                 part["used_before"] = True
         return old + [x for x in new if x not in old]
 

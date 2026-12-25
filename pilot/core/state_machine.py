@@ -36,6 +36,7 @@ from pilot.core.human_steps import (
     HumanTask,
     batch_key,
     is_uploaded,
+    items_of,
     list_digest,
     next_tasks,
     open_tasks,
@@ -719,7 +720,11 @@ class OrderStore:
                 advice = f"现在用的是构建 {'、'.join(kept)}；要换一次构建，点“重新构建”"
             by_hand_message = "已退回到这一步，请改正后重新提交"
             if step == Stage.BUILD.value and cur.plan.get("build", {}).get("filled_by"):
-                by_hand_message += "。上次交的产物不再保留，没改的也要重新上传"
+                by_hand_message += (
+                    "。没有变的产物可以选“沿用上次的”，不用重新上传"
+                    if cur.plan["build"].get("parts")
+                    else "。上次交的产物不再保留，没改的也要重新上传"
+                )
             moves: list[tuple[Stage, str, str]] = [
                 (Stage(step), "", ""),
                 (
@@ -789,20 +794,29 @@ class OrderStore:
             )
             place()
 
-    def finish_task(self, order_id: str, task_id: str, *, actor: str, result: str) -> Order:
-        """Record a human task; the order goes on once the last one before its step is done."""
+    def finish_task(
+        self, order_id: str, task_id: str, *, actor: str, result: str, seen_round: int | None = None
+    ) -> Order:
+        """Record a human task; the order goes on once the last one before its step is done.
+
+        ``seen_round``: how often the order had been sent back when the person opened the page.
+        """
         note = self._clean_text(result.strip())
-        if not note or len(note) > 500:
+        if len(note) > 500:
             raise ValueError("请填写结果，最多 500 字")
         with self._db.transaction() as conn:
             cur = self._order_in_tx(conn, order_id)
-            at_step = cur.stage == Stage.NEEDS_ACTION and cur.reason_code == HUMAN_TASK
-            if not at_step and cur.stage != Stage.PUBLISHED:
-                raise InvalidTransitionError("现在没有等待人工完成的事项，请刷新页面")
-            before = cur.failed_stage if at_step else AFTER_PUBLISH
-            waiting = self.waiting_tasks(cur.plan, before)
-            if task_id not in {t.id for t in next_tasks(waiting)}:
-                raise InvalidTransitionError("这个事项已经记录过，或还没轮到，请刷新页面")
+            task = self._open_task(cur, task_id, seen_round)
+            at_step = cur.stage == Stage.NEEDS_ACTION
+            items = items_of(task, cur.plan)
+            ticked = cur.plan.get("task_items", {}).get(task_id, {})
+            left = [i for i in items if i not in ticked]
+            if left:
+                raise ValueError(f"还有 {len(left)} 个任务没有核对：{'、'.join(left)}")
+            if items:
+                note = "；".join([*(f"{i}：{ticked[i]['who']}" for i in items), *filter(None, [note])])
+            if not note:
+                raise ValueError("请填写结果，最多 500 字")
             done = {"by": actor, "at": utc_now_iso(), "result": note}
             tasks = {**cur.plan.get("tasks", {}), task_id: done}
             self._save_plan_in_tx(conn, order_id, {**cur.plan, "tasks": tasks})
@@ -825,6 +839,44 @@ class OrderStore:
                     external_ref=cur.external_ref,
                     evidence={"task": task_id, "actor": actor},
                 )
+        return self.get_order(order_id)
+
+    def _open_task(self, cur: Order, task_id: str, seen_round: int | None) -> HumanTask:
+        """The task, if a person may record it now, for the content that they had in front of them."""
+        if seen_round is not None and seen_round != int(cur.plan.get("sent_back", 0)):
+            raise InvalidTransitionError("你打开页面后这张单退回过，包已经换了，请刷新页面重新核对")
+        at_step = cur.stage == Stage.NEEDS_ACTION and cur.reason_code == HUMAN_TASK
+        if not at_step and cur.stage != Stage.PUBLISHED:
+            raise InvalidTransitionError("现在没有等待人工完成的事项，请刷新页面")
+        waiting = self.waiting_tasks(cur.plan, cur.failed_stage if at_step else AFTER_PUBLISH)
+        task = next((t for t in next_tasks(waiting) if t.id == task_id), None)
+        if task is None:
+            raise InvalidTransitionError("这个事项已经记录过，或还没轮到，请刷新页面")
+        return task
+
+    def tick_item(self, order_id: str, task_id: str, item: str, *, actor: str, who: str, seen_round: int) -> Order:
+        """Record who checked one item of a task; an empty ``who`` takes the record back."""
+        name = self._clean_text(who.strip())
+        if len(name) > 100:
+            raise ValueError("核对人最多 100 字")
+        with self._db.transaction() as conn:
+            cur = self._order_in_tx(conn, order_id)
+            if item not in items_of(self._open_task(cur, task_id, seen_round), cur.plan):
+                raise InvalidTransitionError("这张单里没有这个任务，请刷新页面")
+            every = cur.plan.get("task_items", {})
+            ticked = {k: v for k, v in every.get(task_id, {}).items() if k != item}
+            if name:
+                ticked[item] = {"who": name, "by": actor, "at": utc_now_iso()}
+            self._save_plan_in_tx(conn, order_id, {**cur.plan, "task_items": {**every, task_id: ticked}})
+            self._audit.record(
+                "manual_action",
+                actor=actor,
+                order_id=order_id,
+                action="tick_item" if name else "untick_item",
+                status_code=200,
+                detail={"task": task_id, "item": item, "who": name},
+                conn=conn,
+            )
         return self.get_order(order_id)
 
     def _save_plan_in_tx(self, conn: sqlite3.Connection, order_id: str, plan: dict[str, Any]) -> None:

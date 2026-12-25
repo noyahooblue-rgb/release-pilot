@@ -27,7 +27,13 @@ from pilot.steps.sub_versions import (
     place_files,
     wrong_archive_name,
 )
-from pilot.steps.summary_plan import DocumentRules, listed_files, load_document_rules
+from pilot.steps.summary_plan import (
+    DocumentRules,
+    absent_from_archive,
+    bare_names,
+    listed_files,
+    load_document_rules,
+)
 
 #: One relay path segment: no separators, no dot-segments, no control characters.
 _SEGMENT_RE = re.compile(r"[^/\\\x00-\x1f:*?\"<>|]{1,128}")
@@ -458,6 +464,24 @@ def _make_package(
             }
             for x in build.get("without", [])
         ]
+        kept = [f"“{p['name']}”{p['letter']}" for p in build.get("parts", []) if p.get("kept")]
+        if kept:
+            text = f"退回后沿用了上次的产物：{'、'.join(kept)}。这几个里面要是有改动，请退回换成新的"
+            warnings.append({"code": "KEPT_FROM_LAST", "message": text})
+        changed = [f"“{p['name']}”{p['letter']}" for p in build.get("parts", []) if p.get("theirs_changed")]
+        if changed:
+            text = f"功能版本后来换过 {'、'.join(changed)}，这个正式版本沿用的还是换之前配套的那个，请核对要不要一起换"
+            warnings.append({"code": "KEPT_BUT_CHANGED_THERE", "message": text})
+        lacking = build.get("lacking")
+        if lacking:
+            text = f"{'；'.join(lacking['what'])}。{build['filled_by']} 的说明：{lacking['reason']}"
+            warnings.append({"code": "LACKING_EXPLAINED", "message": text})
+        else:
+            for p in template.shape.pipelines:
+                absent = absent_from_archive(order.plan, p.listed, []) if p.listed and p.id not in used else []
+                if absent:
+                    text = f"程序清单上有 {_some(absent)}，但这次没有“{p.name}”，请核对{p.kind}备单号有没有漏填"
+                    warnings.append({"code": "LISTED_WITHOUT_ARCHIVE", "message": text})
     taken = {str(path).casefold() for path in known}
     for root in roots.values():
         _refuse_taken(root / "manifest.json", root, taken)
@@ -711,6 +735,10 @@ def _same_for_all(
     return [{"code": "SAME_CONTENT", "message": text}]
 
 
+def _some(names: list[str]) -> str:
+    return "、".join(names[:10]) + (f" 等 {len(names)} 个" if len(names) > 10 else "")
+
+
 def _compare_with_list(
     order: Order, name: str, endings: tuple[str, ...], inside: list[str]
 ) -> list[dict[str, Any]]:
@@ -720,24 +748,20 @@ def _compare_with_list(
     build arranges its files is not known for certain, so this only tells people to look.
     """
 
-    def bare(paths: list[str]) -> set[str]:
-        return {p.rsplit("/", 1)[-1] for p in paths if p.lower().endswith(tuple(e.lower() for e in endings))}
-
     if not endings:
         return []
-    listed = bare(listed_files(order.plan))
+    listed = bare_names(listed_files(order.plan), endings)
     if not listed:
         text = f"程序清单里没有 {'、'.join(endings)} 文件，没法核对“{name}”，请打开看一下是不是这次的"
         return [{"code": "NOT_COMPARED", "message": text}]
-    there = bare(inside)
+    there = bare_names(inside, endings)
     found = []
     for code, some, text in (
-        ("LISTED_FILE_ABSENT", listed - there, "里没有找到程序清单上的"),
+        ("LISTED_FILE_ABSENT", absent_from_archive(order.plan, endings, inside), "里没有找到程序清单上的"),
         ("FILE_NOT_LISTED", there - listed, "里有程序清单上没写的"),
     ):
         if some:
-            shown = "、".join(sorted(some)[:10]) + (f" 等 {len(some)} 个" if len(some) > 10 else "")
-            found.append({"code": code, "message": f"“{name}”{text} {shown}，请核对是不是拿了旧的包"})
+            found.append({"code": code, "message": f"“{name}”{text} {_some(sorted(some))}，请核对是不是拿了旧的包"})
     return found
 
 

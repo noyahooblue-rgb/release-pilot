@@ -32,11 +32,10 @@
         <div>
           <h2 style="margin:0">{{ order.version_name }}</h2>
           {% if sub_versions %}<div class="order-meta">子版本：{{ sub_versions | map(attribute="name") | join("、") }}</div>{% endif %}
-          <div class="order-meta">单号：{{ order.id }} · 创建人：{{ order.created_by }} · 检查点：{{ order.checkpoint or "无" }}</div>
+          <div class="order-meta">单号：{{ order.id }} · 创建人：{{ order.created_by }} · 开单时间：{{ order.created_at | local_time }}{% if order.plan.get("batch") %} · 批次：{{ order.plan.batch }}{% endif %}</div>
         </div>
         <div>
-          <span class="badge {{ stage_badge_class(order.stage.value) }}">{{ stage_labels.get(order.stage.value, order.stage.value) }}</span>
-          <span class="badge"{% if order.stage.value in ["COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "PACKAGE", "INGEST", "PUBLISHING"] %} data-rp-running="1"{% endif %}>{{ order.stage.value }}</span>
+          <span class="badge {{ stage_badge_class(order) }}"{% if order.stage.value in ["COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "PACKAGE", "INGEST", "PUBLISHING"] %} data-rp-running="1"{% endif %}>{{ stage_label(order) }}</span>
         </div>
       </div>
 
@@ -56,14 +55,17 @@
       </section>
     {% endif %}
 
+    {% if order.plan.get("batch_doubt") and order.stage.value not in ["PUBLISHED", "CANCELLED"] %}<section class="card"><div class="alert alert-warn">{{ order.plan.batch_doubt }}，请核对。填错了只能中止后重新开单。</div></section>{% endif %}
     {% if outdated %}<section class="card"><div class="alert alert-danger">{{ outdated }}</div></section>{% endif %}
 
     {% if order.stage.value == "NEEDS_ACTION" %}
       <section class="card" id="rp-needs-action-card">
         {% set planned = order.reason_code in ["MANUAL_STEP", "HUMAN_TASK"] %}
-        <h3>{{ "等你来做" if planned else "需人工介入" }}</h3>
-        <div class="alert {{ 'alert-warn' if planned else 'alert-danger' }}">
-          {% if not planned %}<strong>{{ order.reason_code or "NEEDS_ACTION" }}</strong>：{% endif %}{{ order.reason_message or "步骤执行受阻，请核对证据后处理。" }}
+        {% set fault = order.reason_code not in your_turn %}
+        <h3>{{ "这一步出错了" if fault else "等你操作" }}{% if step_names.get(order.failed_stage) %}：{{ step_names[order.failed_stage] }}{% endif %}</h3>
+        <div class="alert {{ 'alert-danger' if fault else 'alert-warn' }}">
+          {{ order.reason_message or "步骤执行受阻，请核对后处理。" }}
+          {% if fault and order.reason_code %}<div class="order-meta">问别人时请带上错误代码：{{ order.reason_code }}</div>{% endif %}
         </div>
         {# What may be done next depends on what is known about the build, not on the message above. #}
         {% set at_build = order.failed_stage == "BUILD" %}
@@ -98,22 +100,64 @@
       <section class="card">
         <h3>{{ open_task.name }}</h3>
         {% if open_task.how %}<p style="white-space:pre-line">{{ open_task.how }}</p>{% endif %}
-        <form class="form-inline rp-task-form" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}">
-          <input class="input" style="flex:1" aria-label="结果" type="text" maxlength="500" placeholder="结果，例如单号或“已确认”" required autocomplete="off">
-          <button class="btn" type="submit">已完成</button>
+        {% set items = items_of(open_task, order.plan) %}
+        {% if items %}
+        {% set ticked = order.plan.get("task_items", {}).get(open_task.id, {}) %}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>任务</th><th>谁核对的</th></tr></thead>
+            <tbody>
+              {% for item in items %}
+              <tr>
+                <td><strong>{{ item }}</strong></td>
+                <td>
+                  <form class="form-inline rp-item-form" data-order-id="{{ order.id }}" data-round="{{ order.plan.get("sent_back", 0) }}" data-task-id="{{ open_task.id }}" data-item="{{ item }}">
+                    {% if ticked.get(item) %}
+                    <span class="badge badge-ok">已核对</span> {{ ticked[item].who }}
+                    <span class="order-meta">{{ ticked[item].by }} 记于 {{ ticked[item].at | local_time }}</span>
+                    <button class="btn btn-secondary btn-sm" type="submit">撤回</button>
+                    {% else %}
+                    <input class="input" data-field="who" aria-label="{{ item }} 是谁核对的" type="text" maxlength="100" placeholder="核对人" required autocomplete="off">
+                    <button class="btn btn-sm" type="submit">已核对</button>
+                    {% endif %}
+                  </form>
+                  <div class="toast"></div>
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        {% set left = items | reject("in", ticked | default({})) | list if items else [] %}
+        <form class="form-inline rp-task-form" data-order-id="{{ order.id }}" data-round="{{ order.plan.get("sent_back", 0) }}" data-task-id="{{ open_task.id }}" style="margin-top:12px">
+          <input class="input" style="flex:1" data-field="result" aria-label="结果" type="text" maxlength="500" placeholder="{{ '补充说明（可不填）' if items else '结果，例如单号或“已确认”' }}"{% if not items %} required{% endif %} autocomplete="off">
+          <button class="btn" type="submit"{% if left %} disabled{% endif %}>{{ "还差 " ~ left | length ~ " 个任务" if left else "已完成" }}</button>
         </form>
         <div class="toast"></div>
       </section>
     {% endfor %}{% endif %}
 
+    {% if session and notice %}
+      <section class="card" id="rp-notice-card">
+        <div class="card-head">
+          <h3>{{ notice.title }}</h3>
+          <button class="btn btn-secondary btn-sm" id="rp-copy-notice" type="button">复制这段话</button>
+        </div>
+        <p class="order-meta">平台不会自己通知任何人，请复制后发出去，发之前可以改。{{ notice.missing }}</p>
+        <textarea class="input" id="rp-notice" style="width:100%" rows="{{ [notice.text.count("\n") + 2, 12] | min }}" spellcheck="false" aria-label="通知内容">{{ notice.text }}</textarea>
+        <div class="toast"></div>
+      </section>
+    {% endif %}
+
     {% if session and order.stage.value == "NEEDS_ACTION" and manual_step %}
       {% set step = order.failed_stage %}
       <section class="card" id="rp-manual-card">
-        <details{% if order.reason_code == "MANUAL_STEP" %} open{% endif %}>
+        <details{% if order.reason_code in your_turn %} open{% endif %}>
         <summary><h3>人工完成这一步</h3></summary>
         <p style="white-space:pre-line">{% for item in guide if item.key == step %}{{ item.how }}{% if item.note %}
 {{ item.note }}{% endif %}{% endfor %}</p>
-        <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}">
+        <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}" data-round="{{ order.plan.get("sent_back", 0) }}">
           {% if step == "COLLECT_PLAN" and by_summary %}
             {% if functional %}
             <label class="check"><input type="checkbox" data-field="same_build" checked> 和功能版本 {{ functional.version_name }} 是同一次构建，汇总单照用它的，下面不用填</label>
@@ -143,7 +187,7 @@
                 <button class="btn btn-secondary btn-sm" type="button" data-post="/api/helper/jobs/{{ helper_job.id }}/cancel">取消</button>
               {% else %}
                 {% if draft %}
-                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at[:19] | replace("T", " ") }} UTC），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}{% if draft.by_title %}<strong>版本号来自标题，请对照网页核对表格内容。</strong>{% endif %}{% if draft.unproven %}助手判断不了表格有没有更新完，请逐行对照网页。{% endif %}</div>
+                  <div class="alert alert-ok">助手读到 <strong>{{ draft.rows }} 行</strong>（{{ draft.at | local_time }}），还没有核对。{% if draft.missing %}网页上没有“{{ draft.missing | join("、") }}”，请补填。{% endif %}{% if draft.by_title %}<strong>版本号来自标题，请对照网页核对表格内容。</strong>{% endif %}{% if draft.unproven %}助手判断不了表格有没有更新完，请逐行对照网页。{% endif %}</div>
                   <textarea id="rp-draft" hidden>{{ draft.text }}</textarea>
                   <button class="btn btn-sm" type="button" id="rp-use-draft">填入下面的表格</button>
                 {% elif helper_job and helper_job.message %}
@@ -195,13 +239,15 @@
             {% for p in shape.pipelines %}
             <fieldset data-pipeline="{{ p.id }}">
               <legend>上传产物：{{ p.name }}{{ "（只在有" ~ p.kind ~ "备单时填）" if p.kind else "" if p.required else "（这次没有就都不填）" }}</legend>
-              {% if p.built %}<label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"></label>{% endif %}
+              {% if p.built %}{% set before = last_archives.values() | selectattr("pipeline", "equalto", p.id) | map(attribute="build_id") | first %}<label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"{% if before %} placeholder="上次填的是 {{ before }}，沿用上次的产物就还填它"{% endif %}></label>{% endif %}
               {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
               <label>{{ x ~ " 版产物 zip" if x else ("产物 zip，里面包含全部子版本" if shape.may_skip(p) or not p.kind else "产物 zip") }}<input class="input" type="file" accept=".zip" data-letter="{{ x }}"></label>
-              {% if zips %}
-              <label>或选已收到的文件
+              {% set last = last_archives.get((p.id, x)) %}
+              {% if zips or last %}
+              <label>{{ "没有变就沿用上次的，或选已收到的文件" if last else "或选已收到的文件" }}
                 <select class="input" data-letter="{{ x }}">
                   <option value="">请选择</option>
+                  {% if last %}<option value="{{ keep_last }}">沿用上次的：{{ last.given_name or last.artifact_file }}{% if last.build_id %}（构建 {{ last.build_id }}）{% endif %}</option>{% endif %}
                   {% for f in zips %}<option value="{{ f.name }}">{{ f.name }}（{{ f.size | filesizeformat }}）</option>{% endfor %}
                 </select>
               </label>
@@ -210,6 +256,11 @@
               {% endfor %}
             </fieldset>
             {% endfor %}
+            {% if asks_for_reason %}
+            <label>程序清单和产物对不上、但确实没有问题时，写明原因（放行人会看到）
+              <input class="input" type="text" data-field="lacking_reason" maxlength="500" autocomplete="off">
+            </label>
+            {% endif %}
           {% elif step == "BUILD" %}
             {% if stale_build %}<div class="alert alert-warn">退回之前触发的那次构建用的是旧清单，不能用。请填按新清单出的构建。</div>{% endif %}
             <label>构建编号<input class="input" type="text" data-field="build_id" maxlength="128" required autocomplete="off"></label>
@@ -315,7 +366,7 @@
         <p>退回后，那一步之后的结果和确认都要重做。{% if order.stage.value == "PENDING_APPROVAL" %}中转站里已封版的内容不会撤掉，内容有变时要先由中转站系统管理员处理。{% endif %}</p>
         <form id="rp-back-form" class="form-inline" data-order-id="{{ order.id }}">
           <select id="rp-back-step" class="input" aria-label="退回到哪一步">
-            {% for s in back_steps | reverse %}{% set note %}{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS"] and build_effect and build_effect.state.value == "CONFIRMED" %}现在的构建 {{ build_effect.external_ref }} 会作废，清单有变就要重新构建。{% endif %}{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS", "BUILD"] and order.plan.get("build", {}).get("filled_by") %}构建产物要全部重新上传，没改的也要。{% endif %}{% endset %}<option value="{{ s }}"{% if note %} data-note="{{ note }}"{% endif %}>{{ step_names[s] }}</option>{% endfor %}
+            {% for s in back_steps | reverse %}{% set note %}{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS"] and build_effect and build_effect.state.value == "CONFIRMED" %}现在的构建 {{ build_effect.external_ref }} 会作废，清单有变就要重新构建。{% endif %}{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS", "BUILD"] and order.plan.get("build", {}).get("filled_by") %}{{ "没有变的产物可以沿用，不用重新上传。" if order.plan.build.get("parts") else "构建产物要全部重新上传，没改的也要。" }}{% endif %}{% endset %}<option value="{{ s }}"{% if note %} data-note="{{ note }}"{% endif %}>{{ step_names[s] }}</option>{% endfor %}
           </select>
           <button class="btn btn-secondary" type="submit">退回到这一步</button>
         </form>
@@ -398,16 +449,16 @@
         <div class="table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>时间</th><th>状态变更</th><th>检查点</th><th>操作人</th><th>说明</th></tr>
+              <tr><th>时间</th><th>状态变更</th><th>操作人</th><th>说明</th></tr>
             </thead>
             <tbody>
-              {% for t in transitions %}
+              {% for t in transitions if t.from_stage != t.to_stage or t.reason_code %}
                 <tr>
-                  <td>{{ t.created_at }}</td>
-                  <td>{{ t.from_stage or "INIT" }} → <strong>{{ t.to_stage }}</strong></td>
-                  <td>{{ t.checkpoint or "-" }}</td>
-                  <td>{{ t.actor }}</td>
-                  <td>{{ t.reason_code }} {{ t.reason_message }}</td>
+                  {% set waiting = t.reason_code in your_turn %}
+                  <td title="{{ t.created_at }}">{{ t.created_at | local_time }}</td>
+                  <td>{{ "停下" if t.from_stage == "NEEDS_ACTION" else stage_labels.get(t.from_stage, "开单") }} → <strong>{{ "等你操作" if waiting else stage_labels.get(t.to_stage, t.to_stage) }}</strong></td>
+                  <td>{{ "平台" if t.actor == "system" else t.actor }}</td>
+                  <td>{% if t.reason_code %}{{ your_turn.get(t.reason_code, "错误代码 " ~ t.reason_code) }}{% endif %}</td>
                 </tr>
               {% endfor %}
             </tbody>

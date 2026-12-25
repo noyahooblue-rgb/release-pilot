@@ -119,7 +119,7 @@
             <tbody>
               {% for ev in audit_events %}
                 <tr>
-                  <td>{{ ev.created_at }}</td>
+                  <td title="{{ ev.created_at }}">{{ ev.created_at | local_time }}</td>
                   <td><span class="badge">{{ ev.event_type }}</span></td>
                   <td>{{ ev.actor }}</td>
                   <td>{{ ev.order_id or "-" }}</td>

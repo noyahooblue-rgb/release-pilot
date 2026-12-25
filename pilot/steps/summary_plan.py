@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import Any
 
 from pilot.precheck.inputs import FORM_LABELS, Ticket, read_summary
@@ -126,6 +127,39 @@ def listed_files(plan: dict[str, Any]) -> list[str]:
     files = [*(plan.get("form") or {}).get("files", []), *(f for t in _tickets(plan) for f in t.files)]
     earlier = plan.get("held_back", {}).get("files", [])
     return sorted({*files} - {*earlier})
+
+
+def bare_names(paths: list[str], endings: tuple[str, ...]) -> set[str]:
+    return {p.rsplit("/", 1)[-1] for p in paths if p.lower().endswith(tuple(e.lower() for e in endings))}
+
+
+def absent_from_archive(plan: dict[str, Any], endings: tuple[str, ...], inside: list[str]) -> list[str]:
+    """Files of the summary that the archive lacks, as the summary writes them.
+
+    How the build arranges its files is not known for certain, so only names count, each as often as it
+    is listed: two modules may well both have an "init.sql".
+    """
+
+    def by_name(paths: list[str]) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for p in paths:
+            if p.lower().endswith(tuple(e.lower() for e in endings)):
+                found.setdefault(p.rsplit("/", 1)[-1], []).append(p)
+        return found
+
+    def common_end(one: str, other: str) -> int:
+        parts = zip(reversed(one.split("/")), reversed(other.split("/")), strict=False)
+        return sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], parts))
+
+    there = by_name(inside)
+    absent: list[str] = []
+    for name, listed in by_name(listed_files(plan)).items():
+        left = list(listed)
+        for path in there.get(name, []):  # each one stands for the listed file that it looks most like
+            if left:
+                left.remove(max(left, key=lambda x: common_end(x, path)))
+        absent += left
+    return sorted(absent)
 
 
 def full_parameters(plan: dict[str, Any], shape: ReleaseShape | None) -> list[tuple[str, list[tuple[str, str]]]]:
