@@ -33,8 +33,19 @@ from pilot.steps.package_release import (
     sha256_stream,
     zip_names,
 )
-from pilot.steps.sub_versions import SubVersion, order_versions, package_parts
-from pilot.steps.summary_plan import missing_documents, refuse_wrong_sources, summary_result
+from pilot.steps.sub_versions import (
+    ReleaseShape,
+    SubVersion,
+    kept_name,
+    order_versions,
+    package_parts,
+)
+from pilot.steps.summary_plan import (
+    missing_documents,
+    refuse_other_folders,
+    refuse_wrong_sources,
+    summary_result,
+)
 
 COLUMNS = ("模块", "仓库", "分支", "提交号", "手册路径", "含 SQL")
 _YES = {"是", "有", "y", "yes", "true", "1"}
@@ -242,6 +253,25 @@ def _tells_folders(relay: RelayFactory) -> bool:
         return False
 
 
+def _refuse_other_name(
+    order: Order, shape: ReleaseShape, pipeline: str, letter: str, name: str, label: str
+) -> None:
+    """An archive that stays packed tells by its name which version it is."""
+    rule = shape.rules(pipeline)[0]
+    if not rule.keep:
+        return
+    versions = [v for v in order_versions(order.plan) if letter in ("", v.letter)]
+    built_as = str(order.plan.get("same_build_as", ""))
+    wanted = {
+        kept_name(rule, v, order.version_name, built_as, dict(shape.regions)).rsplit("/", 1)[-1] for v in versions
+    }
+    # A browser adds "(1)" to a second download, and the page puts the pipeline and the letter in front.
+    plain = re.sub(r"\s*\(\d+\)(?=\.zip$)", "", name, flags=re.IGNORECASE)
+    shown = plain.removeprefix("_".join(filter(None, (pipeline, letter))) + "_")
+    if plain not in wanted and shown not in wanted:
+        raise ValueError(f"{label}的产物应该是 {'、'.join(sorted(wanted))}，现在是 {shown}，请核对有没有选错")
+
+
 class ManualResults:
     """Takes the result of one step from a person and moves the order on."""
 
@@ -304,13 +334,14 @@ class ManualResults:
             if data.get("same_build") is True:
                 plan = take_over(self._store, order, str(data.get("later_reason", "")))
             else:
-                kinds = {p.kind for p in template.shape.pipelines if p.kind} if template.shape else set()
+                sources = [p for p in template.shape.pipelines if p.kind] if template.shape else []
+                kinds, apart = {p.kind for p in sources}, frozenset(p.kind for p in sources if p.formal_apart)
                 plan = summary_result(str(data.get("summary", "")), kinds)
                 formal = check_formal_name(order, str(data.get("formal_version", "")), template)
                 plan |= {"formal_version": formal, "batch_added": {}, "same_build_as": ""}
-                plan |= {"taken_list": "", "later_ignored": {}}
+                plan |= {"taken_list": "", "later_ignored": {}, "held_back": {}, "full_kinds": []}
                 if formal:
-                    plan = with_whole_batch(self._store, order, plan, str(data.get("left_out", "")))
+                    plan = with_whole_batch(self._store, order, plan, str(data.get("left_out", "")), apart)
             plan["formal"] = template.is_formal(order.version_name)
             return self._store.complete_by_hand(
                 order,
@@ -345,8 +376,13 @@ class ManualResults:
             except (zipfile.BadZipFile, PathTraversalError) as exc:
                 raise ValueError(f"文档要打成一个完整的 zip：{exc}") from exc
             tasks = [str(t) for t in order.plan.get("release_tasks", [])]
+            refuse_other_folders(names, template.documents)
             lacking = missing_documents(
-                names, tasks, template.documents, formal=template.is_formal(order.version_name)
+                names,
+                tasks,
+                template.documents,
+                formal=template.is_formal(order.version_name),
+                kinds=[k for t in order.plan.get("tickets", []) for k in t["kinds"]],
             )
             reason = str(data.get("reason", "")).strip()[:500]
             if lacking and not reason:
@@ -492,13 +528,17 @@ class ManualResults:
                     raise ValueError(f"请填写{p.name}的构建编号")
                 ids[p.id] = build_id
             # Files of one kind may concern only some of the versions; a person has to say so.
-            unconcerned = {str(x) for x in item.get("without") or []} if p.each and p.kind else set()
+            unconcerned = {str(x) for x in item.get("without") or []} if shape.may_skip(p) else set()
+            if not p.each:
+                without += [
+                    {"pipeline": p.id, "name": p.name, "letter": v.letter} for v in versions if v.letter in unconcerned
+                ]
             for letter in [v.letter for v in versions] if p.each else [""]:
                 label = f"{p.name}{f' {letter} ' if letter else ''}"
                 if letter in unconcerned:
                     if files.get(letter):
                         raise ValueError(f"{label}选了产物，又勾了不涉及，请只留一个")
-                    without.append({"name": p.name, "letter": letter})
+                    without.append({"pipeline": p.id, "name": p.name, "letter": letter})
                     continue
                 if not files.get(letter):
                     hint = "；确实不涉及就勾上“不涉及”" if p.each and p.kind else ""
@@ -506,7 +546,10 @@ class ManualResults:
                 source, uploader = inbox.existing(files[letter], order.plan)
                 if not zipfile.is_zipfile(source):
                     raise ValueError(f"{label}的产物必须是完整的 zip 文件")
+                _refuse_other_name(order, shape, p.id, letter, files[letter], label)
                 wanted.append((p.id, letter, source, files[letter], uploader))
+            if unconcerned >= {v.letter for v in versions}:
+                raise ValueError(f"{p.name}不能每个子版本都勾“不涉及”，请核对汇总单")
         refuse_outdated(self._store, order, ids)
         if not ids:
             raise ValueError("还没有填任何一条流水线的构建编号和产物")
@@ -532,6 +575,7 @@ class ManualResults:
                     }
                 )
             self._refuse_old_artifact(order, parts, {p.id for p in shape.pipelines if p.required})
+            self._refuse_leftover(order, parts, shape)
             used = {name for *_, name, _ in wanted}
             done = self._store.complete_by_hand(
                 order,
@@ -570,6 +614,29 @@ class ManualResults:
                 raise ValueError(
                     f"{part['name']}的产物和构建 {last['build_id']} 的一模一样，请上传构建 {part['build_id']} 的产物"
                 )
+
+    def _refuse_leftover(self, order: Order, parts: list[dict[str, str]], shape: ReleaseShape) -> None:
+        """An archive whose name tells no version stays in its directory until the next build replaces it."""
+        fixed = {r.pipeline for r in shape.contents if r.keep and "{" not in r.keep}
+        mine = {p["artifact_sha256"]: p["name"] for p in parts if p["pipeline"] in fixed}
+        for other in self._store.list_orders(limit=500) if mine else []:
+            same_build = order.version_name == other.plan.get("formal_version") or (
+                other.version_name == order.plan.get("formal_version")
+            )
+            if other.id == order.id or other.version_name == order.version_name:
+                continue
+            if same_build and not order.plan.get("full_kinds") and not order.plan.get("held_back"):
+                continue  # one build made both, and there was nothing before it
+            for part in other.plan.get("build", {}).get("parts", []):
+                if part["artifact_sha256"] in mine:
+                    raise ValueError(
+                        f"{mine[part['artifact_sha256']]}和 {other.version_name} 用的是同一个文件。"
+                        + (
+                            "正式版本要整个批次的全量包，请单独组一个"
+                            if order.plan.get("full_kinds")
+                            else "很可能是上一次留在目录里的，请核对这次有没有出新的"
+                        )
+                    )
 
     def _checked_in_relay(
         self, order: Order, data: dict[str, Any], *, pushed: bool = False

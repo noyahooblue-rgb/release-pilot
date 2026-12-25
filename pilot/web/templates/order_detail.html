@@ -157,7 +157,7 @@
               <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开">{{ entries_text }}</textarea>
             </label>
           {% elif step == "CHECK_MATERIALS" and by_summary %}
-            <label>文档 zip：本次全部任务的文档，加上安装、维护、应急手册
+            <label>文档 zip：本次全部任务的文档，加上手册{% if document_folders %}。第一层放 {{ document_folders | join("、") }} 两个文件夹{% endif %}
               <input class="input" type="file" accept=".zip">
             </label>
             {% if zips %}
@@ -177,13 +177,18 @@
             </label>
             <label class="check"><input type="checkbox" data-field="confirmed"> 清单里每个模块都已核对</label>
           {% elif step == "BUILD" and sub_versions and shape %}
-            {% if order.plan.get("same_build_as") %}<div class="alert alert-ok">和 {{ order.plan.same_build_as }} 是同一次构建，不用再跑流水线。构建编号填那张单里的，产物上传正式版本的。</div>{% endif %}
-            {% if is_formal and build_parameters %}<div class="alert alert-warn">正式版本通常和最后一个功能版本同一次构建。请先在功能版本的单子里填上这个正式版本号；单独构建时，留空的几格平台不知道该填什么。</div>{% endif %}
+            {% if order.plan.get("same_build_as") %}<div class="alert alert-ok">和 {{ order.plan.same_build_as }} 是同一次构建，构建编号填那张单里的，产物上传正式版本的。{% if order.plan.get("full_kinds") %}{{ order.plan.full_kinds | join("、") }}除外：功能版本里只有增量，正式版本要按下面的备单号单独组一个全量包。组之前先把已经出的产物都下载好，同名的包会被盖掉。全量包只在演练和生产环境执行，不要在测试环境再执行。{% else %}不用再跑流水线。{% endif %}</div>{% endif %}
+            {% if order.plan.get("held_back") %}<div class="alert alert-ok">以前的版本已经出过的不再重复出：{% for kind, numbers in order.plan.held_back.tickets.items() %}{{ kind }}备单 {{ numbers | join("、") }}{% if not loop.last %}；{% endif %}{% endfor %}。正式版本再按整个批次出全量。</div>{% endif %}
+            {% if is_formal and build_parameters and not order.plan.get("same_build_as") %}<div class="alert alert-warn">正式版本通常和最后一个功能版本同一次构建。请先在功能版本的单子里填上这个正式版本号；单独构建时，留空的几格平台不知道该填什么。</div>{% endif %}
             {% for pipeline, fields in build_parameters %}
             <fieldset>
               <legend>填到{{ pipeline }}</legend>
               {% for name, value in fields %}
+              {% if "\n" in value %}
+              <label>{{ name }}（一行一个）<textarea class="input" readonly rows="{{ [value.count("\n") + 1, 10] | min }}">{{ value }}</textarea></label>
+              {% else %}
               <label>{{ name }}<input class="input" type="text" readonly value="{{ value }}"{% if not value %} placeholder="留空"{% endif %}></label>
+              {% endif %}
               {% endfor %}
             </fieldset>
             {% endfor %}
@@ -192,7 +197,7 @@
               <legend>上传产物：{{ p.name }}{{ "（只在有" ~ p.kind ~ "备单时填）" if p.kind else "" if p.required else "（这次没有就都不填）" }}</legend>
               {% if p.built %}<label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"></label>{% endif %}
               {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
-              <label>{{ x ~ " 版产物 zip" if x else "产物 zip，里面包含全部子版本" }}<input class="input" type="file" accept=".zip" data-letter="{{ x }}"></label>
+              <label>{{ x ~ " 版产物 zip" if x else ("产物 zip，里面包含全部子版本" if shape.may_skip(p) or not p.kind else "产物 zip") }}<input class="input" type="file" accept=".zip" data-letter="{{ x }}"></label>
               {% if zips %}
               <label>或选已收到的文件
                 <select class="input" data-letter="{{ x }}">
@@ -201,7 +206,7 @@
                 </select>
               </label>
               {% endif %}
-              {% if x and p.kind %}<label class="check"><input type="checkbox" data-without="{{ x }}"> {{ x }} 版不涉及（放行人会看到）</label>{% endif %}
+              {% for skip in ([x] if x else sub_versions | map(attribute="letter")) if shape.may_skip(p) %}<label class="check"><input type="checkbox" data-without="{{ skip }}"> {{ skip }} 版不涉及（放行人会看到）</label>{% endfor %}
               {% endfor %}
             </fieldset>
             {% endfor %}
@@ -347,6 +352,7 @@
           {% if not added.orders %}平台里没有这个批次以前的单，请自己核对汇总单是不是整个批次的。
           {% elif added.tickets or added.modules or added.tasks %}对照以前的 {{ added.orders | length }} 张单，补进来：{{ (added.tickets + added.modules + added.tasks) | join("、") }}。
           {% else %}对照以前的 {{ added.orders | length }} 张单，没有要补的。{% endif %}
+          {% for kind, numbers in order.plan.get("held_back", {}).get("tickets", {}).items() %}{{ kind }}备单 {{ numbers | join("、") }} 以前的版本已经出过，这个功能版本不再出，留给正式版本的全量包。{% endfor %}
           {% if added.left_out %}按填写的没有补：{{ added.left_out | join("、") }}。{% endif %}</div>
         {% endif %}
         <p class="order-meta">任务：{{ order.plan.get("release_tasks", []) | join("；") }}</p>

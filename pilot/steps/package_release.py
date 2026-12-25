@@ -19,11 +19,13 @@ from pilot.steps.sub_versions import (
     LayoutError,
     ReleaseShape,
     SubVersion,
+    choose_versions,
+    kept_name,
     load_shape,
     order_versions,
     place_files,
 )
-from pilot.steps.summary_plan import DocumentRules, load_document_rules
+from pilot.steps.summary_plan import DocumentRules, listed_files, load_document_rules
 
 #: One relay path segment: no separators, no dot-segments, no control characters.
 _SEGMENT_RE = re.compile(r"[^/\\\x00-\x1f:*?\"<>|]{1,128}")
@@ -486,7 +488,7 @@ def _make_package(
     parts = [part(name) for name in names]
     if not versions:
         return {**parts[0], "warnings": warnings}
-    warnings += _same_content(parts, template)
+    warnings += _same_content(parts, template) + _same_archives(order, template)
     return {
         "order_rel_dir": order_rel_dir,
         "bucket": bucket,
@@ -580,12 +582,50 @@ def _spread(
             "开单之后配置里的子版本或流水线改过，这张单的构建对不上了，请退回构建重新回填",
             {"stage": Stage.PACKAGE.value},
         ) from None
-    rules = [r for r in template.shape.contents if r.pipeline == build["pipeline"]]
-    mine = [v for v in versions if build["letter"] in ("", v.letter)]
+    shape = template.shape
+    pipeline = shape.pipeline(build["pipeline"])
+    regions = dict(shape.regions)
+    # The configuration of a formal version lies under the functional version that was built.
+    built_as = str(order.plan.get("same_build_as", "")) or order.version_name
+    skipped = {
+        x["letter"] for x in order.plan.get("build", {}).get("without", []) if x.get("pipeline") == pipeline.id
+    }
+    mine = [v for v in versions if build["letter"] in ("", v.letter) and v.letter not in skipped]
     others = [v for v in every if v not in mine]
+    rules = choose_versions(shape.rules(pipeline.id), mine)
+    moved = [
+        {
+            "code": "PLACED_ELSEWHERE",
+            "message": f"这张单没有 {was.first_of[0]} 版，{pipeline.name}放在了 {now.only[0]} 版里。请在安装手册里写明，并告诉运维",
+        }
+        for was, now in zip(shape.rules(pipeline.id), rules, strict=True)
+        if was.first_of and was.first_of[0] != now.only[0]
+    ]
+    if rules[0].keep:
+        rule = rules[0]
+        inside = zip_names(archive)
+        with zipfile.ZipFile(archive) as zf:
+            broken = zf.testzip()
+        if broken or not inside:
+            raise LayoutError(f"压缩包{f'里的 {broken} 是坏的' if broken else '是空的'}，请重新下载")
+        takers = [v for v in mine if not rule.only or v.letter in rule.only]
+        if not takers:
+            raise LayoutError("没有一个子版本可以放它，请核对 contents")
+        for v in takers:
+            target = kept_name(rule, v, order.version_name, built_as, regions)
+            dest = _ensure_within(roots[v.name], roots[v.name] / target)
+            if str(dest).casefold() in {str(p).casefold() for p in known}:
+                raise LayoutError(f"{v.name} 里有两个文件要放到同一个位置：{target}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(archive, dest)
+            known[dest] = (dest.stat().st_size, build["artifact_sha256"])
+        return moved + _compare_with_list(order, pipeline.name, pipeline.listed, inside)
     try:
         unpacked = safe_extract_zip(archive, scratch)
-        placed, left_out = place_files(sorted(unpacked), rules, order.version_name, mine, others)
+        placed, left_out = place_files(sorted(unpacked), rules, order.version_name, mine, others, built_as=built_as, regions=regions)
+        wrong = [v.name for v in versions if v.letter in skipped and left_out.pop(v.name, 0)]
+        if wrong:
+            raise LayoutError(f"填写时勾了 {'、'.join(wrong)} 不涉及，压缩包里却有它的文件")
         if build["letter"]:
             foreign = sorted(name for name, n in left_out.items() if n)
             if foreign:
@@ -606,7 +646,14 @@ def _spread(
                 known[dest] = unpacked[rel]
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    return [
+    got = {v.name: [t.lower() for homes in placed.values() for w, t in homes if w == v] for v in mine}
+    lacking = [
+        {"code": "FILES_EXPECTED", "message": f"{name} 的“{pipeline.name}”里没有 {ending} 文件，请核对有没有漏"}
+        for name, targets in got.items()
+        for ending in pipeline.expect
+        if not any(t.endswith(ending.lower()) for t in targets)
+    ]
+    return moved + lacking + _compare_with_list(order, pipeline.name, pipeline.listed, list(placed)) + [
         {
             "code": "NOT_SELECTED",
             "message": f"这张单没有勾选 {name}，产物里它的 {n} 个文件没有带上"
@@ -615,6 +662,33 @@ def _spread(
         }
         for name, n in sorted(left_out.items())
     ]
+
+
+def _compare_with_list(
+    order: Order, name: str, endings: tuple[str, ...], inside: list[str]
+) -> list[dict[str, Any]]:
+    """Files of the summary that the archive lacks and the other way round, by their bare names.
+
+    The database archive has the same name in every version, so an old one is easily taken again. How the
+    build arranges its files is not known for certain, so this only tells people to look.
+    """
+
+    def bare(paths: list[str]) -> set[str]:
+        return {p.rsplit("/", 1)[-1] for p in paths if p.lower().endswith(tuple(e.lower() for e in endings))}
+
+    listed = bare(listed_files(order.plan)) if endings else set()
+    if not listed:
+        return []
+    there = bare(inside)
+    found = []
+    for code, some, text in (
+        ("LISTED_FILE_ABSENT", listed - there, "里没有找到程序清单上的"),
+        ("FILE_NOT_LISTED", there - listed, "里有程序清单上没写的"),
+    ):
+        if some:
+            shown = "、".join(sorted(some)[:10]) + (f" 等 {len(some)} 个" if len(some) > 10 else "")
+            found.append({"code": code, "message": f"“{name}”{text} {shown}，请核对是不是拿了旧的包"})
+    return found
 
 
 def _document_warnings(order: Order) -> list[dict[str, Any]]:
@@ -712,6 +786,20 @@ def _inventory(root: Path, known: dict[Path, tuple[int, str]]) -> tuple[list[dic
             hashed = sha256_stream(path)
         files.append({"rel": path.relative_to(root).as_posix(), "size": hashed[0], "sha256": hashed[1]})
     return files, compute_manifest_sha256({f["rel"]: f["sha256"] for f in files})
+
+
+def _same_archives(order: Order, template: PackageTemplate) -> list[dict[str, Any]]:
+    """The same for archives that stay packed: their names differ even when they are one file."""
+    seen: dict[tuple[str, str], str] = {}
+    warnings = []
+    for p in order.plan.get("build", {}).get("parts", []):
+        if template.shape is None or not template.shape.rules(p["pipeline"])[0].keep:
+            continue
+        twin = seen.setdefault((p["pipeline"], p["artifact_sha256"]), p["letter"])
+        if twin != p["letter"]:
+            text = f"{p['letter']} 和 {twin} 的“{p['name']}”产物完全一样，请确认没有传错"
+            warnings.append({"code": "SAME_CONTENT", "message": text})
+    return warnings
 
 
 def _same_content(parts: list[dict[str, Any]], template: PackageTemplate) -> list[dict[str, Any]]:

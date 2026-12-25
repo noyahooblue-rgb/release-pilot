@@ -119,6 +119,13 @@ def _task_item(task: HumanTask, done: dict[str, Any] | None, reached: bool) -> G
     return GuideItem(task.id, task.name, "now" if reached else "next", task.how)
 
 
+def _field_line(name: str, value: str) -> str:
+    lines = value.split("\n")
+    if len(lines) == 1:
+        return f"- {name}：{value or '（留空）'}"
+    return "\n".join([f"- {name}（一行一个）：", "", *(f"      {x}" for x in lines), ""])
+
+
 def guide_text(
     order: Order,
     config: PilotConfig,
@@ -142,7 +149,7 @@ def guide_text(
         lines += [t for t in (item.how if item.state != "done" else "", item.note) if t]
         lines.append("")
     for pipeline, fields in parameters or []:
-        lines += [f"## 填到{pipeline}", "", *(f"- {name}：{value or '（留空）'}" for name, value in fields), ""]
+        lines += [f"## 填到{pipeline}", "", *(_field_line(*f) for f in fields), ""]
     if parameters:
         lines += ["## 本次任务", "", *(f"- {t}" for t in order.plan.get("release_tasks", []))]
     entries = [] if parameters else order.plan.get("entries", [])

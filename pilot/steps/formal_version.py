@@ -24,6 +24,7 @@ _LIST_KEYS = ("entries", "tickets", "release_tasks", "form", "summary_input")
 def _list_digest(plan: dict[str, Any]) -> str:
     """Everything a formal order takes over; the tasks decide which reports it must have."""
     taken = [plan.get(key) for key in _LIST_KEYS if key != "summary_input"]
+    taken += [plan["held_back"]] if plan.get("held_back") else []
     return hashlib.sha256(json.dumps(taken, sort_keys=True).encode()).hexdigest()
 
 
@@ -70,6 +71,9 @@ def take_over(store: OrderStore, order: Order, later_reason: str = "") -> dict[s
     return {
         **{key: other.plan[key] for key in _LIST_KEYS if key in other.plan},
         "source_orders": [],
+        # The formal version has everything of the batch, also what the functional one left to earlier ones.
+        "held_back": {},
+        "full_kinds": sorted(other.plan.get("held_back", {}).get("tickets", {})),
         "formal_version": "",
         "batch_added": {},
         "same_build_as": other.version_name,
@@ -139,10 +143,13 @@ def check_formal_name(order: Order, name: str, template: PackageTemplate) -> str
 
 
 
-def with_whole_batch(store: OrderStore, order: Order, plan: dict[str, Any], left_out: str) -> dict[str, Any]:
+def with_whole_batch(
+    store: OrderStore, order: Order, plan: dict[str, Any], left_out: str, apart: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """``plan`` with everything that earlier orders of the batch released and this summary lacks.
 
     ``left_out``: tickets, modules and tasks that were withdrawn since, so they stay out.
+    ``apart``: kinds of tickets that a functional version never repeats, not even the last one.
     """
     others = _batch_orders(store, order)
     unwanted = {w for w in _SPLIT_RE.split(left_out) if w}
@@ -177,12 +184,22 @@ def with_whole_batch(store: OrderStore, order: Order, plan: dict[str, Any], left
     if form:
         files = {f for o in others for f in o.plan.get("form", {}).get("files", [])}
         form = {**form, "files": sorted({*form["files"], *files})}
+    this_time = {t["number"]: t["kinds"] for t in plan["tickets"]}
+    held = {
+        kind: [n for n, t in tickets.items() if kind in t["kinds"] and kind not in this_time.get(n, [])]
+        for kind in sorted(apart)
+    }
+    own_files = {*(plan.get("form") or {}).get("files", []), *(f for t in plan["tickets"] for f in t["files"])}
+    all_files = {*(form or {}).get("files", []), *(f for t in tickets.values() for f in t["files"])}
     return {
         **plan,
         "tickets": list(tickets.values()),
         "entries": [{"module": m} for m in sorted(modules)],
         "release_tasks": tasks,
         "form": form,
+        "held_back": {"tickets": {k: v for k, v in held.items() if v}, "files": sorted(all_files - own_files)}
+        if any(held.values())
+        else {},
         "batch_added": {
             "orders": [o.version_name for o in others],
             "tickets": [n for n in tickets if n not in had],
