@@ -808,6 +808,11 @@ def _ask_under_gate(
             else:  # one line in the history, not one for each look
                 known = {**facts, "asked_before": store.push_was_asked(order_id)}
                 store.update_checkpoint(order_id, checkpoint=PUSH_QUEUED, actor=actor, evidence=known)
+        else:
+            store.mark_checkpoint(order_id, before.checkpoint)
+        raise
+    except VersionRelayError:  # a plain no; without a clear answer it is a _StopError
+        store.mark_checkpoint(order_id, before.checkpoint)
         raise
     store.update_checkpoint(
         order_id, checkpoint="PUBLISH_TRIGGERED", actor=actor, external_ref=job_id, evidence={"job_id": job_id, **facts}

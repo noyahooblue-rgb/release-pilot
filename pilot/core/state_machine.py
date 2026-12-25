@@ -631,6 +631,9 @@ class OrderStore:
         actor: str = "system",
         evidence: dict[str, Any] | None = None,
     ) -> Order:
+        if self.get_order(order_id).checkpoint in (PUSH_ASKING, f"RESUMED_{PUSH_ASKING}"):
+            # Whatever went wrong, the request may have arrived; ``push_was_asked`` has to know later.
+            evidence = {**(evidence or {}), "asked": True}
         return self.transition(
             order_id,
             Stage.NEEDS_ACTION,

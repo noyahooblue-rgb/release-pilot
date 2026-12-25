@@ -28,6 +28,7 @@ from pilot.adapters.version_relay import VersionRelayError
 from pilot.core.backup import KEEP, DailyBackup
 from pilot.core.config import PilotConfig
 from pilot.core.disk import is_disk_full
+from pilot.core.executor import StepExecutor
 from pilot.core.human_steps import HumanTask
 from pilot.core.state_machine import (
     PUSH_ASKING,
@@ -176,6 +177,69 @@ def test_a_cut_in_the_middle_of_asking_is_remembered(relay_url: str, tmp_path: P
         store.stop_waiting(oid, actor=ACTOR)
     store.update_checkpoint(oid, checkpoint=f"RESUMED_{PUSH_ASKING}")
     assert store.push_was_asked(oid)
+
+
+@pytest.mark.parametrize("wrong", ["database", "no job", "not json"])
+def test_a_push_taken_in_but_not_written_down_is_remembered(  # noqa: F811
+    relay_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrong: str  # noqa: F811
+) -> None:
+    store, oid = _approved(relay_url, tmp_path)
+
+    class Odd(_BusyLayer):
+        busy = 0
+
+        def seal(self, **kwargs: Any) -> dict[str, Any]:
+            answer = super().seal(**kwargs)
+            if wrong == "not json":
+                raise ValueError("Expecting value")
+            return {} if wrong == "no job" else answer
+
+    class Runner:
+        def run(self, order: Order, actor: str) -> Order:
+            return run_publish_step(store, order.id, Odd(base_url=relay_url, token=RELAY_FULL), actor=actor)
+
+    real = OrderStore.update_checkpoint
+
+    def broken(self: OrderStore, order_id: str, **kwargs: Any) -> Order:
+        if kwargs["checkpoint"] == "PUBLISH_TRIGGERED" and wrong == "database":
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, order_id, **kwargs)
+
+    monkeypatch.setattr(OrderStore, "update_checkpoint", broken)
+    executor = StepExecutor(store, Runner())
+    future = executor.submit(oid)
+    assert future is not None
+    future.result(timeout=30)
+    executor.shutdown()
+    assert store.get_order(oid).stage == Stage.NEEDS_ACTION and store.push_was_asked(oid)
+
+
+def test_a_copy_made_while_asking_remembers_it(admin_site: Site, tmp_path: Path) -> None:
+    from pilot.web.app import create_app
+
+    store: OrderStore = admin_site.services.orders
+    oid = store.create_order(version_name=VERSION, actor="opener", plan={}).id
+    with admin_site.services.db.transaction() as conn:
+        conn.execute("UPDATE orders SET stage = 'PUBLISHING', checkpoint = ? WHERE id = ?", (PUSH_ASKING, oid))
+    backup = _backup(admin_site, Days())
+    assert backup.run_if_due()
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    os.rename(backup.folder / "20260101" / "pilot.db", fresh / "pilot.db")
+    services = create_app(PilotConfig(data_dir=fresh)).state.services
+    assert services.orders.get_order(oid).reason_code == "RESTORED" and services.orders.push_was_asked(oid)
+    services.shutdown()
+
+
+def test_a_plain_no_is_not_taken_for_a_push(relay_url: str, tmp_path: Path) -> None:  # noqa: F811
+    store, oid = _approved(relay_url, tmp_path)
+
+    class Refuses(_BusyLayer):
+        def seal(self, **kwargs: Any) -> dict[str, Any]:
+            raise VersionRelayError("no", status_code=403, code="scope_denied")
+
+    stopped = _push(store, oid, Refuses(base_url=relay_url, token=RELAY_FULL))
+    assert stopped.stage == Stage.NEEDS_ACTION and not store.push_was_asked(oid)
 
 
 def test_what_is_out_already_is_said_when_the_waiting_ends(  # noqa: F811
