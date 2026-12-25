@@ -1,0 +1,28 @@
+# 出包前检查的配置。只写一次，模块有增减时再改。用记事本改完，存成 UTF-8。
+
+# 本机的代码目录。运行前先在这个目录里更新代码，检查不会改动里面的任何东西。
+repo: 'D:\demo-code'
+
+# 真正部署的模块，全部写上。名字要和备单里填的一样。
+deployed:
+  - demo-gate
+  - demo-pay
+
+# SQL 和配置文件放在哪里。* 代表任意内容，也包括下级目录。
+sql:
+  - '*.sql'
+config:
+  - 'conf/*'
+
+# 不进包的文件，例如文档，不检查。
+ignore:
+  - '*.md'
+  - 'docs/*'
+
+# 模块目录名和模块名不一样时才写。有 pom.xml 的模块会自动认出来。
+# dirs:
+#   demo-pay: services/pay
+
+# 部署模块的 lib 里有哪些公共模块。有 pom.xml 时会自动算出来，算得不对再在这里写明。
+# uses:
+#   demo-gate: [demo-util, demo-core]

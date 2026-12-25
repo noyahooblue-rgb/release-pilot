@@ -92,17 +92,17 @@
       </section>
     {% endif %}
 
-    {% if session and open_task %}
-      <section class="card" id="rp-task-card">
+    {% if session %}{% for open_task in open_tasks %}
+      <section class="card">
         <h3>{{ open_task.name }}</h3>
         {% if open_task.how %}<p style="white-space:pre-line">{{ open_task.how }}</p>{% endif %}
-        <form id="rp-task-form" class="form-inline" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}">
-          <input id="rp-task-result" class="input" style="flex:1" type="text" maxlength="500" placeholder="结果，例如单号或“已确认”" required autocomplete="off">
+        <form class="form-inline rp-task-form" data-order-id="{{ order.id }}" data-task-id="{{ open_task.id }}">
+          <input class="input" style="flex:1" aria-label="结果" type="text" maxlength="500" placeholder="结果，例如单号或“已确认”" required autocomplete="off">
           <button class="btn" type="submit">已完成</button>
         </form>
-        <div id="rp-task-toast" class="toast"></div>
+        <div class="toast"></div>
       </section>
-    {% endif %}
+    {% endfor %}{% endif %}
 
     {% if session and order.stage.value == "NEEDS_ACTION" and manual_step %}
       {% set step = order.failed_stage %}
@@ -112,7 +112,14 @@
         <p style="white-space:pre-line">{% for item in guide if item.key == step %}{{ item.how }}{% if item.note %}
 {{ item.note }}{% endif %}{% endfor %}</p>
         <form id="rp-manual-form" class="manual-form" data-order-id="{{ order.id }}" data-step="{{ step }}">
-          {% if step == "COLLECT_PLAN" %}
+          {% if step == "COLLECT_PLAN" and by_summary %}
+            <label>汇总单，连表头一起粘贴，要有这几列：备单号、类型、模块；有 SQL 或配置文件时再带上“文件”
+              <textarea class="input" data-field="summary" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开，几个模块用顿号隔开">{{ summary_text }}</textarea>
+            </label>
+            <label>本次的任务，每行一个，开头写任务号，和文档的文件名或目录名一致
+              <textarea class="input" data-field="release_tasks" rows="4" required spellcheck="false">{{ order.plan.get("release_tasks", []) | join("\n") }}</textarea>
+            </label>
+          {% elif step == "COLLECT_PLAN" %}
             {% if helper_ready %}
             <div{% if helper_job and helper_job.open %} data-job="{{ helper_job.id }}"{% endif %}>
               {% if helper_job and helper_job.open %}
@@ -133,16 +140,34 @@
             <label>模块清单，每行一个模块，列的顺序：{{ entry_columns | join("、") }}
               <textarea class="input" data-field="entries" rows="8" required spellcheck="false" placeholder="从表格复制后粘贴；手写时各列用 | 隔开">{{ entries_text }}</textarea>
             </label>
+          {% elif step == "CHECK_MATERIALS" and by_summary %}
+            <label>文档 zip：本次全部任务的文档，加上安装、维护、应急手册
+              <input class="input" type="file" accept=".zip">
+            </label>
+            {% if zips %}
+            <label>或选已收到的文件
+              <select class="input" data-field="file">
+                <option value="">请选择</option>
+                {% for f in zips %}<option value="{{ f.name }}">{{ f.name }}（{{ f.size | filesizeformat }}）</option>{% endfor %}
+              </select>
+            </label>
+            {% endif %}
+            <label>缺文档但确实不需要时，写明原因（放行人会看到）
+              <input class="input" type="text" data-field="reason" maxlength="500" autocomplete="off">
+            </label>
           {% elif step == "CHECK_MATERIALS" %}
             <label>变更手册，可以多选。文件名和清单里的手册一致；重名时改成“模块_文件名”
               <input class="input" type="file" multiple>
             </label>
             <label class="check"><input type="checkbox" data-field="confirmed"> 清单里每个模块都已核对</label>
           {% elif step == "BUILD" and sub_versions and shape %}
+            {% for name, value in build_parameters %}
+            <label>{{ name }}<input class="input" type="text" readonly value="{{ value }}"></label>
+            {% endfor %}
             {% for p in shape.pipelines %}
             <fieldset data-pipeline="{{ p.id }}">
-              <legend>{{ p.name }}{{ "" if p.required else "（这次没有就都不填）" }}</legend>
-              <label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"></label>
+              <legend>{{ p.name }}{{ "（只在有" ~ p.kind ~ "备单时填）" if p.kind else "" if p.required else "（这次没有就都不填）" }}</legend>
+              {% if p.built %}<label>构建编号<input class="input" type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"></label>{% endif %}
               {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
               <label>{{ x ~ " 版产物 zip" if x else "产物 zip，里面包含全部子版本" }}<input class="input" type="file" accept=".zip" data-letter="{{ x }}"></label>
               {% if zips %}
@@ -153,6 +178,7 @@
                 </select>
               </label>
               {% endif %}
+              {% if x and p.kind %}<label class="check"><input type="checkbox" data-without="{{ x }}"> {{ x }} 版不涉及（放行人会看到）</label>{% endif %}
               {% endfor %}
             </fieldset>
             {% endfor %}
@@ -288,7 +314,19 @@
     <section class="card">
       <h3>发版模块清单</h3>
       {% set entries = order.plan.get("entries", []) if order.plan else [] %}
-      {% if entries %}
+      {% if order.plan.get("tickets") %}
+        <p class="order-meta">任务：{{ order.plan.get("release_tasks", []) | join("；") }}</p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>备单号</th><th>类型</th><th>模块</th><th>文件</th></tr></thead>
+            <tbody>
+              {% for t in order.plan.tickets %}
+                <tr><td><strong>{{ t.number }}</strong></td><td>{{ t.kinds | join("、") }}</td><td>{{ t.modules | join("、") or "-" }}</td><td>{{ t.files | join("、") or "-" }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% elif entries %}
         <div class="table-wrap">
           <table class="data-table">
             <thead>

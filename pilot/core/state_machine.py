@@ -33,13 +33,18 @@ from pilot.core.human_steps import (
     HUMAN_TASK,
     MANUAL_STEP,
     SENT_BACK,
+    HumanTask,
+    is_uploaded,
     list_digest,
+    next_tasks,
     open_tasks,
     plan_sent_back,
     result_fillers,
     review_digest,
     steps_before,
+    tasks_at,
     tasks_before,
+    uploaded_paths,
 )
 from pilot.core.sanitize import SecretRedactor
 
@@ -587,7 +592,7 @@ class OrderStore:
 
     def stop_for_person(self, order: Order) -> Order | None:
         """Before a step runs: wait if a person has to do something first, or the step itself."""
-        waiting = open_tasks(self.human_tasks, order.plan, order.stage.value)
+        waiting = self.waiting_tasks(order.plan, order.stage.value)
         if waiting:
             return self.fail_to_needs_action(
                 order.id,
@@ -603,6 +608,11 @@ class OrderStore:
                 reason_message="这一步设为人工完成，做完后在这里回填结果",
             )
         return None
+
+    def waiting_tasks(self, plan: dict[str, Any], step: str) -> list[HumanTask]:
+        if step == AFTER_PUBLISH:
+            return open_tasks(self.human_tasks, plan, step)
+        return tasks_at(self.human_tasks, plan, step, by_hand=self._by_hand(plan, step))
 
     def _by_hand(self, plan: dict[str, Any], step: str) -> bool:
         """The program can drive one pipeline; the builds of several sub-versions come from people."""
@@ -771,8 +781,8 @@ class OrderStore:
             if not at_step and cur.stage != Stage.PUBLISHED:
                 raise InvalidTransitionError("现在没有等待人工完成的事项，请刷新页面")
             before = cur.failed_stage if at_step else AFTER_PUBLISH
-            waiting = open_tasks(self.human_tasks, cur.plan, before)
-            if not waiting or waiting[0].id != task_id:
+            waiting = self.waiting_tasks(cur.plan, before)
+            if task_id not in {t.id for t in next_tasks(waiting)}:
                 raise InvalidTransitionError("这个事项已经记录过，或还没轮到，请刷新页面")
             done = {"by": actor, "at": utc_now_iso(), "result": note}
             tasks = {**cur.plan.get("tasks", {}), task_id: done}
@@ -919,6 +929,9 @@ class OrderStore:
             if plan.get("package"):
                 # The relay answers a repeated attempt with the finished session of the old content.
                 plan["relay_attempt_no"] = int(plan.get("relay_attempt_no", 1) or 1) + 1
+                plan["relay_leftover"] = sorted({*plan.get("relay_leftover", []), *uploaded_paths(plan)})
+                if is_uploaded(plan):
+                    plan = {k: v for k, v in plan.items() if k != "ingest"}
             if plan.get("tasks"):
                 # What people confirmed for the later steps was about content that may now change.
                 keep = tasks_before(self.human_tasks, target.value)

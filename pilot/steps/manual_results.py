@@ -17,16 +17,18 @@ import httpx
 from pilot.adapters.asset_platform import RawOrderEntry
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayClient, VersionRelayError
 from pilot.core.credential_provider import CredentialUnavailableError
-from pilot.core.human_steps import open_tasks
 from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, Stage
 from pilot.steps.collect_plan import merge_and_check_entries
 from pilot.steps.package_release import (
     PackageTemplate,
+    PathTraversalError,
     has_safe_names,
     is_safe_segment,
     sha256_stream,
+    zip_names,
 )
 from pilot.steps.sub_versions import SubVersion, order_versions, package_parts
+from pilot.steps.summary_plan import missing_documents, refuse_wrong_sources, summary_result
 
 COLUMNS = ("模块", "仓库", "分支", "提交号", "手册路径", "含 SQL")
 _YES = {"是", "有", "y", "yes", "true", "1"}
@@ -281,7 +283,7 @@ class ManualResults:
             raise ValueError("这一步不能人工回填")
         if order.stage != Stage.NEEDS_ACTION or order.failed_stage != step:
             raise InvalidTransitionError("发版单已经不在这一步，请刷新页面")
-        waiting = open_tasks(self._store.human_tasks, order.plan, step)
+        waiting = self._store.waiting_tasks(order.plan, step)
         if waiting:
             raise ValueError(f"请先完成“{waiting[0].name}”")
         if step == Stage.COLLECT_PLAN.value:
@@ -291,6 +293,17 @@ class ManualResults:
     def _collect(
         self, order: Order, actor: str, data: dict[str, Any], drafts: Sequence[dict[str, Any]]
     ) -> Order:
+        template = self._template()
+        if template.documents is not None:
+            kinds = {p.kind for p in template.shape.pipelines if p.kind} if template.shape else set()
+            plan = summary_result(str(data.get("summary", "")), str(data.get("release_tasks", "")), kinds)
+            return self._store.complete_by_hand(
+                order,
+                Stage.COLLECT_PLAN,
+                actor=actor,
+                plan=plan,
+                evidence={"ticket_count": len(plan["tickets"]), "entry_count": len(plan["entries"])},
+            )
         entries = parse_entries(str(data.get("entries", "")))
         used = _checked_draft(drafts, data, entries)
         return self._store.complete_by_hand(
@@ -301,7 +314,56 @@ class ManualResults:
             evidence={"entry_count": len(entries)} | ({"helper_draft": used} if used else {}),
         )
 
+    def _documents(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
+        """One archive with the task documents and the manuals of the whole release."""
+        template = self._template()
+        assert template.documents is not None
+        if not order.plan.get("tickets"):
+            raise ValueError("这张单是按旧的模块清单开的，请退回“汇总模块清单”，粘贴汇总单后再继续")
+        source, uploader = self.inbox(order.id).existing(str(data.get("file", "")).strip(), order.plan)
+        self._artifacts.mkdir(parents=True, exist_ok=True)
+        copy = self._artifacts / f"{order.id}_docs_{uuid.uuid4().hex[:8]}.zip"
+        try:
+            shutil.copyfile(source, copy)
+            try:
+                names = zip_names(copy)
+            except (zipfile.BadZipFile, PathTraversalError) as exc:
+                raise ValueError(f"文档要打成一个完整的 zip：{exc}") from exc
+            tasks = [str(t) for t in order.plan.get("release_tasks", [])]
+            lacking = missing_documents(
+                names, tasks, template.documents, formal=template.is_formal(order.version_name)
+            )
+            reason = str(data.get("reason", "")).strip()[:500]
+            if lacking and not reason:
+                raise ValueError(
+                    f"文档里没有认出：{'、'.join(lacking)}。请补齐后重新上传；确实不需要，就写明原因，放行人会看到"
+                )
+            return self._store.complete_by_hand(
+                order,
+                Stage.CHECK_MATERIALS,
+                actor=actor,
+                plan={
+                    "material_check": {
+                        "checked_count": len(tasks),
+                        "filled_by": actor,
+                        "documents": copy.name,
+                        "documents_by": uploader,
+                        "document_count": len(names),
+                        "sha256": sha256_stream(copy)[1],
+                        "lacking": lacking,
+                        "reason": reason if lacking else "",
+                        "warnings": [],
+                    }
+                },
+                evidence={"document_count": len(names), "lacking": lacking},
+            )
+        except BaseException:
+            copy.unlink(missing_ok=True)
+            raise
+
     def _check(self, order: Order, actor: str, data: dict[str, Any]) -> Order:
+        if self._template().documents is not None:
+            return self._documents(order, actor, data)
         if data.get("confirmed") is not True:
             raise ValueError("请逐个模块核对后勾选确认")
         entries = order.plan.get("entries", [])
@@ -398,25 +460,40 @@ class ManualResults:
         inbox = self.inbox(order.id)
         ids: dict[str, str] = {}
         wanted: list[tuple[str, str, Path, str, str]] = []
+        without: list[dict[str, str]] = []
         for p in shape.pipelines:
             item = given.get(p.id) or {}
             build_id = str(item.get("build_id", "")).strip()
             files = {k: str(v).strip() for k, v in (item.get("files") or {}).items()}
-            if not build_id and not any(files.values()):
+            there = bool(build_id or any(files.values()))
+            if p.kind:
+                refuse_wrong_sources(order.plan, p.kind, p.name, there)
+            if not there:
                 if p.required:
                     raise ValueError(f"请填写{p.name}的构建编号和产物")
                 continue
-            if not build_id:
-                raise ValueError(f"请填写{p.name}的构建编号")
-            ids[p.id] = build_id
+            if p.built:
+                if not build_id:
+                    raise ValueError(f"请填写{p.name}的构建编号")
+                ids[p.id] = build_id
+            # Files of one kind may concern only some of the versions; a person has to say so.
+            unconcerned = {str(x) for x in item.get("without") or []} if p.each and p.kind else set()
             for letter in [v.letter for v in versions] if p.each else [""]:
                 label = f"{p.name}{f' {letter} ' if letter else ''}"
+                if letter in unconcerned:
+                    if files.get(letter):
+                        raise ValueError(f"{label}选了产物，又勾了不涉及，请只留一个")
+                    without.append({"name": p.name, "letter": letter})
+                    continue
                 if not files.get(letter):
-                    raise ValueError(f"还缺{label}的产物")
+                    hint = "；确实不涉及就勾上“不涉及”" if p.each and p.kind else ""
+                    raise ValueError(f"还缺{label}的产物{hint}")
                 source, uploader = inbox.existing(files[letter], order.plan)
                 if not zipfile.is_zipfile(source):
                     raise ValueError(f"{label}的产物必须是完整的 zip 文件")
                 wanted.append((p.id, letter, source, files[letter], uploader))
+        if not ids:
+            raise ValueError("还没有填任何一条流水线的构建编号和产物")
         if len({name for *_, name, _ in wanted}) != len(wanted):
             raise ValueError("同一个文件选了两次，每个位置要各传各的产物")
         self._artifacts.mkdir(parents=True, exist_ok=True)
@@ -432,7 +509,7 @@ class ManualResults:
                         "pipeline": pipeline,
                         "name": shape.pipeline(pipeline).name,
                         "letter": letter,
-                        "build_id": ids[pipeline],
+                        "build_id": ids.get(pipeline, ""),
                         "artifact_file": copies[-1].name,
                         "artifact_sha256": sha256_stream(copies[-1])[1],
                         "artifact_by": uploader,
@@ -449,6 +526,7 @@ class ManualResults:
                         "modules": [str(e["module"]) for e in order.plan.get("entries", [])],
                         "filled_by": actor,
                         "parts": parts,
+                        "without": without,
                     },
                     "files": {k: v for k, v in order.plan["files"].items() if k not in used},
                 },

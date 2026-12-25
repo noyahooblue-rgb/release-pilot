@@ -16,6 +16,7 @@ from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore, 
 from pilot.core.db import Database
 from pilot.core.instance_lock import DataDirBusyError
 from pilot.core.sanitize import SecretRedactor
+from pilot.precheck.cli import precheck_command
 from pilot.web.app import create_app
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -129,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         return set_credential_command(argv[1:])
     if argv[:1] == ["set-user"]:
         return set_user_command(argv[1:])
+    if argv[:1] == ["precheck"]:
+        return precheck_command(argv[1:])
     parser = argparse.ArgumentParser(description="ReleasePilot 发版工作台")
     parser.add_argument("--config", help="配置文件（YAML）；下面三项写了就以命令行为准")
     parser.add_argument("--host", help="监听地址（默认 127.0.0.1）")

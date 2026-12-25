@@ -1,0 +1,294 @@
+"""The rules: what the build will leave out, what it will bring along, and what nobody decided.
+
+How a release is built on site (told by its administrator):
+- the build takes everything on the branch, and only the deployed modules named in the summary;
+- SQL and configuration files are picked by the ticket number at the very start of the commit message;
+- a deployed module that is not named keeps the old jar of a shared module.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from pathlib import PurePosixPath
+
+from pilot.precheck.inputs import CONFIG_KIND, SQL_KIND, Layout, PrecheckError, Ticket
+from pilot.precheck.repo import Clone, Commit
+
+
+@dataclass(frozen=True)
+class Finding:
+    what: str
+    detail: str
+    commits: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Question:
+    """A shared module changed; this deployed module uses it but is not built."""
+
+    module: str
+    commit: str
+    deployed: str
+    reason: str = ""
+
+
+@dataclass
+class Result:
+    base: str
+    tip: str
+    tip_sha: str
+    tip_date: str
+    commit_count: int
+    ticket_count: int
+    building: list[str]
+    #: Will be missing from the release.
+    missing: list[Finding] = field(default_factory=list)
+    questions: list[Question] = field(default_factory=list)
+    #: Will be in the release although nobody registered it.
+    extra: list[Finding] = field(default_factory=list)
+    #: The program could not judge these.
+    unknown: list[Finding] = field(default_factory=list)
+
+    @property
+    def open_questions(self) -> list[Question]:
+        return [q for q in self.questions if not q.reason]
+
+    @property
+    def clear(self) -> bool:
+        return not (self.missing or self.open_questions or self.extra or self.unknown)
+
+
+def _matches(path: str, patterns: Iterable[str]) -> bool:
+    """``*`` also crosses directories: "*.sql" is every SQL file, "conf/*" everything below conf."""
+    return any(fnmatchcase(path.lower(), p.lower()) for p in patterns)
+
+
+def ticket_at_start(message: str, numbers: Iterable[str]) -> str:
+    """The registered number at the very start of the message, or "". DEMO-10 is not DEMO-101."""
+    for number in sorted(numbers, key=len, reverse=True):
+        rest = message[len(number) :]
+        if message.startswith(number) and not re.match(r"[A-Za-z0-9]", rest):
+            return number
+    return ""
+
+
+def _mentions(message: str, numbers: Iterable[str]) -> str:
+    for n in sorted(numbers, key=len, reverse=True):
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])", message):
+            return n
+    return ""
+
+
+def _why_no_ticket(commit: Commit, tickets: dict[str, Ticket]) -> str:
+    number = _mentions(commit.message, tickets)
+    if number:
+        return f"{number} 没有写在提交信息的最开头"
+    return "提交信息开头没有这次汇总单里的备单号"
+
+
+def _why_not_taken(commit: Commit, tickets: dict[str, Ticket], kind: str) -> str:
+    """Why the build does not pick a SQL or configuration file of this commit."""
+    number = ticket_at_start(commit.message, tickets)
+    return f"{number} 不是{kind}备单" if number else _why_no_ticket(commit, tickets)
+
+
+def _same_file(path: str, named: str) -> bool:
+    """The summary may name the file with less of its path than the repository does."""
+    return path == named or path.endswith(f"/{named}")
+
+
+def _line(commit: Commit) -> str:
+    return f"{commit.sha[:10]} {commit.author} {commit.date} {commit.title}"
+
+
+class _Modules:
+    def __init__(self, layout: Layout, clone: Clone, tip: str, files: set[str]) -> None:
+        by_dir, needs = clone.maven_modules(tip, files)
+        for name in [*layout.deployed, *(m for used in layout.uses.values() for m in used)]:
+            if name not in by_dir.values():
+                by_dir[name] = name  # without a pom the directory is named like the module
+        for name, directory in layout.dirs.items():
+            by_dir = {d: n for d, n in by_dir.items() if n != name} | {directory: name}
+        roots = {str(p) for f in files for p in PurePosixPath(f).parents}
+        lost = sorted(n for d, n in by_dir.items() if d and d not in roots)
+        if lost:
+            raise PrecheckError(f"代码里没有找到这些模块的目录：{'、'.join(lost)}。请在配置的 dirs 里写明")
+        self._by_dir = by_dir
+        self.known = set(by_dir.values())
+        uses = {d: set(layout.uses.get(d, needs.get(d, set()))) for d in layout.deployed}
+        #: Module -> deployed modules that carry it.
+        self.carriers = {
+            m: frozenset(d for d in layout.deployed if m == d or m in uses[d]) for m in self.known
+        }
+        self.uses_known = all(d in layout.uses or d in needs for d in layout.deployed)
+
+    def of(self, path: str) -> str:
+        """The module of a file: the closest directory above it that is one."""
+        for parent in PurePosixPath(path).parents:
+            key = "" if str(parent) == "." else str(parent)
+            if key in self._by_dir:
+                return self._by_dir[key]
+        return ""
+
+
+def run_check(
+    clone: Clone,
+    layout: Layout,
+    tickets: dict[str, Ticket],
+    *,
+    base: str,
+    branch: str,
+    answers: dict[tuple[str, str, str], str] | None = None,
+) -> Result:
+    base_sha, tip = clone.resolve(base), clone.resolve(branch)
+    files = clone.files(tip)
+    modules = _Modules(layout, clone, tip, files)
+    commits = clone.commits(base_sha, tip)
+    registered = {m for t in tickets.values() for m in t.modules}
+    building = {d for d in layout.deployed if d in registered}
+    result = Result(base, branch, tip, clone.date(tip), len(commits), len(tickets), sorted(building))
+
+    if not modules.uses_known:
+        result.unknown.append(
+            Finding("模块关系不全", "有部署模块既没有 pom.xml，也没有在配置的 uses 里写它用到哪些模块，公共模块漏填查不全")
+        )
+    if not layout.config:
+        result.unknown.append(Finding("配置文件没有查", "配置里没有用 config 写明配置文件放在哪些目录"))
+    strange = sorted(registered - modules.known)
+    if strange:
+        result.unknown.append(Finding("备单里有不认识的模块", "、".join(strange)))
+
+    by_ticket: dict[str, list[Commit]] = {}
+    loose_files: dict[str, list[Commit]] = {}
+    taken: dict[str, set[str]] = {}
+    untyped: dict[tuple[str, str], list[Commit]] = {}
+    not_built: dict[str, list[Commit]] = {}
+    extra: dict[tuple[str, str], list[Commit]] = {}
+    wrong_module: dict[tuple[str, str], list[Commit]] = {}
+    unplaced: dict[str, list[Commit]] = {}
+    changed: dict[str, list[Commit]] = {}
+
+    def add(store: dict, key: object, commit: Commit) -> None:  # type: ignore[type-arg]
+        seen = store.setdefault(key, [])
+        if commit not in seen:
+            seen.append(commit)
+
+    for commit in commits:
+        number = ticket_at_start(commit.message, tickets)
+        if number:
+            by_ticket.setdefault(number, []).append(commit)
+        for path in commit.files:
+            if _matches(path, layout.ignore):
+                continue
+            if _matches(path, (*layout.sql, *layout.config)):
+                kind = SQL_KIND if _matches(path, layout.sql) else CONFIG_KIND
+                if number and tickets[number].is_kind(kind):
+                    taken.setdefault(number, set()).add(path)
+                elif path not in files:
+                    pass  # a file that is gone by now cannot be missing from the release
+                elif number and not tickets[number].kinds:
+                    add(untyped, (number, path), commit)
+                else:
+                    add(loose_files, path, commit)
+                continue
+            module = modules.of(path)
+            carriers = modules.carriers.get(module, frozenset())
+            if not carriers:
+                add(unplaced, module or path, commit)
+                continue
+            add(changed, module, commit)
+            if not carriers & building:
+                add(not_built, module, commit)
+            elif not number:
+                add(extra, (module, _why_no_ticket(commit, tickets)), commit)
+            elif not tickets[number].modules & (carriers | {module}):
+                add(wrong_module, (module, number), commit)
+
+    def lines(found: list[Commit]) -> tuple[str, ...]:
+        return tuple(_line(c) for c in found)
+
+    files_named = any(t.files for t in tickets.values())
+    if not files_named and any(t.is_kind(SQL_KIND) or t.is_kind(CONFIG_KIND) for t in tickets.values()):
+        result.unknown.append(
+            Finding("没有按文件核对", "汇总单里没有认出写文件的那一列，或者整列是空的。列名要带“文件”或“路径”")
+        )
+    for (number, path), found in sorted(untyped.items()):
+        result.unknown.append(
+            Finding("不知道文件会不会进包", f"{path}：汇总单里没有写备单 {number} 的类型", lines(found))
+        )
+
+    for number, ticket in sorted(tickets.items()):
+        if number not in by_ticket:
+            hint = _mentions("\n".join(c.message for c in commits), [number])
+            result.missing.append(
+                Finding(
+                    f"备单 {number} 没有找到提交",
+                    "分支上有提交提到它，但没有写在最开头" if hint else "可能还没有合并到这个分支，或者提交时没写备单号",
+                )
+            )
+            continue
+        touched = {f for c in by_ticket[number] for f in c.files}
+        for path in sorted(ticket.files):
+            if not any(_same_file(f, path) for f in touched):
+                result.missing.append(
+                    Finding(f"备单 {number} 登记的文件没有找到", f"{path}：这个备单号的提交里没有改过它")
+                )
+            elif not any(_same_file(f, path) for f in files):
+                result.missing.append(Finding(f"备单 {number} 登记的文件已经被删掉", path))
+        mine = taken.get(number, set())
+        for kind, patterns in ((SQL_KIND, layout.sql), (CONFIG_KIND, layout.config)):
+            if patterns and ticket.is_kind(kind) and not any(_matches(f, patterns) for f in mine):
+                result.unknown.append(
+                    Finding(f"{kind}备单 {number} 的提交里没有{kind}的文件", "请核对是不是用错了备单号")
+                )
+        if files_named:
+            extra_files = sorted(f for f in mine & files if not any(_same_file(f, p) for p in ticket.files))
+            if extra_files:
+                result.unknown.append(
+                    Finding(f"备单 {number} 提交了没有登记的文件", "、".join(extra_files))
+                )
+    for path, found in sorted(loose_files.items()):
+        kind = "SQL" if _matches(path, layout.sql) else "配置文件"
+        why = _why_not_taken(found[0], tickets, SQL_KIND if kind == "SQL" else CONFIG_KIND)
+        # Once more under a ticket of its kind is enough: the build then takes the whole file.
+        if any(path in paths for paths in taken.values()):
+            result.unknown.append(
+                Finding(
+                    f"{kind} 有一部分提交没用对备单号", f"{path}：{why}。请核对出来的内容是不是最新的", lines(found)
+                )
+            )
+        else:
+            result.missing.append(
+                Finding(f"{kind} 不会进包", f"{path}：{why}", lines(found))
+            )
+    for module, found in sorted(not_built.items()):
+        needed = "、".join(sorted(modules.carriers[module]))
+        result.missing.append(
+            Finding(f"{module} 的改动不会进包", f"备单里没有人填 {needed}", lines(found))
+        )
+
+    known = answers or {}
+    for module, found in sorted(changed.items()):
+        left = modules.carriers[module] - building
+        if not modules.carriers[module] & building:
+            continue  # already listed as missing altogether
+        sha = found[0].sha[:10]
+        result.questions += [
+            Question(module, sha, d, known.get((module, sha, d), "")) for d in sorted(left)
+        ]
+
+    for (module, why), found in sorted(extra.items()):
+        result.extra.append(Finding(f"{module} 会带上没登记的改动", why, lines(found)))
+    for (module, number), found in sorted(wrong_module.items()):
+        result.extra.append(
+            Finding(f"{module} 的改动靠别人的备单才进包", f"备单 {number} 没有填这个模块", lines(found))
+        )
+    for name, found in sorted(unplaced.items()):
+        result.unknown.append(Finding("不知道会不会进包", f"{name} 没有对应的部署模块", lines(found)))
+    edited = [c for c in commits if c.merge and c.files]
+    if edited:
+        result.unknown.append(Finding("合并时手工改过文件", "请核对合并的结果", lines(edited)))
+    return result

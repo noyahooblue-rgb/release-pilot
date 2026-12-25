@@ -167,7 +167,11 @@
             files[picker.dataset.letter] = name;
           }
           data.builds = data.builds || {};
-          data.builds[group.dataset.pipeline] = { build_id: group.querySelector("[data-build-id]").value, files };
+          data.builds[group.dataset.pipeline] = {
+            build_id: (group.querySelector("[data-build-id]") || { value: "" }).value,
+            files,
+            without: [...group.querySelectorAll("[data-without]:checked")].map((el) => el.dataset.without),
+          };
         }
         const picker = data.builds ? null : manualForm.querySelector('input[type="file"]');
         for (const file of picker ? picker.files : []) {
@@ -188,22 +192,21 @@
     });
   }
 
-  const taskForm = document.getElementById("rp-task-form");
-  if (taskForm) {
+  document.querySelectorAll(".rp-task-form").forEach((taskForm) => {
     taskForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         await postJson(
           "/api/orders/" + encodeURIComponent(taskForm.dataset.orderId) +
             "/tasks/" + encodeURIComponent(taskForm.dataset.taskId),
-          { result: document.getElementById("rp-task-result").value },
+          { result: taskForm.querySelector("input").value },
         );
         window.location.reload();
       } catch (err) {
-        showToast(document.getElementById("rp-task-toast"), err.message, true);
+        showToast(taskForm.nextElementSibling, err.message, true);
       }
     });
-  }
+  });
 
   const backForm = document.getElementById("rp-back-form");
   if (backForm) {

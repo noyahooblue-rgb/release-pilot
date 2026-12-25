@@ -34,6 +34,7 @@ from pilot.core.human_steps import (
     AFTER_PUBLISH,
     HUMAN_TASK,
     MANUAL_STEPS,
+    next_tasks,
     open_tasks,
     result_fillers,
     review_digest,
@@ -56,6 +57,7 @@ from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
 from pilot.steps.manual_results import COLUMNS, entries_text, version_digest
 from pilot.steps.sub_versions import ReleaseShape, order_versions, package_parts
+from pilot.steps.summary_plan import build_parameters, tickets_text
 from pilot.web.helper_routes import AGENT_PREFIX, helper_router
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
@@ -139,7 +141,8 @@ JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 
 #: Written by a step or an approval, never by whoever opens an order.
 STEP_RESULT_KEYS = frozenset(
-    {"sub_versions", "approval", "tasks", "files", "material_check", "build", "package", "ingest", "publish"}
+    {"sub_versions", "approval", "tasks", "files", "tickets", "release_tasks", "material_check", "build", "package"}
+    | {"ingest", "publish"}
 )
 
 
@@ -404,6 +407,13 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         except (OSError, ValueError, yaml.YAMLError):
             return None
 
+    def summary_for_page() -> bool:
+        """Whether releases of this site come from the summary of their tickets."""
+        try:
+            return services.pipeline.package_template().documents is not None
+        except (OSError, ValueError, yaml.YAMLError):
+            return False
+
     @app.get("/", response_class=HTMLResponse)
     def home_page(request: Request, rp_session: str | None = Cookie(default=None)) -> HTMLResponse:
         sess = services.auth.get_session(rp_session)
@@ -458,27 +468,29 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         build_effect = services.orders.effects.latest(order_id, TRIGGER_BUILD)
         inbox_files = services.pipeline.manual.inbox(order_id).files(order.plan)
         waiting_at = order.failed_stage if order.stage == Stage.NEEDS_ACTION else ""
-        helper_ready = waiting_at in FIELDS and services.helper.flow(waiting_at) is not None
+        # The helper looks up a list of modules; it does not know the summary of tickets yet.
+        by_summary = summary_for_page()
+        helper_ready = (
+            not by_summary and waiting_at in FIELDS and services.helper.flow(waiting_at) is not None
+        )
         html = templates.env.get_template("order_detail.html").render(
             request=request,
             session=sess,
             order=order,
             transitions=transitions,
             audit_events=audit_events,
-            guide=build_guide(order, cfg),
+            guide=build_guide(order, cfg, summary=by_summary),
+            by_summary=by_summary,
+            summary_text=tickets_text(order.plan.get("tickets", [])),
+            build_parameters=build_parameters(order.plan),
             manual_step=order.failed_stage in MANUAL_STEPS and order.reason_code != HUMAN_TASK,
-            open_task=next(
-                iter(
-                    open_tasks(
-                        cfg.human_tasks,
-                        order.plan,
-                        AFTER_PUBLISH if order.stage == Stage.PUBLISHED else order.failed_stage,
-                    )
-                ),
-                None,
+            open_tasks=next_tasks(
+                services.orders.waiting_tasks(
+                    order.plan, AFTER_PUBLISH if order.stage == Stage.PUBLISHED else order.failed_stage
+                )
             )
             if order.stage == Stage.PUBLISHED or order.reason_code == HUMAN_TASK
-            else None,
+            else [],
             entry_columns=COLUMNS,
             helper_ready=helper_ready,
             helper_job=services.helper.latest(sess.username, order_id=order_id, kinds=(QUERY,))
@@ -768,7 +780,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         with order_errors():
             order = services.orders.get_order(order_id)
         return Response(
-            guide_text(order, cfg),
+            guide_text(order, cfg, summary=summary_for_page()),
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{order.id}.md"'},
         )

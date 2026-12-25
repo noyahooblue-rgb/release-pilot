@@ -18,6 +18,8 @@ from typing import Any
 MANUAL_STEPS = ("COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "INGEST", "PUBLISHING")
 STEP_ORDER = ("COLLECT_PLAN", "CHECK_MATERIALS", "BUILD", "PACKAGE", "INGEST", "PUBLISHING")
 AFTER_PUBLISH = "DONE"
+#: Between the two halves of INGEST: the files are in the relay for everybody to check, nothing is sealed.
+BEFORE_SEAL = "SEAL"
 
 #: Why an order waits although nothing went wrong.
 MANUAL_STEP = "MANUAL_STEP"
@@ -25,11 +27,11 @@ HUMAN_TASK = "HUMAN_TASK"
 SENT_BACK = "SENT_BACK"
 
 #: What an order remembers about having been sent back; collecting the list again must not lose it.
-SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds")
+SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds", "relay_leftover")
 
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
 _RESULTS = {
-    "COLLECT_PLAN": ("entries",),
+    "COLLECT_PLAN": ("entries", "tickets", "release_tasks"),
     "CHECK_MATERIALS": ("material_check",),
     "BUILD": ("build",),
     "PACKAGE": ("package",),
@@ -53,7 +55,7 @@ class HumanTask:
             raise ValueError(f"人工事项编号只能用小写字母、数字和下划线：{self.id}")
         if not self.name.strip():
             raise ValueError(f"人工事项 {self.id} 没有名称")
-        if self.before not in (*STEP_ORDER, AFTER_PUBLISH):
+        if self.before not in (*STEP_ORDER, BEFORE_SEAL, AFTER_PUBLISH):
             raise ValueError(f"人工事项 {self.id} 的 before 写错了：{self.before}")
 
 
@@ -90,6 +92,34 @@ def open_tasks(tasks: tuple[HumanTask, ...], plan: dict[str, Any], before: str) 
     return [t for t in tasks if t.before == before and t.id not in done]
 
 
+def is_uploaded(plan: dict[str, Any]) -> bool:
+    """The files are in the relay and wait for the checks before sealing."""
+    ingest = plan.get("ingest", {})
+    return bool(ingest.get("uploaded")) and not ingest.get("sealed")
+
+
+def uploaded_paths(plan: dict[str, Any]) -> list[str]:
+    """Where the package of this order goes in the relay, one path for each version."""
+    package = plan.get("package") or {}
+    return [str(p["target_path"]) for p in package.get("versions") or [package] if p.get("target_path")]
+
+
+def tasks_at(
+    tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str, *, by_hand: bool = False
+) -> list[HumanTask]:
+    """Open tasks of an order that stands at ``step``. By hand, sealing is part of the person's step."""
+    waiting = open_tasks(tasks, plan, step)
+    if step == "INGEST" and (by_hand or is_uploaded(plan)):
+        waiting += open_tasks(tasks, plan, BEFORE_SEAL)
+    return waiting
+
+
+def next_tasks(waiting: list[HumanTask]) -> list[HumanTask]:
+    """Those a person may record now: one after the other, only the checks before sealing in any order."""
+    together = [t for t in waiting if t.before == BEFORE_SEAL]
+    return together if waiting and waiting[0].before == BEFORE_SEAL else waiting[:1]
+
+
 def tasks_before(tasks: tuple[HumanTask, ...], step: str) -> set[str]:
     """Ids of the tasks that stay valid when an order goes back to ``step``."""
     upto = STEP_ORDER[: STEP_ORDER.index(step) + 1] if step in STEP_ORDER else STEP_ORDER[:-1]
@@ -113,6 +143,10 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
     # The relay answers a repeated attempt with the finished session of the old content.
     kept["relay_attempt_no"] = int(plan.get("relay_attempt_no", 1) or 1) + 1
     kept["sent_back"] = int(plan.get("sent_back", 0)) + 1
+    # Perhaps nothing arrived there, or all of it was sealed: the relay is asked before it matters.
+    leftover = {*plan.get("relay_leftover", []), *uploaded_paths(plan)}
+    if leftover:
+        kept["relay_leftover"] = sorted(leftover)
     if "tasks" in kept:
         valid = tasks_before(tasks, step)
         kept["tasks"] = {k: v for k, v in kept["tasks"].items() if k in valid}
@@ -121,7 +155,10 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
 
 def list_digest(plan: dict[str, Any]) -> str:
     """Identifies the module list that a build was made from."""
-    return hashlib.sha256(json.dumps(plan.get("entries", []), sort_keys=True).encode()).hexdigest()
+    listed = plan.get("entries", [])
+    if plan.get("tickets"):  # the numbers decide which SQL and configuration files are built
+        listed = [listed, plan["tickets"]]
+    return hashlib.sha256(json.dumps(listed, sort_keys=True).encode()).hexdigest()
 
 
 def review_digest(plan: dict[str, Any]) -> str:
@@ -134,6 +171,10 @@ def result_fillers(plan: dict[str, Any]) -> set[str]:
     build, ingest = plan.get("build", {}), plan.get("ingest", {})
     fillers = {str(build.get("filled_by", ""))}
     fillers |= {str(part.get("artifact_by", "")) for part in build.get("parts") or [build]}
+    documents = plan.get("material_check", {})
+    fillers.add(str(documents.get("documents_by", "")))
+    if documents.get("reason"):
+        fillers.add(str(documents.get("filled_by", "")))
     if not ingest.get("verified", True):
         fillers.add(str(ingest.get("filled_by", "")))
     return fillers - {""}

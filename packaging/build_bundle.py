@@ -4,8 +4,10 @@ Run it on any machine with Python 3.11+, git and internet access, from a clean c
 
     python packaging/build_bundle.py
     python packaging/build_bundle.py --helper PATH-TO-WEB-PILOT
+    python packaging/build_bundle.py --precheck
 
-The second form builds the browser helper instead, the program for a person's own desktop.
+The second form builds the browser helper instead, the program for a person's own desktop. The third
+builds the check before a build, which needs neither the platform nor an installation.
 
 Every download is pinned by SHA-256. The program files come from the current commit, not from the
 working copy, so the same commit always gives the same files.
@@ -39,6 +41,9 @@ WINSW = (
 WEB_PILOT = "e127a97ea49762da9d92403015afd65a5f09e3d9"
 HELPER_BAT = (
     '@echo off\r\ncd /d "%~dp0"\r\npython\\python.exe -I -X utf8 -m pilot.helper_client\r\npause\r\n'
+)
+PRECHECK_BAT = (
+    '@echo off\r\ncd /d "%~dp0"\r\npython\\python.exe -I -X utf8 -m pilot.precheck\r\npause\r\n'
 )
 #: Parts of the Python distribution nobody needs at run time.
 UNUSED_LIB = ("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "site-packages")
@@ -191,24 +196,45 @@ def fill_helper(bundle: Path, web_pilot: Path) -> None:
     (bundle / "启动助手.bat").write_bytes(HELPER_BAT.encode("ascii"))
 
 
+def fill_precheck(bundle: Path) -> None:
+    """Runs from where it is unpacked, on the PC that has the clone of the code."""
+    add_libraries(bundle / "python" / "Lib" / "site-packages", "requirements-precheck-windows.txt")
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp)
+        unpack(source, "HEAD", "pilot", "packaging/precheck")
+        app = bundle / "app" / "pilot"
+        shutil.copytree(source / "pilot" / "precheck", app / "precheck")
+        shutil.copyfile(source / "pilot" / "__init__.py", app / "__init__.py")
+        (app / "web" / "static").mkdir(parents=True)
+        style = Path("web", "static", "tokens.css")
+        shutil.copyfile(source / "pilot" / style, app / style)
+        shutil.copytree(source / "packaging" / "precheck", bundle, dirs_exist_ok=True)
+    (bundle / "出包前检查.bat").write_bytes(PRECHECK_BAT.encode("ascii"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="打 Windows 离线安装包")
     parser.add_argument("--output", type=Path, default=REPO / "dist")
     parser.add_argument("--helper", type=Path, metavar="WEB_PILOT", help="改打浏览器助手的包")
+    parser.add_argument("--precheck", action="store_true", help="改打出包前检查的包")
     args = parser.parse_args()
+    if args.helper and args.precheck:
+        parser.error("--helper 和 --precheck 一次只能选一个")
     version = (
         git("show", "-s", "--format=%cd-%h", "--date=format:%Y%m%d", "--abbrev=7", "HEAD")
         .decode()
         .strip()
     )
     args.output.mkdir(parents=True, exist_ok=True)
-    product = "release-pilot-helper" if args.helper else "release-pilot"
+    product = "release-pilot" + ("-helper" if args.helper else "-precheck" if args.precheck else "")
     target = args.output / f"{product}-{version}-windows.zip"
     with tempfile.TemporaryDirectory() as tmp:
         bundle = Path(tmp) / f"{product}-{version}"
         add_python(bundle / "python")
         if args.helper:
             fill_helper(bundle, args.helper)
+        elif args.precheck:
+            fill_precheck(bundle)
         else:
             fill_platform(bundle)
         (bundle / "VERSION.txt").write_bytes(version.encode())
