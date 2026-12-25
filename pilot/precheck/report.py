@@ -65,6 +65,11 @@ def html_report(result: Result, answers_name: str) -> str:
         f"{result.commit_count} 个提交；汇总单 {result.ticket_count} 张备单；"
         f"会构建 {'、'.join(result.building) or '（备单里没有部署模块）'}"
     )
+    if result.unconfirmed:
+        facts += (
+            "。代码提交里还有这些备单号，汇总单不列普通备单，请到备单平台核对是不是这次要出的："
+            + "、".join(result.unconfirmed)
+        )
     return (
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>出包前检查</title>'
         f"<style>{_TOKENS.read_text(encoding='utf-8')}</style></head><body><main class=\"container\">"

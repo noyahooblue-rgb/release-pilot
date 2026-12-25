@@ -10,7 +10,6 @@ from pilot.core.human_steps import AFTER_PUBLISH, BEFORE_SEAL, HumanTask, is_upl
 from pilot.core.state_machine import Order, Stage
 from pilot.steps.manual_results import COLUMNS
 from pilot.steps.sub_versions import order_versions, package_parts
-from pilot.steps.summary_plan import build_parameters
 
 STEP_NAMES = {
     Stage.COLLECT_PLAN.value: "汇总模块清单",
@@ -38,11 +37,11 @@ DEFAULT_GUIDES = {
 
 #: The same steps when the release comes from the summary of its tickets.
 SUMMARY_GUIDES = {
-    Stage.COLLECT_PLAN.value: "在备单平台全选待出版本的备单，点版本确认，把汇总单连表头一起复制过来。"
-    "再写上本次的任务，每行一个，开头写任务号。",
+    Stage.COLLECT_PLAN.value: "在备单平台全选待出版本的备单，点版本确认，把汇总单的内容抄到对应的名称后面。"
+    "这次是批次的最后一个功能版本时，再填上正式版本号，平台会把整个批次的内容补齐。",
     Stage.CHECK_MATERIALS.value: "从代码平台取出本批次的任务文档和安装、维护、应急手册，打成一个 zip 上传。"
     "zip 里的目录会原样放进每个版本的文档目录。",
-    Stage.BUILD.value: "按下面列出的参数跑流水线。跑完后填构建编号，上传产物。",
+    Stage.BUILD.value: "按下面列出的参数依次跑流水线，批次第一次出版本先从上一批次拷贝。跑完后填构建编号，上传产物。",
 }
 
 _ORDER = list(STEP_NAMES)
@@ -120,7 +119,13 @@ def _task_item(task: HumanTask, done: dict[str, Any] | None, reached: bool) -> G
     return GuideItem(task.id, task.name, "now" if reached else "next", task.how)
 
 
-def guide_text(order: Order, config: PilotConfig, *, summary: bool = False) -> str:
+def guide_text(
+    order: Order,
+    config: PilotConfig,
+    *,
+    summary: bool = False,
+    parameters: list[tuple[str, list[tuple[str, str]]]] | None = None,
+) -> str:
     """The guide as Markdown, readable without this platform."""
     marks = {"done": "已完成", "now": "现在做", "next": "接下来"}
     lines = [f"# {order.version_name} 发版步骤", "", f"单号 {order.id}，开单人 {order.created_by}。", ""]
@@ -136,9 +141,9 @@ def guide_text(order: Order, config: PilotConfig, *, summary: bool = False) -> s
         lines.append("")
         lines += [t for t in (item.how if item.state != "done" else "", item.note) if t]
         lines.append("")
-    parameters = build_parameters(order.plan)
+    for pipeline, fields in parameters or []:
+        lines += [f"## 填到{pipeline}", "", *(f"- {name}：{value or '（留空）'}" for name, value in fields), ""]
     if parameters:
-        lines += ["## 流水线参数", "", *(f"- {name}：{value}" for name, value in parameters), ""]
         lines += ["## 本次任务", "", *(f"- {t}" for t in order.plan.get("release_tasks", []))]
     entries = [] if parameters else order.plan.get("entries", [])
     if entries:

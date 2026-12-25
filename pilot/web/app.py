@@ -47,6 +47,7 @@ from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
 from pilot.core.state_machine import (
     DuplicateActiveOrderError,
     InvalidTransitionError,
+    Order,
     OrderNotFoundError,
     OrderStore,
     SelfApprovalError,
@@ -54,10 +55,11 @@ from pilot.core.state_machine import (
     is_stale_build,
 )
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
+from pilot.steps.formal_version import functional_order
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
 from pilot.steps.manual_results import COLUMNS, entries_text, version_digest
 from pilot.steps.sub_versions import ReleaseShape, order_versions, package_parts
-from pilot.steps.summary_plan import build_parameters, tickets_text
+from pilot.steps.summary_plan import build_parameters, summary_text
 from pilot.web.helper_routes import AGENT_PREFIX, helper_router
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
@@ -142,7 +144,7 @@ JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 #: Written by a step or an approval, never by whoever opens an order.
 STEP_RESULT_KEYS = frozenset(
     {"sub_versions", "approval", "tasks", "files", "tickets", "release_tasks", "material_check", "build", "package"}
-    | {"ingest", "publish"}
+    | {"ingest", "publish", "form", "formal_version", "batch_added", "same_build_as"}
 )
 
 
@@ -414,6 +416,21 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         except (OSError, ValueError, yaml.YAMLError):
             return False
 
+    def is_formal(order: Order) -> bool:
+        try:
+            return services.pipeline.package_template().is_formal(order.version_name)
+        except (OSError, ValueError, yaml.YAMLError):
+            return True
+
+    def parameters_for_page(order: Order) -> list[tuple[str, list[tuple[str, str]]]]:
+        """What to type into the build platform; nothing for a version that another build brings along."""
+        if order.plan.get("same_build_as"):
+            return []
+        try:
+            return build_parameters(order.version_name, order.plan, shape_for_page(), formal=is_formal(order))
+        except ValueError:  # the naming rule of the site changed after the order was opened
+            return []
+
     @app.get("/", response_class=HTMLResponse)
     def home_page(request: Request, rp_session: str | None = Cookie(default=None)) -> HTMLResponse:
         sess = services.auth.get_session(rp_session)
@@ -481,8 +498,12 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             audit_events=audit_events,
             guide=build_guide(order, cfg, summary=by_summary),
             by_summary=by_summary,
-            summary_text=tickets_text(order.plan.get("tickets", [])),
-            build_parameters=build_parameters(order.plan),
+            summary_text=summary_text(order.plan),
+            build_parameters=parameters_for_page(order),
+            is_formal=is_formal(order),
+            functional=functional_order(services.orders, order)
+            if by_summary and waiting_at == Stage.COLLECT_PLAN.value
+            else None,
             manual_step=order.failed_stage in MANUAL_STEPS and order.reason_code != HUMAN_TASK,
             open_tasks=next_tasks(
                 services.orders.waiting_tasks(
@@ -780,7 +801,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         with order_errors():
             order = services.orders.get_order(order_id)
         return Response(
-            guide_text(order, cfg, summary=summary_for_page()),
+            guide_text(order, cfg, summary=summary_for_page(), parameters=parameters_for_page(order)),
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{order.id}.md"'},
         )

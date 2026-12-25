@@ -10,7 +10,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from pilot.precheck.inputs import Ticket, parse_summary
+from pilot.precheck.inputs import CONFIG_KIND, FORM_LABELS, SQL_KIND, Ticket, read_summary
+from pilot.steps.sub_versions import TOKEN_RE, ReleaseShape
 
 #: Tickets of this kind only have code, which the builds always bring.
 CODE_KIND = "普通"
@@ -47,7 +48,8 @@ def summary_result(text: str, tasks_text: str, kinds: set[str]) -> dict[str, Any
 
     ``kinds``: those that have a source of their own. A kind that no source knows would lose its files.
     """
-    tickets = parse_summary(text)
+    summary = read_summary(text)
+    tickets = summary.tickets
     for t in tickets.values():
         t.kinds = {k.removesuffix("备单") or k for k in t.kinds}
         unknown = sorted(t.kinds - kinds - {CODE_KIND})
@@ -60,29 +62,42 @@ def summary_result(text: str, tasks_text: str, kinds: set[str]) -> dict[str, Any
     without = sorted(t.number for t in tickets.values() if CODE_KIND in t.kinds and not t.modules)
     if without:
         raise ValueError(f"{CODE_KIND}备单 {'、'.join(without)} 没有填模块")
-    if not any(t.modules for t in tickets.values()):
+    if not summary.modules:
         raise ValueError("整张汇总单没有一个模块。只改 SQL 或配置文件时要不要出模块还没有确认，请先手工发版")
     tasks = list(dict.fromkeys(line.strip() for line in tasks_text.splitlines() if line.strip()))
+    named = {task.split()[0] for task in tasks}
+    tasks += [t for t in summary.tasks if t not in named]
     if not tasks:
         raise ValueError("请填写本次的任务，每行一个")
-    modules = sorted({m for t in tickets.values() for m in t.modules})
     return {
-        "entries": [{"module": m} for m in modules],
+        "entries": [{"module": m} for m in sorted(summary.modules)],
         "tickets": [
             {"number": t.number, "kinds": sorted(t.kinds), "modules": sorted(t.modules), "files": sorted(t.files)}
             for t in tickets.values()
         ],
         "release_tasks": tasks,
+        "form": None if summary.by_ticket else {"branch": summary.branch, "files": sorted(summary.files)},
         "source_orders": [],
     }
 
 
-def tickets_text(tickets: list[dict[str, Any]]) -> str:
-    """The kept summary as rows that ``summary_result`` reads, for a person to correct."""
+def summary_text(plan: dict[str, Any]) -> str:
+    """The kept summary as ``summary_result`` reads it, for a person to correct; empty fields to fill in at first."""
+    tickets, form = plan.get("tickets", []), plan.get("form") or {}
+    if form or not tickets:
+        values = {
+            "branch": form.get("branch", ""),
+            "tasks": ",".join(str(t).split()[0] for t in plan.get("release_tasks", [])),
+            "sql": ",".join(tickets_of_kind(plan, SQL_KIND)),
+            "config": ",".join(tickets_of_kind(plan, CONFIG_KIND)),
+            "modules": ",".join(str(e["module"]) for e in plan.get("entries", [])),
+            "files": "\n".join(form.get("files", [])),
+        }
+        return "\n".join(f"{label}：{values[key]}" for key, label in FORM_LABELS.items())
     rows = [
         "\t".join([t["number"], *("、".join(t[key]) for key in ("kinds", "modules", "files"))]) for t in tickets
     ]
-    return "\n".join(["\t".join(SUMMARY_COLUMNS), *rows]) if rows else ""
+    return "\n".join(["\t".join(SUMMARY_COLUMNS), *rows])
 
 
 def _tickets(plan: dict[str, Any]) -> list[Ticket]:
@@ -95,16 +110,51 @@ def tickets_of_kind(plan: dict[str, Any], kind: str) -> list[str]:
     return [t.number for t in _tickets(plan) if kind in t.kinds]
 
 
-def build_parameters(plan: dict[str, Any]) -> list[tuple[str, str]]:
-    """What a person types into the build platform, ready to copy: (name, value)."""
+def build_parameters(
+    version_name: str, plan: dict[str, Any], shape: ReleaseShape | None, *, formal: bool
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    """What a person types into the build platform, ready to copy: (pipeline, [(field, value)]).
+
+    A field about a version that this release does not make is empty. ``formal``: this order is itself the
+    formal version, so the numbers of the functional version are unknown here.
+    """
     tickets = _tickets(plan)
-    if not tickets:
+    if not tickets and not plan.get("form"):
         return []
-    kinds = list(dict.fromkeys(k for t in tickets for k in sorted(t.kinds)))
-    return [
-        ("涉及模块", ",".join(str(e["module"]) for e in plan.get("entries", []))),
-        *((f"{kind}备单号", ",".join(tickets_of_kind(plan, kind))) for kind in kinds),
-    ]
+    modules = ",".join(str(e["module"]) for e in plan.get("entries", []))
+    pipelines = [p for p in shape.pipelines if p.parameters] if shape is not None else []
+    if not pipelines or shape is None:
+        kinds = list(dict.fromkeys(k for t in tickets for k in sorted(t.kinds)))
+        numbers = [(f"{kind}备单号", ",".join(tickets_of_kind(plan, kind))) for kind in kinds]
+        return [("流水线参数", [("涉及模块", modules), *numbers])]
+
+    letters = [str(v["letter"]) for v in plan.get("sub_versions", [])]
+    functional = "" if formal else version_name
+    also = version_name if formal else str(plan.get("formal_version", ""))
+    words = {
+        "version": functional,
+        "formal": also,
+        "modules": modules,
+        "branch": str((plan.get("form") or {}).get("branch", "")),
+        "is_formal": "true" if also else "false",
+    }
+    for prefix, base in (("", functional), ("formal_", also)):
+        if base:
+            words |= {prefix + v.letter: v.name for v in shape.names(base, letters)}
+
+    def value(text: str) -> str:
+        found = {}
+        for word in TOKEN_RE.findall(text):
+            what, _, kind = word.partition(":")
+            if kind:
+                numbers = ",".join(tickets_of_kind(plan, kind))
+                found[word] = numbers if what == "tickets" else "true" if numbers else "false"
+            else:
+                found[word] = words.get(word, "")
+        # A prefix alone is not a version number.
+        return "" if "" in found.values() else TOKEN_RE.sub(lambda m: found[m.group(1)], text)
+
+    return [(p.name, [(name, value(text)) for name, text in p.parameters]) for p in pipelines]
 
 
 def missing_documents(names: list[str], tasks: list[str], rules: DocumentRules, *, formal: bool) -> list[str]:

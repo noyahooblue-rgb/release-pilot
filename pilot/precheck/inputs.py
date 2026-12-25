@@ -56,6 +56,8 @@ class Layout:
     ignore: tuple[str, ...] = ()
     #: The local clone, so that it need not be typed each time.
     repo: str = ""
+    #: What a ticket number looks like at the start of a commit message.
+    ticket: str = r"[A-Za-z][A-Za-z0-9_]*-\d+"
 
 
 def _names(raw: Any, what: str) -> tuple[str, ...]:
@@ -79,7 +81,7 @@ def load_layout(path: Path) -> Layout:
         raw = _mapping(yaml.safe_load(read_text(path)), path.name)
     except yaml.YAMLError as exc:
         raise PrecheckError(f"{path.name} 的格式不对：{exc}") from exc
-    unknown = raw.keys() - {"deployed", "dirs", "uses", "sql", "config", "ignore", "repo"}
+    unknown = raw.keys() - {"deployed", "dirs", "uses", "sql", "config", "ignore", "repo", "ticket"}
     if unknown:
         raise PrecheckError(f"配置里有不认识的项：{'、'.join(sorted(unknown))}")
     deployed = _names(raw.get("deployed"), "deployed")
@@ -88,7 +90,14 @@ def load_layout(path: Path) -> Layout:
     uses = {k: frozenset(_names(v, f"uses.{k}")) for k, v in _mapping(raw.get("uses"), "uses").items()}
     if uses.keys() - set(deployed):
         raise PrecheckError(f"uses 里的 {'、'.join(sorted(uses.keys() - set(deployed)))} 不在 deployed 里")
+    ticket = str(raw.get("ticket") or Layout.ticket).strip()
+    try:
+        if re.compile(ticket).match(""):
+            raise PrecheckError("配置里的 ticket 太宽，什么都算备单号")
+    except re.error as exc:
+        raise PrecheckError(f"配置里的 ticket 不是合法的正则：{exc}") from exc
     return Layout(
+        ticket=ticket,
         deployed=deployed,
         dirs={k: str(v).replace("\\", "/").strip("/") for k, v in _mapping(raw.get("dirs"), "dirs").items()},
         uses=uses,
@@ -160,6 +169,103 @@ def parse_summary(text: str) -> dict[str, Ticket]:
     if not tickets:
         raise PrecheckError("汇总单里没有备单")
     return tickets
+
+
+@dataclass
+class Summary:
+    """What a release consists of, whichever way the ticket platform shows it."""
+
+    tickets: dict[str, Ticket] = field(default_factory=dict)
+    modules: set[str] = field(default_factory=set)
+    files: set[str] = field(default_factory=set)
+    tasks: list[str] = field(default_factory=list)
+    branch: str = ""
+    #: A table tells the modules and files of each ticket. The form tells only those of the whole
+    #: release, and it does not have the numbers of the tickets that are only about code.
+    by_ticket: bool = True
+
+
+#: The fields of the form that count, by the name they have here.
+FORM_LABELS = {
+    "branch": "分支",
+    "tasks": "任务编号",
+    "sql": "数据库备单号",
+    "config": "配置文件或脚本备单号",
+    "modules": "涉及jar包",
+    "files": "程序清单",
+}
+#: Its other fields: each ends the value of the field above it.
+_OTHER_LABELS = (
+    *("版本分类", "版本输入", "备单提交人", "敏捷组", "问题单编号", "是否涉及第三方jar包变更"),
+    *("手册路径", "备注", "修订记录"),
+)
+_LABEL_RE = re.compile(
+    r"\s*[*＊]?\s*("
+    + "|".join(sorted((*FORM_LABELS.values(), *_OTHER_LABELS), key=len, reverse=True))
+    + r")\s*[*＊]?\s*(?:[:：\s]\s*(.*)|$)",
+    re.IGNORECASE,
+)
+_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_EMPTY = {"无", "/", "-", "不涉及", "请输入", "请选择"}
+
+
+def _form_fields(text: str) -> dict[str, list[str]]:
+    keys = {label.lower(): key for key, label in FORM_LABELS.items()}
+    fields: dict[str, list[str]] = {}
+    current = ""
+    for line in text.splitlines():
+        found = _LABEL_RE.match(line)
+        if found:
+            current = keys.get(found.group(1).lower(), "")
+            line = found.group(2) or ""
+        if current:
+            fields.setdefault(current, []).append(line)
+    return fields
+
+
+def _words(lines: list[str], label: str) -> list[str]:
+    words = [w for w in re.split(r"[\s,，、;；]+", "\n".join(lines)) if w and w not in _EMPTY]
+    strange = [w for w in words if not _WORD_RE.fullmatch(w)]
+    if strange:
+        raise PrecheckError(f"“{label}”里有看不懂的内容：{'、'.join(strange[:3])}")
+    return list(dict.fromkeys(words))
+
+
+def read_summary(text: str) -> Summary:
+    """The summary as the form of the ticket platform ("名称：内容"), or as a table of tickets."""
+    first = next((line for line in text.splitlines() if line.strip()), "")
+    header = {c.strip().replace(" ", "") for c in re.split(r"[\t|,]", first)}
+    fields = {} if header & set(_HEADERS["ticket"]) else _form_fields(text)
+    if not fields:
+        tickets = parse_summary(text)
+        return Summary(
+            tickets,
+            {m for t in tickets.values() for m in t.modules},
+            {f for t in tickets.values() for f in t.files},
+        )
+    words = {
+        key: _words(fields.get(key, []), label)
+        for key, label in FORM_LABELS.items()
+        if key not in ("branch", "files")
+    }
+    tickets = {}
+    for key, kind in (("sql", SQL_KIND), ("config", CONFIG_KIND)):
+        for number in words[key]:
+            tickets.setdefault(number, Ticket(number)).kinds.add(kind)
+    if not tickets and not words["modules"]:
+        raise PrecheckError("汇总单里没有备单号，也没有模块，请核对有没有复制全")
+    branches = [line.strip() for line in fields.get("branch", []) if line.strip()]
+    if len(branches) > 1:
+        raise PrecheckError("“分支”只能有一个，请核对下面几行有没有带上名称")
+    files = {f.replace("\\", "/").strip("/") for f in _cells("\n".join(fields.get("files", [])))}
+    return Summary(
+        tickets,
+        set(words["modules"]),
+        files - _EMPTY - {""},
+        words["tasks"],
+        next(iter(branches), ""),
+        by_ticket=False,
+    )
 
 
 #: Before a commit in that file, as "git describe" writes it: Excel would turn 12345e6789 into a number.

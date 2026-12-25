@@ -374,7 +374,7 @@ def _make_package(
     relay_project: str,
     batch: str,
 ) -> dict[str, Any]:
-    if (template.documents is None) != (not order.plan.get("tickets")):
+    if (template.documents is None) != (order.plan.get("form") is None and not order.plan.get("tickets")):
         raise _PackagingError(
             "CONFIG_CHANGED",
             "开单之后配置里的 documents 改过，这张单的清单对不上了，请退回第一步重新填",

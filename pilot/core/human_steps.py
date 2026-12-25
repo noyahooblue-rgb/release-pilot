@@ -31,7 +31,7 @@ SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_buil
 
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
 _RESULTS = {
-    "COLLECT_PLAN": ("entries", "tickets", "release_tasks"),
+    "COLLECT_PLAN": ("entries", "tickets", "release_tasks", "form", "formal_version", "batch_added", "same_build_as"),
     "CHECK_MATERIALS": ("material_check",),
     "BUILD": ("build",),
     "PACKAGE": ("package",),
@@ -156,8 +156,10 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
 def list_digest(plan: dict[str, Any]) -> str:
     """Identifies the module list that a build was made from."""
     listed = plan.get("entries", [])
-    if plan.get("tickets"):  # the numbers decide which SQL and configuration files are built
-        listed = [listed, plan["tickets"]]
+    if plan.get("tickets") or plan.get("form"):  # the numbers decide which SQL and configuration files are built
+        listed = [listed, plan.get("tickets", [])]
+        if plan.get("formal_version"):  # another switch and more numbers on the build page
+            listed.append(plan["formal_version"])
     return hashlib.sha256(json.dumps(listed, sort_keys=True).encode()).hexdigest()
 
 

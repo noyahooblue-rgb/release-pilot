@@ -13,7 +13,13 @@ from test_sub_versions import BASE, LAYER, SOURCE, VM, VO, VY, Relay, zipped
 from pilot.core.config import PilotConfig
 from pilot.core.human_steps import MANUAL_STEPS, HumanTask, is_uploaded, result_fillers
 from pilot.steps.package_release import load_package_template, zip_names
-from pilot.steps.summary_plan import DocumentRules, missing_documents, summary_result, tickets_text
+from pilot.steps.summary_plan import (
+    DocumentRules,
+    build_parameters,
+    missing_documents,
+    summary_result,
+    summary_text,
+)
 
 PACKAGING = Path(__file__).parents[1] / "packaging"
 TEMPLATE = r"""
@@ -158,7 +164,7 @@ def test_the_summary_must_say_everything_the_packages_depend_on() -> None:
     kept = summary_result(SUMMARY, TASKS, {"数据库", "配置文件"})
     assert [e["module"] for e in kept["entries"]] == ["demo-core", "demo-pay"]
     # What the page shows again for a correction reads the same.
-    assert summary_result(tickets_text(kept["tickets"]), TASKS, {"数据库", "配置文件"}) == kept
+    assert summary_result(summary_text(kept), TASKS, {"数据库", "配置文件"}) == kept
 
 
 def test_a_formal_version_needs_more_documents() -> None:
@@ -191,7 +197,7 @@ def test_the_packages_hold_what_the_summary_promises(release: SummaryRelease) ->
     site = release.site
     oid = release.open()
     page = site.opener.get(f"/orders/{oid}").text
-    assert 'data-field="summary"' in page and 'data-field="release_tasks"' in page
+    assert 'data-field="summary"' in page and "配置文件或脚本备单号：" in page
     assert 'data-field="entries"' not in page
     release.fill(oid, "COLLECT_PLAN", summary=SUMMARY, release_tasks=TASKS)
 
@@ -471,9 +477,9 @@ def test_the_shipped_configuration_fits_together() -> None:
     config = PilotConfig.from_yaml(PACKAGING / "site" / "pilot.yaml")
     assert template.documents is not None and template.shape is not None
     assert [(p.id, p.kind, p.built) for p in template.shape.pipelines] == [
-        ("source", "", True),
-        ("script", "数据库", True),
-        ("config", "配置文件", False),
+        ("config", "配置文件", True),
+        ("app", "", True),
+        ("sql", "数据库", False),
     ]
     assert [t.id for t in config.human_tasks if t.before == "SEAL"] == [
         "developer_check",
@@ -486,3 +492,122 @@ def test_a_source_for_a_kind_needs_the_summary(tmp_path: Path) -> None:
     path.write_text(TEMPLATE.replace("  documents:", "  ignored:"), encoding="utf-8")
     with pytest.raises(ValueError, match="documents"):
         load_package_template(path)
+
+
+# ---- the form, the two pipelines, and the formal version of the same build -----------
+
+FORM = (
+    "分支：DEMO_P20261224_dev\n任务编号：{tasks}\n数据库备单号：{sql}\n"
+    "配置文件或脚本备单号：{config}\n涉及jar包：{modules}\n程序清单：{files}\n"
+)
+FORMAL = "DEMO-G-APP_V01.1_SP"
+
+
+def shipped(version: str, form: dict[str, str], formal: str = "", letters: str = "YOM") -> dict[str, dict[str, str]]:
+    template = load_package_template(PACKAGING / "site" / "package-template.yaml")
+    assert template.shape is not None
+    kinds = {p.kind for p in template.shape.pipelines}
+    plan = summary_result(FORM.format(**form), "", kinds) | {
+        "formal_version": formal,
+        "sub_versions": [{"letter": x} for x in letters],
+    }
+    fields = build_parameters(version, plan, template.shape, formal=template.is_formal(version))
+    return {name[:5]: dict(values) for name, values in fields}
+
+
+def test_every_field_of_both_pipelines_is_worked_out() -> None:
+    base = "DEMO-ABC-APP_V01.1_B53.01"
+    form = {"tasks": "T1", "sql": "DEMO-2,DEMO-4", "config": "DEMO-3", "modules": "a-server,b-server", "files": ""}
+    both = shipped(base, form, FORMAL)
+    assert both["第一条流水"] == {
+        "label": base,
+        "label_Y": "DEMO-ABC-APP_V01.1Y_B53.01",
+        "label_O": "DEMO-ABC-APP_V01.1O_B53.01",
+        "label_M": "DEMO-ABC-APP_V01.1M_B53.01",
+        "tobranch": "DEMO_P20261224_dev",
+        "Joblist": "DEMO-3",
+    }
+    second = both["第二条流水"]
+    assert second["label_Y"] == "tsf_DEMO-ABC-APP_V01.1Y_B53.01"
+    assert second["name_jar"] == "a-server,b-server" and second["Joblist"] == "DEMO-2,DEMO-4"
+    assert (second["pack_database"], second["is_SP_or_ZP"]) == ("true", "true")
+    assert second["sp_label_M"] == "tsf_DEMO-G-APP_V01.1M_SP"
+
+    plain = shipped(base, {**form, "sql": "", "config": "无"}, letters="Y")
+    assert plain["第一条流水"]["Joblist"] == "" and plain["第一条流水"]["label_O"] == ""
+    second = plain["第二条流水"]
+    assert (second["pack_database"], second["is_SP_or_ZP"]) == ("false", "false")
+    assert second["Joblist"] == second["sp_label_Y"] == second["label_M"] == ""
+
+
+def test_unknown_words_in_parameters_are_refused(tmp_path: Path) -> None:
+    path = tmp_path / "t.yaml"
+    for bad in ("{X}", "{formal_X}", "{has}", "{Y"):
+        text = TEMPLATE.replace("name: 源码流水线", f'name: 源码流水线, parameters: {{label: "{bad}"}}')
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="不认识"):
+            load_package_template(path)
+
+
+def test_the_last_version_covers_the_batch_and_brings_the_formal_one(release: SummaryRelease) -> None:
+    site, store = release.site, release.store
+    text = release.template.read_text(encoding="utf-8")
+    release.template.write_text(
+        text.replace("formal: false}\n", "formal: false}\n    - {prefix: DEMO-G-, bucket: DEMO-G}\n"), encoding="utf-8"
+    )
+    first = release.open(BASE)
+    old = FORM.format(tasks="DEMO-T1", sql="DEMO-2", config="DEMO-9", modules="demo-core", files="sql/a.sql")
+    release.fill(first, "COLLECT_PLAN", summary=old)
+
+    last = release.open(BASE + ".01")
+    now = FORM.format(tasks="DEMO-T2", sql="", config="DEMO-3", modules="demo-pay", files="conf/a.yml")
+    for wrong, why in ((BASE, "不是正式版本"), ("DEMO-G-APP", "对不上"), ("DEMO-G-APP_V01.1Y_SP", "字母")):
+        assert why in release.refused(last, "COLLECT_PLAN", summary=now, formal_version=wrong)
+    release.fill(last, "COLLECT_PLAN", summary=now, formal_version=FORMAL, left_out="DEMO-9")
+    plan = store.get_order(last).plan
+    assert [t["number"] for t in plan["tickets"]] == ["DEMO-3", "DEMO-2"]
+    assert [e["module"] for e in plan["entries"]] == ["demo-core", "demo-pay"]
+    assert plan["release_tasks"] == ["DEMO-T2", "DEMO-T1"] and plan["form"]["files"] == ["conf/a.yml", "sql/a.sql"]
+    page = site.opener.get(f"/orders/{last}").text
+    assert "补进来：DEMO-2、demo-core、DEMO-T1" in page and "没有补：DEMO-9" in page
+
+    formal = release.open(FORMAL)
+    assert "data-field=\"same_build\"" in site.opener.get(f"/orders/{formal}").text
+    release.fill(formal, "COLLECT_PLAN", same_build=True, summary="")
+    assert store.get_order(formal).plan["same_build_as"] == BASE + ".01"
+    reports = {f"DEMO-T{n}/测试报告.docx": b"r" for n in (1, 2)}
+    for oid in (last, formal):
+        site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        site.upload(site.opener, oid, "docs.zip", zipped(DOCS | reports))
+        release.fill(oid, "CHECK_MATERIALS", file="docs.zip")
+        site.wait(oid, "BUILD", "MANUAL_STEP")
+    assert "不用再跑流水线" in site.opener.get(f"/orders/{formal}").text
+
+    def built(oid: str, number: str) -> dict[str, Any]:
+        names = [v["name"] for v in store.get_order(oid).plan["sub_versions"]]
+        site.upload(site.filler, oid, "source.zip", zipped({f"{n}/app.jar": n.encode() for n in names}))
+        site.upload(site.filler, oid, "script.zip", zipped({"a.sql": b"1"}))
+        for x in "YOM":
+            site.upload(site.filler, oid, f"conf_{x}.zip", zipped({"a.yml": x.encode()}))
+        return {
+            "source": {"build_id": number, "files": {"": "source.zip"}},
+            "script": {"build_id": "7", "files": {"": "script.zip"}},
+            "config": {"files": {x: f"conf_{x}.zip" for x in "YOM"}},
+        }
+
+    assert "没有构建结果" in release.refused(formal, "BUILD", builds=built(formal, "50"))
+    release.fill(last, "BUILD", builds=built(last, "50"))
+    assert "同一次构建" in release.refused(formal, "BUILD", builds=built(formal, "51"))
+    release.fill(formal, "BUILD", builds=built(formal, "50"))
+    site.wait(formal, "INGEST", "HUMAN_TASK")
+    site.wait(last, "INGEST", "HUMAN_TASK")
+
+    # The functional version turns out wrong and is built again: the formal one must not be sealed as it is.
+    back = site.opener.post(f"/api/orders/{last}/send-back", json={"step": "BUILD"})
+    assert back.status_code == 200, back.text
+    site.wait(last, "BUILD", "MANUAL_STEP")
+    release.fill(last, "BUILD", builds=built(last, "60"))
+    for task in ("start_check", "developer_check"):
+        assert release.record(formal, task) == 200
+    site.wait(formal, "INGEST", "BUILD_NOT_SHARED")
+    assert not any("DEMO-G" in path for path in release.relay.sealed)

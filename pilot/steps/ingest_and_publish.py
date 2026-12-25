@@ -24,6 +24,7 @@ from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
 from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.steps.formal_version import build_numbers, refuse_other_build
 from pilot.steps.handoff import HandoffSender
 from pilot.steps.manual_results import UPLOADED, NotSealedError, relay_has_version, version_digest
 from pilot.steps.sub_versions import package_parts
@@ -249,6 +250,10 @@ def run_ingest_and_seal(
                     evidence={"task": waiting[0].id, "target_path": target_path},
                 )
             _refuse_sealing_others(store, relay_client, order, layer_path)
+            try:
+                refuse_other_build(store, order, build_numbers(order))
+            except ValueError as exc:
+                raise _StopError("BUILD_NOT_SHARED", str(exc), {}) from exc
 
             # Hard rule: INGEST never calls publish=True. The whole type layer is sealed once.
             sealed = relay_client.seal(

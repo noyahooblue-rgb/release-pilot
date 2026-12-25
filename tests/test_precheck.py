@@ -20,6 +20,7 @@ from pilot.precheck.inputs import (
     load_answers,
     load_layout,
     parse_summary,
+    read_summary,
     read_text,
 )
 from pilot.precheck.repo import Clone
@@ -70,8 +71,8 @@ class Repo:
         self.git("commit", "-q", "-m", message)
 
     def check(self, summary: str, layout: Layout = LAYOUT, **more: object) -> Result:
-        tickets = parse_summary("备单号\t类型\t模块\t文件\n" + summary)
-        return run_check(Clone(self.path), layout, tickets, base="last", branch="dev", **more)  # type: ignore[arg-type]
+        text = summary if "：" in summary else "备单号\t类型\t模块\t文件\n" + summary
+        return run_check(Clone(self.path), layout, read_summary(text), base="last", branch="dev", **more)  # type: ignore[arg-type]
 
 
 @pytest.fixture
@@ -217,6 +218,62 @@ def test_summary_forms() -> None:
             parse_summary(bad)
 
 
+FORM = """查看备单
+* 分支
+DEMO_P20261224_dev
+任务编号：DEMO-202612-00001,DEMO-202612-00002
+是否涉及第三方jar包变更：否
+数据库备单号：DEMO-12, DEMO-14
+配置文件或脚本备单号\tDEMO-13
+涉及jar包：demo-gate,demo-pay
+程序清单：sql\\中文 表.sql
+/conf/a.properties
+备注：conf/not-this.yml
+"""
+
+
+def test_the_form_of_the_ticket_platform_is_read() -> None:
+    form = read_summary(FORM)
+    assert {n: t.kinds for n, t in form.tickets.items()} == {
+        "DEMO-12": {"数据库"},
+        "DEMO-14": {"数据库"},
+        "DEMO-13": {"配置文件"},
+    }
+    assert form.modules == {"demo-gate", "demo-pay"} and form.files == {"sql/中文 表.sql", "conf/a.properties"}
+    assert form.tasks == ["DEMO-202612-00001", "DEMO-202612-00002"] and form.branch == "DEMO_P20261224_dev"
+    assert not form.by_ticket
+    only_code = read_summary("数据库备单号：无\n涉及jar包：demo-pay\n程序清单：\n")
+    assert not only_code.tickets and only_code.modules == {"demo-pay"} and not only_code.files
+    for bad, why in (
+        ("数据库备单号：\n涉及jar包：\n", "没有备单号，也没有模块"),
+        ("数据库备单号：请看附件\n", "看不懂"),
+        ("分支：a\nb\n涉及jar包：demo-pay", "只能有一个"),
+    ):
+        with pytest.raises(PrecheckError, match=why):
+            read_summary(bad)
+
+
+def test_the_form_is_compared_with_the_commits(repo: Repo) -> None:
+    repo.commit("DEMO-12 加表", {"sql/中文 表.sql": "1"})
+    repo.commit("DEMO-13 加配置", {"conf/a.properties": "1"})
+    repo.commit("DEMO-20 改支付", {"demo-pay/A.java": "1"})
+    form = FORM.replace(", DEMO-14", "")
+    clear = repo.check(form)
+    assert clear.clear, clear
+    # The form does not list tickets that are only about code: a person has to look at those.
+    assert clear.unconfirmed == ["DEMO-20"] and "DEMO-20" in html_report(clear, "x.csv")
+
+    repo.commit("改支付", {"demo-pay/B.java": "1"})
+    repo.commit("DEMO-20 加表", {"sql/b.sql": "1"})
+    repo.commit("DEMO-12 加表", {"sql/c.sql": "1"})
+    found = repo.check(form.replace("sql\\中文", "sql/none.sql\nsql\\中文").replace("demo-gate,", ""))
+    assert whats(found.missing) == ["程序清单里的文件没有找到改动", "SQL 不会进包"]
+    assert whats(found.extra) == ["demo-pay 会带上没登记的改动"]
+    assert whats(found.unknown) == ["备单 DEMO-12 提交了没有登记的文件"]
+    left = repo.check("数据库备单号：DEMO-12\n涉及jar包：demo-gate")
+    assert "demo-pay 的改动不会进包" in whats(left.missing) and whats(left.unknown) == ["没有按文件核对"]
+
+
 def test_layout_refuses_typos(tmp_path: Path) -> None:
     file = tmp_path / "layout.yaml"
     for text, message in [
@@ -263,7 +320,7 @@ def test_page_escapes_what_developers_typed(repo: Repo) -> None:
 def test_files_in_the_bundle_are_usable() -> None:
     folder = Path(__file__).resolve().parents[1] / "packaging" / "precheck"
     layout = load_layout(folder / LAYOUT_FILE)
-    tickets = parse_summary(read_text(folder / SUMMARY_FILE))
+    tickets = read_summary(read_text(folder / SUMMARY_FILE)).tickets
     assert {m for t in tickets.values() for m in t.modules} <= set(layout.deployed)
 
 
