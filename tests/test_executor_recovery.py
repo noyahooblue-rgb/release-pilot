@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from collections.abc import Callable
@@ -119,6 +120,75 @@ def test_stopping_the_service_ends_the_waiting(release: Release, monkeypatch: py
     started = time.monotonic()
     executor.shutdown(wait=True)
     assert time.monotonic() - started < 30 and executor.is_idle()
+
+
+def _boom(message: str) -> Callable[..., Order]:
+    def run(_order: Order, _actor: str) -> Order:
+        raise RuntimeError(message)
+
+    return run
+
+
+def test_the_log_names_the_place_but_never_the_text_of_an_error(
+    release: Release, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    oid = release.to_build()
+    _idle(release)
+    secret = "FAKE-EXECUTOR-SECRET"
+    services = release.site.services
+    services.redactor.register_secret(secret)
+    monkeypatch.setattr(executor_module, "RETRY_WAITS_SEC", (3600,), raising=False)
+    monkeypatch.setattr(services.pipeline, "run", _boom(f"refused, token={secret}"))
+    calls: list[int] = []
+    monkeypatch.setattr(release.store, "fail_to_needs_action", _fails(release.store.fail_to_needs_action, 99, calls))
+    with caplog.at_level(logging.INFO):
+        assert release.build(oid, SOURCE).status_code == 200
+        end = time.monotonic() + 30
+        while not calls and time.monotonic() < end:
+            time.sleep(0.01)
+        services.executor.shutdown(wait=True)
+    written = "\n".join(logging.Formatter().format(r) for r in caplog.records)
+    assert "the worker stopped (OperationalError) at executor.py" in written
+    assert secret not in written
+
+
+def test_a_retry_after_a_failure_that_was_recorded_is_not_marked_as_failed(
+    release: Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oid = release.to_build()
+    _idle(release)
+    store, pipeline = release.store, release.site.services.pipeline
+    run, record, calls = pipeline.run, store.fail_to_needs_action, []
+
+    def first_time(order: Order, actor: str) -> Order:
+        monkeypatch.setattr(pipeline, "run", run)
+        raise RuntimeError("once")
+
+    def recorded_then_error(*args: Any, **kwargs: Any) -> Order:
+        stopped = record(*args, **kwargs)
+        calls.append(kwargs["reason_code"])
+        if len(calls) == 1:
+            store.manual_action(oid, action="retry", actor="opener")
+            release.site.services.executor.submit(oid, actor="opener")
+            raise sqlite3.OperationalError("disk I/O error")
+        return stopped
+
+    monkeypatch.setattr(pipeline, "run", first_time)
+    monkeypatch.setattr(store, "fail_to_needs_action", recorded_then_error)
+    assert release.build(oid, SOURCE).status_code == 200
+    release.site.wait(oid, "INGEST", "MANUAL_STEP")
+    assert calls.count("STEP_EXCEPTION") == 1
+
+
+def test_an_error_text_that_cannot_be_stored_still_stops_the_order(
+    release: Release, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oid = release.to_build()
+    _idle(release)
+    monkeypatch.setattr(release.site.services.pipeline, "run", _boom("bad name \ud800"))
+    assert release.build(oid, SOURCE).status_code == 200
+    release.site.wait(oid, "PACKAGE", "STEP_EXCEPTION")
+    assert "RuntimeError" in release.store.get_order(oid).reason_message
 
 
 def test_going_back_to_the_build_says_that_every_file_is_needed_again(release: Release) -> None:

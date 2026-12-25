@@ -19,6 +19,7 @@ import os
 import socket
 import sqlite3
 import threading
+import traceback
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -50,6 +51,12 @@ RUNNABLE_STAGES: frozenset[Stage] = frozenset(
         Stage.PUBLISHING,
     }
 )
+
+
+def _where(exc: BaseException) -> str:
+    """Files and lines only: the text of an exception may hold a credential."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    return " > ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in frames)
 
 
 class StepRunner(Protocol):
@@ -167,7 +174,7 @@ class StepExecutor:
                     if left is not None and self._look(order_id) != left:
                         break
         except BaseException as exc:
-            log.error("order %s: the worker stopped (%s)", order_id, type(exc).__name__, exc_info=exc)
+            log.error("order %s: the worker stopped (%s) at %s", order_id, type(exc).__name__, _where(exc))
             with self._lock:
                 self._queued.discard(order_id)
                 self._again.pop(order_id, None)
@@ -187,7 +194,7 @@ class StepExecutor:
                 # Renew before each step: a step may legitimately run up to its timeout.
                 self._lease(order_id)
                 reopened = self._reopened(order_id)
-                after = self._run_one(order, actor)
+                after = self._run_one(order, actor, reopened)
                 if after.stage == order.stage and after.checkpoint == order.checkpoint:
                     # No progress: do not spin. But a retry can land before the failed step is read
                     # back; then hand back the older state, so that the request counts as a change.
@@ -206,26 +213,38 @@ class StepExecutor:
             "reading the order", order_id, lambda: self._store.times_reopened(order_id)
         )
 
-    def _run_one(self, order: Order, actor: str) -> Order:
+    def _run_one(self, order: Order, actor: str, reopened: int) -> Order:
         try:
             return self._runner.run(order, actor)
         except BaseException as exc:  # noqa: BLE001 - every failure must land in NEEDS_ACTION
-            failure = exc
             if self._on_error is not None:
                 self._on_error(order.id, exc)
+            name = f"步骤 {order.stage.value} 意外出错（{type(exc).__name__}）"
+            evidence = {"stage": order.stage.value, "error_type": type(exc).__name__}
             try:
-                return self._patiently("recording a failed step", order.id, lambda: self._stop_order(order, failure))
+                return self._stop_order(order, reopened, f"{name}：{exc}", evidence)
             except (InvalidTransitionError, OrderNotFoundError):  # the stage moved meanwhile
                 return self._look(order.id)
+            except (sqlite3.Error, OSError):  # the service is stopping
+                raise
+            except Exception:  # noqa: BLE001 - the text itself cannot be stored
+                return self._stop_order(order, reopened, f"{name}，出错说明存不下来", evidence)
 
-    def _stop_order(self, order: Order, exc: BaseException) -> Order:
-        return self._store.fail_to_needs_action(
-            order.id,
-            reason_code="STEP_EXCEPTION",
-            reason_message=f"步骤 {order.stage.value} 意外出错（{type(exc).__name__}）：{exc}",
-            actor="system",
-            evidence={"stage": order.stage.value, "error_type": type(exc).__name__},
-        )
+    def _stop_order(self, order: Order, reopened: int, message: str, evidence: dict[str, Any]) -> Order:
+        """Record a failed step. One that was recorded, and retried by a person since, is left alone."""
+
+        def record() -> Order:
+            if self._store.times_reopened(order.id) != reopened:
+                return self._store.get_order(order.id)
+            return self._store.fail_to_needs_action(
+                order.id,
+                reason_code="STEP_EXCEPTION",
+                reason_message=message,
+                actor="system",
+                evidence=evidence,
+            )
+
+        return self._patiently("recording a failed step", order.id, record)
 
     def _is_closed(self) -> bool:
         with self._lock:
