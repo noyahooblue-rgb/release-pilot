@@ -226,6 +226,10 @@ def test_an_order_from_the_draft_to_the_end(
     site.seal(oid)
     opener.look("waiting for the approver", page, "等放行人放行")
     approver.look("the approval", page, "双人放行已开启")
+    # The words that ask for the approval are open for the opener, folded for the approver.
+    for person, shown in ((opener, True), (approver, False)):
+        person.page.goto(HOST + page)
+        assert person.page.locator("#rp-notice").is_visible() is shown
     approver.look("the list of the approver", "/", "打开核对")
     web.approver.post(f"/api/orders/{oid}/approve", json={"confirm_version_name": BASE})
     web.wait(oid, "PUBLISHING", "MANUAL_STEP")

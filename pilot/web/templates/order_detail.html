@@ -211,7 +211,16 @@
       </section>
     {% endfor %}{% endif %}
 
-    {% if session and notice %}
+    {# Whoever approves is the one the words are for, so they come second there. #}
+    {% if session and notice and can_approve and stage == "PENDING_APPROVAL" %}
+      <section class="section" id="rp-notice-card">
+        <details class="fold"><summary>{{ notice.title }}<span class="muted">要请别人放行时，复制这段话发出去</span>{{ chev() }}</summary><div class="in">
+          <p class="lead t13">平台不会自己通知任何人，请复制后发出去，发之前可以改。{{ notice.missing }}</p>
+          <span class="field" style="margin:12px 0"><textarea id="rp-notice" rows="{{ [notice.text.count("\n") + 2, 12] | min }}" spellcheck="false" aria-label="通知内容">{{ notice.text }}</textarea></span>
+          <button class="btn btn-sm" data-copy-for="rp-notice" type="button">{{ icon("copy") }}复制这段话</button>
+        </div></details>
+      </section>
+    {% elif session and notice %}
       <section class="section" id="rp-notice-card">
         <div class="section-head">
           <h2>{{ notice.title }}</h2>
