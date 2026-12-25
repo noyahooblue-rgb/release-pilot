@@ -89,7 +89,7 @@
     </section>
 
     <section class="section" id="rp-backup-card">
-      <div class="section-head"><h2>每天自动备份</h2><span class="cap badge {{ 'badge-danger' if backup.problem else 'badge-ok' if backup.latest else '' }}">{{ "上次没有做成" if backup.problem else "正常" if backup.latest else "还没有备份" }}</span></div>
+      <div class="section-head"><h2>每天自动备份</h2><span class="cap badge {{ 'badge-danger' if backup.problem else 'badge-ok' if backup.latest else '' }}">{{ "有问题" if backup.problem else "正常" if backup.latest else "还没有备份" }}</span></div>
       {% if backup.problem %}{% call banner("pending") %}{{ backup.problem }}。平台每小时会再试一次。{% endcall %}{% endif %}
       <p class="lead" style="margin:0">{% if backup.latest %}最近一份是 {{ backup.latest }} 的。{% else %}平台启动一分钟后会做第一份。{% endif %}备份单子、加密的凭据和配置，留最近 {{ backup.keep }} 份，在数据目录的 daily-backups 里。它和数据在同一块磁盘上，要防磁盘坏，请定期拷到别处。</p>
     </section>
@@ -97,7 +97,7 @@
     {% if is_admin %}
     <section class="section" id="rp-cleanup-card">
       <div class="section-head"><h2>清理旧产物</h2>{% if leftovers %}<span class="count">{{ leftovers | length }}</span>{% endif %}</div>
-      <p class="lead">已完成满 {{ keep_days }} 天的单，本机还留着上传的产物和组好的包。平台不会自己删，要你选好再确认。单子和记录都保留，中转站和制品库里的版本不受影响。</p>
+      <p class="lead">已完成满 {{ keep_days }} 天的单，本机还留着上传的产物、组好的包和网页截图。平台不会自己删，要你选好再确认。单子和记录都保留，中转站和制品库里的版本不受影响。</p>
       {% if leftovers %}
       <form id="rp-cleanup-form">
         <div class="table-wrap">

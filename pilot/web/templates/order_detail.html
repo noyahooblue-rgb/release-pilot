@@ -99,7 +99,7 @@
       <div id="rp-detail-toast"></div>
       {% if session and stopped %}
       <div class="strip-foot"><span>这个版本不发了？</span>
-        <button class="btn btn-sm btn-quiet rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="cancel" data-confirm-text="{% if uncertain or known_build %}中止不会停掉构建平台上的构建，它可能仍在跑。{% endif %}中止后发版单不能恢复。" type="button">中止发版单</button>
+        <button class="btn btn-sm btn-quiet rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="cancel" data-confirm-text="{% if uncertain or known_build %}中止不会停掉构建平台上的构建，它可能仍在跑。{% endif %}{% if order.failed_stage == "PUBLISHING" %}已经推出去的版本撤不回来。{% endif %}中止后发版单不能恢复。" type="button">中止发版单</button>
       </div>
       {% endif %}
     </section>

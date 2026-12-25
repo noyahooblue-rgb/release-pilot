@@ -535,7 +535,7 @@
     stopWaiting.addEventListener("click", async () => {
       try {
         await busy(stopWaiting, () => postJson("/api/orders/" + encodeURIComponent(stopWaiting.dataset.orderId) + "/stop-waiting", {}));
-        reload("已停止排队，没有推送");
+        reload("已停止排队");
       } catch (err) {
         showToast(document.getElementById("rp-detail-toast"), err.message, true);
       }
@@ -562,7 +562,7 @@
       e.preventDefault();
       const sure = await confirm({
         title: "清理选中的",
-        lead: "会删掉这 " + chosen().length + " 张单留在本机的产物和组好的包，共 " + total() + "，删了找不回来。单子和记录都保留，制品库里的版本不受影响。",
+        lead: "会删掉这 " + chosen().length + " 张单留在本机的产物、组好的包和网页截图，共 " + total() + "，删了找不回来。单子和记录都保留，制品库里的版本不受影响。",
         confirmText: "清理选中的",
         danger: true,
       });

@@ -224,8 +224,27 @@ def _row_to_order(row: sqlite3.Row) -> Order:
 
 #: Checkpoint of an approved order while the relay still pushes another one of the same layer.
 PUSH_QUEUED = "PUSH_QUEUED"
-#: Reason of an order whose waiting a person ended. Nothing of it was pushed.
+#: Written before a push is asked for: from here on it may be on its way, whatever we hear.
+PUSH_ASKING = "PUSH_ASKING"
+#: Reason of an order whose waiting a person ended.
 PUSH_STOPPED = "PUSH_STOPPED"
+
+
+#: In the settings of a daily copy: the day it was made. The running database never has it.
+RESTORED_KEY = "restored_from"
+
+
+def _how_far(evidence: dict[str, Any]) -> str:
+    """What is known about the push of an order that stops waiting. A push cannot be taken back."""
+    pushed, missing = evidence.get("pushed") or [], evidence.get("missing") or []
+    if pushed:
+        return (
+            f"但有版本已经推出去了，撤不回来。已推送：{'、'.join(pushed)}；没推送：{'、'.join(missing)}。"
+            "请点“继续推送”把剩下的推完"
+        )
+    if evidence.get("asked_before"):
+        return "但之前已经请中转站推过一次，可能已经推出去一部分。请点“继续推送”，或先到中转站核对，不要直接中止"
+    return "这张单还没有开始推。要发就点“继续推送”，不发了就中止"
 
 
 class OrderStore:
@@ -254,7 +273,7 @@ class OrderStore:
         return self._gates.setdefault(order_id, threading.Lock())
 
     def stop_waiting(self, order_id: str, *, actor: str) -> Order:
-        """A person no longer wants an approved order to wait for its turn; it was not pushed yet."""
+        """A person no longer wants an approved order to wait for its turn."""
         with self.push_gate(order_id):
             with self._db.transaction() as conn:
                 cur = self._order_in_tx(conn, order_id)
@@ -270,9 +289,51 @@ class OrderStore:
                     actor=actor,
                     checkpoint="BLOCKED",
                     reason_code=PUSH_STOPPED,
-                    reason_message=f"{actor} 停止了排队，这张单还没有开始推。要发就点“继续推送”，不发了就中止",
+                    reason_message=f"{actor} 停止了排队，{_how_far(cur.evidence)}",
+                    evidence=cur.evidence,
                 )
             return self.get_order(order_id)
+
+    def mark_checkpoint(self, order_id: str, checkpoint: str) -> None:
+        """Change only the checkpoint, without a line in the history: it is asked every few seconds."""
+        with self._db.transaction() as conn:
+            conn.execute("UPDATE orders SET checkpoint = ? WHERE id = ?", (checkpoint, order_id))
+
+    def push_was_asked(self, order_id: str) -> bool:
+        """Whether the relay took a push of this order before, or may have without our knowing."""
+        return any(
+            t.checkpoint in ("PUBLISH_TRIGGERED", f"RESUMED_{PUSH_ASKING}")
+            or t.evidence.get("asked")
+            for t in self.list_transitions(order_id)
+        )
+
+    def hold_restored(self) -> int:
+        """After a start from a daily copy nothing goes on by itself: the world moved on since then.
+
+        An order that was being pushed when the copy was made may have been cancelled afterwards.
+        """
+        with self._db.read() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (RESTORED_KEY,)).fetchone()
+            if row is None:
+                return 0
+            active = [s.value for s in ACTIVE_EXECUTION_STAGES]
+            found = conn.execute(
+                f"SELECT id FROM orders WHERE stage IN ({','.join('?' for _ in active)})", active
+            ).fetchall()
+        day = str(row["value"])
+        for order in found:
+            self.fail_to_needs_action(
+                str(order["id"]),
+                reason_code="RESTORED",
+                reason_message=f"数据是从 {day} 的备份恢复的，这张单那时正在进行，后来的变化这里没有。"
+                "请先问开单的人，再到中转站和构建平台看它实际走到哪里，然后决定重试还是中止",
+            )
+        self._audit.record(
+            "manual_action", actor="system", action="restored", status_code=200, detail={"day": day, "held": len(found)}
+        )
+        with self._db.transaction() as conn:
+            conn.execute("DELETE FROM settings WHERE key = ?", (RESTORED_KEY,))
+        return len(found)
 
     def finished_before(self, moment: str) -> list[Order]:
         """Orders that were published and not touched since ``moment``, oldest first."""
@@ -288,8 +349,8 @@ class OrderStore:
         layer = order.plan.get("ingest", {}).get("layer_path")
         with self._db.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM orders WHERE stage = ? AND id != ? AND checkpoint != ?",
-                (Stage.PUBLISHING.value, order.id, PUSH_QUEUED),
+                "SELECT * FROM orders WHERE stage = ? AND id != ? AND checkpoint NOT IN (?, ?)",
+                (Stage.PUBLISHING.value, order.id, PUSH_QUEUED, PUSH_ASKING),
             ).fetchall()
         return [o for o in map(_row_to_order, rows) if layer and o.plan.get("ingest", {}).get("layer_path") == layer]
 

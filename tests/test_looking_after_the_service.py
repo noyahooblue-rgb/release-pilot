@@ -30,6 +30,7 @@ from pilot.core.config import PilotConfig
 from pilot.core.disk import is_disk_full
 from pilot.core.human_steps import HumanTask
 from pilot.core.state_machine import (
+    PUSH_ASKING,
     PUSH_QUEUED,
     PUSH_STOPPED,
     InvalidTransitionError,
@@ -101,6 +102,114 @@ def test_the_waiting_cannot_be_ended_once_the_push_is_asked_for(relay_url: str, 
     done = _push(store, oid, relay)
     threads[0].join()
     assert done.stage == Stage.PUBLISHED and len(refused) == 1 and "不在排队" in refused[0]
+
+
+def _ask_stop(store: OrderStore, oid: str, said: list[str]) -> None:
+    try:
+        said.append(store.stop_waiting(oid, actor="demo-approver").reason_message)
+    except InvalidTransitionError as exc:
+        said.append(str(exc))
+
+
+class _NoAnswer(_BusyLayer):
+    """First busy; then it takes the push in, and the answer is lost."""
+
+    busy = 1
+
+    def __init__(self, during: Any, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.during = during
+
+    def seal(self, **kwargs: Any) -> dict[str, Any]:
+        if self.busy > 0:
+            return super().seal(**kwargs)
+        super().seal(**kwargs)
+        self.during()
+        raise httpx.ReadTimeout("no answer")
+
+
+def test_the_waiting_cannot_be_ended_when_the_answer_is_lost(  # noqa: F811
+    relay_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """The person's click gets in between the lost answer and what is written about it."""
+    store, oid = _approved(relay_url, tmp_path)
+    said: list[str] = []
+    relay = _NoAnswer(lambda: None, base_url=relay_url, token=RELAY_FULL)
+    seen: list[str] = []
+
+    def look(_store: OrderStore, order_id: str) -> threading.Lock:
+        # Whoever comes to the gate after the request has left finds "asking", not "queued".
+        if len(relay.seal_calls) == 2:
+            seen.append(store.get_order(order_id).checkpoint)
+        return gate(_store, order_id)
+
+    gate = OrderStore.push_gate
+    monkeypatch.setattr(OrderStore, "push_gate", look)
+    stopped = _push(store, oid, relay)
+    assert seen and set(seen) == {PUSH_ASKING}
+    _ask_stop(store, oid, said)
+    assert "不在排队" in said[0]
+    assert "可能已经开始推了" in stopped.reason_message
+
+    # Queued again after a retry: it is still not said that nothing was pushed.
+    relay.busy = 1 << 30
+    store.manual_action(oid, action="retry", actor=ACTOR)
+    with monkeypatch.context() as nothing_out:
+        nothing_out.setattr("pilot.steps.ingest_and_publish._missing", lambda *_: ([VERSION], False))
+        again = run_publish_step(store, oid, relay, actor=ACTOR, sleep_fn=lambda _: _ask_stop(store, oid, said))
+    assert "不要直接中止" in again.reason_message and "还没有开始推" not in again.reason_message
+
+
+def test_a_cut_in_the_middle_of_asking_is_remembered(relay_url: str, tmp_path: Path) -> None:  # noqa: F811
+    store, oid = _approved(relay_url, tmp_path)
+
+    class PowerCut(BaseException):
+        pass
+
+    def cut() -> None:
+        raise PowerCut
+
+    relay = _NoAnswer(cut, base_url=relay_url, token=RELAY_FULL)
+    with pytest.raises(PowerCut):
+        _push(store, oid, relay)
+    with pytest.raises(InvalidTransitionError):
+        store.stop_waiting(oid, actor=ACTOR)
+    store.update_checkpoint(oid, checkpoint=f"RESUMED_{PUSH_ASKING}")
+    assert store.push_was_asked(oid)
+
+
+def test_what_is_out_already_is_said_when_the_waiting_ends(  # noqa: F811
+    relay_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    store, oid = _approved(relay_url, tmp_path)
+    part = store.get_order(oid).plan["ingest"]
+    parts = [{**part, "folder": f"V{x}", "files": []} for x in "YOM"]
+    monkeypatch.setattr("pilot.steps.ingest_and_publish.package_parts", lambda _: parts)
+    monkeypatch.setattr("pilot.steps.ingest_and_publish._missing", lambda *_: (["VM"], True))
+    said: list[str] = []
+    stopped = run_publish_step(
+        store, oid, _endless(relay_url), actor=ACTOR, sleep_fn=lambda _: _ask_stop(store, oid, said)
+    )
+    assert stopped.reason_code == PUSH_STOPPED
+    assert "已推送：VY、VO；没推送：VM" in stopped.reason_message
+    assert "中止" not in stopped.reason_message and "还没有开始推" not in stopped.reason_message
+
+
+def test_a_relay_that_starts_later_than_we_do(relay_url: str, tmp_path: Path) -> None:  # noqa: F811
+    store, oid = _approved(relay_url, tmp_path)
+    store.update_checkpoint(oid, checkpoint=f"RESUMED_{PUSH_QUEUED}")
+
+    class Late(_BusyLayer):
+        away = 3
+        busy = 0
+
+        def get_version_status(self, path: str) -> dict[str, Any]:
+            if self.away:
+                self.away -= 1
+                raise httpx.ConnectError("not up yet")
+            return super().get_version_status(path)
+
+    assert _push(store, oid, Late(base_url=relay_url, token=RELAY_FULL)).stage == Stage.PUBLISHED
 
 
 def test_the_relay_may_be_away_for_a_moment_while_an_order_waits(relay_url: str, tmp_path: Path) -> None:  # noqa: F811
@@ -252,9 +361,89 @@ def test_a_copy_a_day_that_the_service_can_start_from(admin_site: Site, tmp_path
     from pilot.web.app import create_app
 
     services = create_app(PilotConfig(data_dir=fresh)).state.services
+    with services.db.read() as conn:
+        assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0, "somebody is still signed in"
     assert services.orders.get_order(oid).id == oid
     assert services.credentials.get_secret("version_relay").secret == "demo-token"
     services.shutdown()
+
+
+def test_nothing_goes_on_by_itself_after_a_restore(admin_site: Site, tmp_path: Path) -> None:
+    """The order may have been cancelled after the copy was made; a push cannot be taken back."""
+    from pilot.web.app import create_app
+
+    store: OrderStore = admin_site.services.orders
+    plan = {"approval": {"approved_by": "approver"}, "ingest": {"layer_path": "D/B/T", "target_path": "D/B/T/x"}}
+    ids = {}
+    for stage in (Stage.PUBLISHING, Stage.BUILD, Stage.PENDING_APPROVAL):
+        oid = store.create_order(version_name=f"DEMO-ABC-{stage}", actor="opener", plan=plan).id
+        with admin_site.services.db.transaction() as conn:
+            conn.execute("UPDATE orders SET stage = ? WHERE id = ?", (stage.value, oid))
+        ids[stage] = oid
+    backup = _backup(admin_site, Days())
+    assert backup.run_if_due()
+    assert store.hold_restored() == 0, "the running service is not marked, only the copy"
+
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    os.rename(backup.folder / "20260101" / "pilot.db", fresh / "pilot.db")
+    for start in range(2):
+        services = create_app(PilotConfig(data_dir=fresh)).state.services
+        for stage in (Stage.PUBLISHING, Stage.BUILD):
+            order = services.orders.get_order(ids[stage])
+            assert (order.stage, order.reason_code, order.failed_stage) == (Stage.NEEDS_ACTION, "RESTORED", stage.value)
+            assert "2026-01-01" in order.reason_message
+        assert services.orders.get_order(ids[Stage.PENDING_APPROVAL]).stage == Stage.PENDING_APPROVAL
+        held = [e for e in services.audit.query() if e.action == "restored"]
+        assert len(held) == 1, f"once, not at start {start + 1}"
+        services.shutdown()
+
+
+def test_an_old_copy_that_cannot_go_is_named_and_tried_again(
+    admin_site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = Days()
+    backup = _backup(admin_site, days)
+    backup.folder.mkdir()
+    for n in range(20, 20 + KEEP):
+        (backup.folder / f"202512{n}").mkdir()
+
+    def in_use(_path: Path) -> None:
+        raise PermissionError(13, "in use")
+
+    with monkeypatch.context() as busy:
+        busy.setattr("pilot.core.backup.shutil.rmtree", in_use)
+        assert backup.run_if_due()
+    assert "已经做好" in backup.problem and "没有备份成" not in backup.problem
+    assert not backup.run_if_due() and not backup.problem, "an hour later, with today's copy there"
+    assert not (backup.folder / "20251220").exists() and (backup.folder / "20260101").is_dir()
+
+
+def test_copies_from_a_wrong_clock_do_not_push_out_the_new_ones(admin_site: Site) -> None:
+    days = Days()
+    backup = _backup(admin_site, days)
+    backup.folder.mkdir()
+    for n in range(1, KEEP + 1):
+        (backup.folder / f"2027030{n}").mkdir()
+    (backup.folder / ".20251230.part").mkdir()
+    assert backup.run_if_due() and not backup.run_if_due()
+    assert backup.latest() == "2026-01-01"
+    names = sorted(p.name for p in backup.folder.iterdir())
+    assert names == ["20260101", *(f"2027030{n}" for n in range(1, KEEP + 1))]
+
+
+def test_a_file_that_was_not_copied_well_is_no_backup(admin_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    _token(admin_site, _in_days(60))
+    backup = _backup(admin_site, Days())
+    real = Path.read_bytes
+
+    def empty_copy(path: Path) -> bytes:
+        return b"" if ".part" in str(path) else real(path)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(Path, "read_bytes", empty_copy)
+        assert not backup.run_if_due()
+    assert backup.latest() == "" and backup.problem and not list(backup.folder.iterdir())
 
 
 def test_seven_copies_stay_and_nothing_else_is_touched(admin_site: Site) -> None:
@@ -276,7 +465,7 @@ def test_a_copy_that_fails_leaves_the_old_ones_and_says_so(admin_site: Site, mon
     assert backup.run_if_due()
     days.today += timedelta(days=1)
 
-    def broken(_self: DailyBackup, target: Path) -> None:
+    def broken(_self: DailyBackup, target: Path, _day: str) -> None:
         target.write_bytes(b"half")
         raise sqlite3.DatabaseError("malformed")
 
@@ -286,8 +475,8 @@ def test_a_copy_that_fails_leaves_the_old_ones_and_says_so(admin_site: Site, mon
     assert [p.name for p in backup.folder.iterdir()] == ["20260101"] and "没有备份成" in backup.problem
 
     admin_site.services.backup = backup
-    assert "自动备份没有做成" in admin_site.boss.get("/").text  # type: ignore[attr-defined]
-    assert "自动备份没有做成" not in admin_site.opener.get("/").text, "only an administrator can do something"
+    assert "自动备份有问题" in admin_site.boss.get("/").text  # type: ignore[attr-defined]
+    assert "自动备份有问题" not in admin_site.opener.get("/").text, "only an administrator can do something"
     (backup.folder / ".20260102.part").mkdir()  # and one that was cut off
     assert backup.run_if_due() and not backup.problem
     assert sorted(p.name for p in backup.folder.iterdir()) == ["20260101", "20260102"]
@@ -409,7 +598,7 @@ def test_the_pages_with_all_of_it(looking: tuple[Site, Eyes, Eyes]) -> None:
     old = _finished(site, "DEMO-ABC-APP-WITH-A-VERY-LONG-NAME_V01.1_B44.12", 120)
     _finished(site, "DEMO-ABC-V2", 120)
     boss.look("everything at once", "/settings", "还有 3 天")
-    boss.look("the reminders of the list", "/", "自动备份没有做成")
+    boss.look("the reminders of the list", "/", "自动备份有问题")
     opener.look("the reminder of the token", "/", "还有 3 天")
 
     page = boss.page

@@ -23,7 +23,7 @@ from pilot.adapters.version_relay import (
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
 from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
-from pilot.core.state_machine import PUSH_QUEUED, Order, OrderStore, Stage
+from pilot.core.state_machine import PUSH_ASKING, PUSH_QUEUED, Order, OrderStore, Stage
 from pilot.steps.formal_version import refuse_outdated
 from pilot.steps.handoff import HandoffSender
 from pilot.steps.manual_results import UPLOADED, NotSealedError, relay_has_version, version_digest
@@ -626,7 +626,9 @@ def _publish(
     job_id = order.external_ref.strip()
     ask_again = "MANUAL_RETRY" in order.checkpoint
     queued_at: float | None = None
-    lost = 0  # answers of the relay missed in a row while queueing
+    # When the whole machine starts, the relay may take longer than we do.
+    resumed = order.checkpoint.startswith("RESUMED_")
+    lost = 0  # answers of the relay missed in a row while nobody is waiting at the page
 
     def progress(missing: list[str]) -> str:
         if len(ours) == 1:
@@ -641,7 +643,7 @@ def _publish(
             missing, told = _missing(relay, order, parts)
         except (VersionRelayError, httpx.TransportError) as exc:
             lost += 1
-            if queued_at is None or not _is_passing(exc) or lost >= _POLL_FAILURES:
+            if not (queued_at is not None or resumed) or not _is_passing(exc) or lost >= _POLL_FAILURES:
                 raise
             sleep_fn(poll_interval_sec * 2**lost)
             continue
@@ -660,17 +662,18 @@ def _publish(
                 with store.push_gate(order.id):
                     if stopping() or not _still_pushing(store, order.id):
                         raise _LeaveError
-                    job_id = _request_push(relay, ingest, layer_path, missing if _by_digest(parts[0]) else [])
-                    store.update_checkpoint(
-                        order.id,
-                        checkpoint="PUBLISH_TRIGGERED",
-                        actor=actor,
-                        external_ref=job_id,
-                        evidence={"job_id": job_id, "target_path": target_path, "folders": missing},
+                    job_id = _ask_under_gate(
+                        store, relay, order.id, actor, layer_path, missing if _by_digest(parts[0]) else [],
+                        {
+                            "layer_path": layer_path,
+                            "target_path": target_path,
+                            "pushed": [name for name in ours if name not in missing],
+                            "missing": missing,
+                        },
                     )
             except (httpx.ConnectError, httpx.ConnectTimeout):  # nothing was asked for
                 lost += 1
-                if queued_at is None or lost >= _POLL_FAILURES:
+                if not (queued_at is not None or resumed) or lost >= _POLL_FAILURES:
                     raise
                 sleep_fn(poll_interval_sec * 2**lost)
                 continue
@@ -680,20 +683,15 @@ def _publish(
                 # The relay pushes one order of a layer at a time: queue behind the other one.
                 now = monotonic_fn()
                 if now >= deadline:
+                    begun = len(missing) < len(ours) or store.push_was_asked(order.id)
+                    state = "还没有轮到这张单" if begun else "这张单还没有开始推"
                     raise _StopError(
                         "PUBLISH_WAITING",
-                        "同一个目录里别的版本还在推送，这张单还没有开始推。点重试继续等",
+                        f"同一个目录里别的版本还在推送，{state}。点重试继续等{progress(missing)}",
                         {"layer_path": layer_path},
                     ) from exc
                 queued_at = now if queued_at is None else queued_at
                 lost = 0
-                with store.push_gate(order.id):
-                    current = store.get_order(order.id)
-                    # Written once, and again after a person stopped the waiting and went on.
-                    if current.stage == Stage.PUBLISHING and current.checkpoint != PUSH_QUEUED:
-                        store.update_checkpoint(
-                            order.id, checkpoint=PUSH_QUEUED, actor=actor, evidence={"layer_path": layer_path}
-                        )
                 sleep_fn(poll_interval_sec)
                 continue
             if queued_at is not None:  # our own push gets its full time
@@ -781,6 +779,42 @@ def _is_passing(exc: VersionRelayError | httpx.TransportError) -> bool:
     return isinstance(exc, httpx.TransportError) or exc.status_code >= 500
 
 
+def _ask_under_gate(
+    store: OrderStore,
+    relay: VersionRelayClient,
+    order_id: str,
+    actor: str,
+    layer_path: str,
+    folders: list[str],
+    facts: dict[str, Any],
+) -> str:
+    """Ask for the push and write down what came of it, all under the gate; returns the job.
+
+    The checkpoint says "asking" before the request leaves. Only a plain no, or no connection at all,
+    turns that back. After anything else (no answer, a stop in between) nobody may say "not begun".
+    """
+    before = store.get_order(order_id)
+    store.mark_checkpoint(order_id, PUSH_ASKING)
+    try:
+        job_id = _request_push(relay, before.plan.get("ingest", {}), layer_path, folders)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        store.mark_checkpoint(order_id, before.checkpoint)
+        raise
+    except RelayConflictError as exc:
+        if exc.code == _LAYER_BUSY:
+            same = before.checkpoint == PUSH_QUEUED and before.evidence.get("missing") == facts["missing"]
+            if same:
+                store.mark_checkpoint(order_id, PUSH_QUEUED)
+            else:  # one line in the history, not one for each look
+                known = {**facts, "asked_before": store.push_was_asked(order_id)}
+                store.update_checkpoint(order_id, checkpoint=PUSH_QUEUED, actor=actor, evidence=known)
+        raise
+    store.update_checkpoint(
+        order_id, checkpoint="PUBLISH_TRIGGERED", actor=actor, external_ref=job_id, evidence={"job_id": job_id, **facts}
+    )
+    return job_id
+
+
 def _request_push(relay: VersionRelayClient, ingest: dict[str, Any], layer_path: str, folders: list[str]) -> str:
     try:
         answer = relay.seal(
@@ -796,8 +830,13 @@ def _request_push(relay: VersionRelayClient, ingest: dict[str, Any], layer_path:
         raise _StopError(
             RELAY_UNREACHABLE,
             "已经请中转站推送，但没有收到回答，它可能已经开始推了。请先点重试确认结果，不要直接中止",
-            {"error_type": type(exc).__name__},
+            {"error_type": type(exc).__name__, "asked": True},
         ) from exc
+    except VersionRelayError as exc:
+        if exc.status_code < 500:
+            raise
+        code, status = _relay_failure(exc, exc.code or "PUBLISH_TRIGGER_FAILED")
+        raise _StopError(code, str(exc), {"status_code": status, "code": exc.code, "asked": True}) from exc
     job_id = str(answer.get("job_id", "")).strip()
     if not job_id:
         raise _StopError("PUBLISH_TRIGGER_FAILED", "中转站未返回发布任务号", {"layer_path": layer_path})

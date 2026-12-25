@@ -2,12 +2,14 @@
 
 A copy holds the database, the encrypted credentials and the site's configuration, laid out like the
 copies that the upgrade script makes. The files of the releases are not in it: they are big, and
-their versions are in the relay. A copy only gets its name once it is complete and was read back.
+their versions are in the relay. A copy only gets its name once it is on the disk and was read back.
+It carries a mark, so that a service started from it lets no order go on by itself, and no sign-in.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -16,7 +18,9 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from pilot.core.audit import utc_now_iso
 from pilot.core.disk import DISK_FULL_TEXT, is_disk_full, need_room
+from pilot.core.state_machine import RESTORED_KEY
 
 log = logging.getLogger("pilot.backup")
 
@@ -27,6 +31,28 @@ FIRST_LOOK_SEC = 60.0
 LOOK_AGAIN_SEC = 3600.0
 
 _DAY_RE = re.compile(r"\d{8}")
+_PART_RE = re.compile(r"\.\d{8}\.part")
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    """Small files only. On the disk and read back, or an error."""
+    content = source.read_bytes()
+    with target.open("wb") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if target.read_bytes() != content:
+        raise OSError(f"{target.name} was not copied correctly")
+
+
+def _copy_tree(source: Path, target: Path) -> None:
+    target.mkdir()
+    for path in source.iterdir():
+        if path.is_dir():
+            _copy_tree(path, target / path.name)
+        # The lock is held by whoever writes; a .tmp is a write that is not finished.
+        elif path.is_file() and path.suffix not in (".lock", ".tmp"):
+            _copy_file(path, target / path.name)
 
 
 class DailyBackup:
@@ -71,57 +97,74 @@ class DailyBackup:
         found = [p for p in self.folder.iterdir() if _DAY_RE.fullmatch(p.name) and p.is_dir() and not p.is_symlink()]
         return sorted(found, key=lambda p: p.name, reverse=True)
 
+    def _until_today(self) -> list[Path]:
+        """Without copies dated later: the clock was wrong once. They are neither counted nor removed."""
+        today = self._now().strftime("%Y%m%d")
+        return [p for p in self._copies() if p.name <= today]
+
     def latest(self) -> str:
         """The day of the newest copy, like 2026-01-31; empty when there is none."""
-        copies = self._copies()
+        copies = self._until_today()
         return f"{copies[0].name[:4]}-{copies[0].name[4:6]}-{copies[0].name[6:]}" if copies else ""
 
     def run_if_due(self) -> bool:
-        """Make today's copy unless there is one. A failure is kept for the page and tried again later."""
+        """Make today's copy unless there is one, then let go of the oldest. Trouble stays for the page."""
         today = self._now().strftime("%Y%m%d")
-        if (self.folder / today).is_dir():
-            return False
-        try:
-            self._copy(today)
-            for old in self._copies()[KEEP:]:
-                shutil.rmtree(old)
-        except (OSError, sqlite3.Error) as exc:
-            self.problem = DISK_FULL_TEXT if is_disk_full(exc) else f"没有备份成（{type(exc).__name__}）"
-            log.error("daily backup failed: %s", type(exc).__name__)
-            return False
-        self.problem = ""
-        return True
+        made, problem = False, ""
+        if not (self.folder / today).is_dir():
+            try:
+                self._copy(today)
+                made = True
+            except (OSError, sqlite3.Error) as exc:
+                problem = DISK_FULL_TEXT if is_disk_full(exc) else f"今天没有备份成（{type(exc).__name__}）"
+                log.error("daily backup failed: %s", type(exc).__name__)
+        if not problem:
+            try:
+                for old in self._until_today()[KEEP:]:
+                    shutil.rmtree(old)
+            except OSError as exc:
+                problem = "今天的备份已经做好，但有旧备份删不掉，可能有人正开着那个文件夹"
+                log.error("an old backup cannot be removed: %s", type(exc).__name__)
+        self.problem = problem
+        return made
 
     def _copy(self, name: str) -> None:
+        if self.folder.is_dir():
+            for left in self.folder.iterdir():  # cut off by a stop of the service, on whatever day
+                if _PART_RE.fullmatch(left.name) and left.is_dir() and not left.is_symlink():
+                    shutil.rmtree(left)
         part = self.folder / f".{name}.part"
-        if part.exists():  # cut off by a stop of the service
-            shutil.rmtree(part)
         part.mkdir(parents=True)
         try:
             need_room(part, self._db_path.stat().st_size)
-            self._copy_db(part / "pilot.db")
+            self._copy_db(part / "pilot.db", f"{name[:4]}-{name[4:6]}-{name[6:]}")
             if self._credentials_dir.is_dir():
-                (part / "credentials").mkdir()
-                for source in self._credentials_dir.iterdir():
-                    # The lock is held by whoever writes; a .tmp is a write that is not finished.
-                    if source.is_file() and source.suffix not in (".lock", ".tmp"):
-                        shutil.copy2(source, part / "credentials" / source.name)
+                _copy_tree(self._credentials_dir, part / "credentials")
             if self._site_dir is not None and self._site_dir.is_dir():
-                shutil.copytree(self._site_dir, part / "site")
+                _copy_tree(self._site_dir, part / "site")
             part.rename(self.folder / name)
         except BaseException:
             shutil.rmtree(part, ignore_errors=True)
             raise
 
-    def _copy_db(self, target: Path) -> None:
+    def _copy_db(self, target: Path, day: str) -> None:
         source, copy = sqlite3.connect(self._db_path, timeout=10.0), sqlite3.connect(target)
         try:
             source.backup(copy)
             # One file without a -wal beside it, so that nobody can forget the other half.
             copy.execute("PRAGMA journal_mode=DELETE")
+            copy.execute("PRAGMA synchronous=FULL")
+            with copy:
+                copy.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_by, updated_at) VALUES (?, ?, 'system', ?)",
+                    (RESTORED_KEY, day, utc_now_iso()),
+                )
+                copy.execute("DELETE FROM sessions")
             answer = copy.execute("PRAGMA quick_check").fetchone()
             if answer is None or answer[0] != "ok":
                 raise sqlite3.DatabaseError("the copy cannot be read")
         finally:
             source.close()
             copy.close()
+        with target.open("rb+") as fh:
+            os.fsync(fh.fileno())

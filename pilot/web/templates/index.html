@@ -40,7 +40,7 @@
     {% if token or backup_problem %}
     <div style="margin-bottom:24px">
       {% if token %}{{ token_banner(token, link=True) }}{% endif %}
-      {% if backup_problem %}{% call banner("pending") %}<b>每天的自动备份没有做成。</b>{{ backup_problem }}{% endcall %}{% endif %}
+      {% if backup_problem %}{% call banner("pending") %}<b>每天的自动备份有问题。</b>{{ backup_problem }}{% endcall %}{% endif %}
     </div>
     {% endif %}
 

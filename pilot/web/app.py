@@ -139,6 +139,7 @@ AUDIT_WORDS = {
     "approve_and_publish": "放行并推送",
     "approve_denied": "放行被拒绝",
     "stop_waiting": "停止排队",
+    "restored": "从备份恢复，进行中的单已停下",
     CLEANED: "清理本机文件",
     CLEANUP_INCOMPLETE: "有文件没有清理掉",
     "set_credential": "录入凭据",
@@ -375,6 +376,7 @@ class PilotServices:
         self.judge.forget_old_inputs()
         self.pipeline.manual.drop_partials()
         self.orders.clear_all_leases(owner_prefix=host_owner_prefix())
+        self.orders.hold_restored()
         self.orders.resume_incomplete_orders(self.pipeline)
         self.executor.submit_runnable()
         self.backup.start()
