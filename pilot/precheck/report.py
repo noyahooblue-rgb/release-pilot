@@ -17,10 +17,17 @@ def summary_lines(result: Result) -> list[str]:
         f"要开发答复：{len(result.open_questions)} 项" + (f"（另有 {done} 项已写明原因）" if done else ""),
         f"会多带：{len(result.extra)} 项",
         f"程序判断不了：{len(result.unknown)} 项",
+        *(
+            [f"要你核对是不是这次出的备单：{'、'.join(f.what for f in result.unconfirmed)}"]
+            if result.unconfirmed
+            else []
+        ),
     ]
 
 
 def verdict(result: Result) -> str:
+    if result.clear and result.unconfirmed:
+        return f"能查的都没有问题，还有 {len(result.unconfirmed)} 个备单号要你核对是不是这次要出的，核对完再跑流水线"
     if result.clear:
         return "没有发现漏登记或多带的改动，可以跑流水线"
     if result.missing or result.open_questions:
@@ -59,23 +66,23 @@ def html_report(result: Result, answers_name: str) -> str:
         if result.questions
         else ""
     )
-    tone = "alert-ok" if result.clear else "alert-warn"
+    tone = "alert-ok" if result.clear and not result.unconfirmed else "alert-warn"
     facts = (
         f"分支 {result.tip}（查到提交 {result.tip_sha}，{result.tip_date}，下次出问题单版本时拿它做比较起点），和 {result.base} 相比多了 "
         f"{result.commit_count} 个提交；汇总单 {result.ticket_count} 张备单；"
         f"会构建 {'、'.join(result.building) or '（备单里没有部署模块）'}"
     )
-    if result.unconfirmed:
-        facts += (
-            "。代码提交里还有这些备单号，汇总单不列普通备单，请到备单平台核对是不是这次要出的："
-            + "、".join(result.unconfirmed)
-        )
     return (
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>出包前检查</title>'
         f"<style>{_TOKENS.read_text(encoding='utf-8')}</style></head><body><main class=\"container\">"
         f'<section class="card"><h2>出包前检查</h2><div class="alert {tone}">{escape(verdict(result))}</div>'
         f"<p>{'<br>'.join(escape(x) for x in summary_lines(result))}</p>"
         f'<p class="order-meta">{escape(facts)}</p></section>'
+        + (
+            _section("请到备单平台核对是不是这次要出的备单", result.unconfirmed, "")
+            if result.unconfirmed
+            else ""
+        )
         + _section("会漏掉", result.missing, "没有发现")
         + asked
         + _section("会多带", result.extra, "没有发现")

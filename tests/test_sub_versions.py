@@ -102,7 +102,7 @@ class Relay:
 
     def seal(self, *, path: str, publish: bool, folders: list[str] | None = None, **_: Any) -> dict[str, Any]:
         if not publish:
-            self.sealed |= set(self.stored)
+            self.sealed |= {p for p in self.stored if p.startswith(f"{path}/")}
             return {"status": "needs_action", "manifest_sha256": "layer"}  # that of an older push
         if self.busy is not None:
             return dict(self.busy)

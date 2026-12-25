@@ -24,7 +24,7 @@ from pilot.precheck.inputs import (
     read_text,
 )
 from pilot.precheck.repo import Clone
-from pilot.precheck.report import html_report
+from pilot.precheck.report import html_report, summary_lines, verdict
 
 LAYOUT = Layout(deployed=("demo-gate", "demo-pay"), config=("conf/*",), ignore=("*.md",))
 
@@ -232,6 +232,19 @@ DEMO_P20261224_dev
 """
 
 
+def form_of(branch: str = "b", sql: str = "", config: str = "", modules: str = "", files: str = "") -> str:
+    return (
+        f"分支：{branch}\n任务编号：T1\n数据库备单号（必填）：{sql}\n配置文件或脚本备单号：{config}\n"
+        f"涉及jar包：{modules}\n程序清单：{files}\n"
+    )
+
+
+def test_a_table_may_have_the_tasks_above_it() -> None:
+    table = read_summary("任务编号：T1,T2\n分支：b\n\n备单号\t模块\nDEMO-1\tdemo-pay\n")
+    assert table.by_ticket and table.tasks == ["T1", "T2"] and table.branch == "b"
+    assert table.modules == {"demo-pay"} and set(table.tickets) == {"DEMO-1"}
+
+
 def test_the_form_of_the_ticket_platform_is_read() -> None:
     form = read_summary(FORM)
     assert {n: t.kinds for n, t in form.tickets.items()} == {
@@ -242,12 +255,15 @@ def test_the_form_of_the_ticket_platform_is_read() -> None:
     assert form.modules == {"demo-gate", "demo-pay"} and form.files == {"sql/中文 表.sql", "conf/a.properties"}
     assert form.tasks == ["DEMO-202612-00001", "DEMO-202612-00002"] and form.branch == "DEMO_P20261224_dev"
     assert not form.by_ticket
-    only_code = read_summary("数据库备单号：无\n涉及jar包：demo-pay\n程序清单：\n")
+    only_code = read_summary(form_of(modules="demo-pay", sql="无"))
     assert not only_code.tickets and only_code.modules == {"demo-pay"} and not only_code.files
     for bad, why in (
-        ("数据库备单号：\n涉及jar包：\n", "没有备单号，也没有模块"),
-        ("数据库备单号：请看附件\n", "看不懂"),
-        ("分支：a\nb\n涉及jar包：demo-pay", "只能有一个"),
+        (form_of(), "没有备单号，也没有模块"),
+        (form_of(sql="请看附件"), "看不懂"),
+        (form_of(branch="a\nb", modules="demo-pay"), "只能有一个"),
+        # What is not recognised must not take its numbers out of the release without a word.
+        (form_of(modules="demo-pay").replace("\n数据库备单号", "\t数据库备单号"), "没有找到“数据库备单号”"),
+        ("敏捷组：g\n" + form_of().replace("数据库备单号", "数据库的备单号"), "没有找到“数据库备单号”"),
     ):
         with pytest.raises(PrecheckError, match=why):
             read_summary(bad)
@@ -261,7 +277,8 @@ def test_the_form_is_compared_with_the_commits(repo: Repo) -> None:
     clear = repo.check(form)
     assert clear.clear, clear
     # The form does not list tickets that are only about code: a person has to look at those.
-    assert clear.unconfirmed == ["DEMO-20"] and "DEMO-20" in html_report(clear, "x.csv")
+    assert whats(clear.unconfirmed) == ["DEMO-20"] and "DEMO-20 改支付" in html_report(clear, "x.csv")
+    assert "1 个备单号要你核对" in verdict(clear) and "DEMO-20" in "".join(summary_lines(clear))
 
     repo.commit("改支付", {"demo-pay/B.java": "1"})
     repo.commit("DEMO-20 加表", {"sql/b.sql": "1"})
@@ -270,7 +287,7 @@ def test_the_form_is_compared_with_the_commits(repo: Repo) -> None:
     assert whats(found.missing) == ["程序清单里的文件没有找到改动", "SQL 不会进包"]
     assert whats(found.extra) == ["demo-pay 会带上没登记的改动"]
     assert whats(found.unknown) == ["备单 DEMO-12 提交了没有登记的文件"]
-    left = repo.check("数据库备单号：DEMO-12\n涉及jar包：demo-gate")
+    left = repo.check(form_of(sql="DEMO-12", modules="demo-gate"))
     assert "demo-pay 的改动不会进包" in whats(left.missing) and whats(left.unknown) == ["没有按文件核对"]
 
 

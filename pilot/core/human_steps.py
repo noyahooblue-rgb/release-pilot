@@ -31,7 +31,10 @@ SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_buil
 
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
 _RESULTS = {
-    "COLLECT_PLAN": ("entries", "tickets", "release_tasks", "form", "formal_version", "batch_added", "same_build_as"),
+    "COLLECT_PLAN": (
+        *("entries", "tickets", "release_tasks", "form", "summary_input"),
+        *("formal", "formal_version", "batch_added", "same_build_as", "taken_list", "later_ignored"),
+    ),
     "CHECK_MATERIALS": ("material_check",),
     "BUILD": ("build",),
     "PACKAGE": ("package",),

@@ -56,6 +56,8 @@
       </section>
     {% endif %}
 
+    {% if outdated %}<section class="card"><div class="alert alert-danger">{{ outdated }}</div></section>{% endif %}
+
     {% if order.stage.value == "NEEDS_ACTION" %}
       <section class="card" id="rp-needs-action-card">
         {% set planned = order.reason_code in ["MANUAL_STEP", "HUMAN_TASK"] %}
@@ -115,8 +117,13 @@
           {% if step == "COLLECT_PLAN" and by_summary %}
             {% if functional %}
             <label class="check"><input type="checkbox" data-field="same_build" checked> 和功能版本 {{ functional.version_name }} 是同一次构建，汇总单照用它的，下面不用填</label>
+            {% if later %}
+            <label>它之后这个批次又开了 {{ later | join("、") }}，没有填这个正式版本号。确实不算，写明原因（放行人会看到）
+              <input class="input" type="text" data-field="later_reason" maxlength="500" autocomplete="off">
+            </label>
             {% endif %}
-            <label>汇总单：把备单平台上的内容贴到对应的名称后面，没有的留空；程序清单每行一个文件
+            {% endif %}
+            <label>汇总单：把备单平台上的内容贴到对应的名称后面，名称不要删，没有的留空；程序清单每行一个文件
               <textarea class="input" data-field="summary" rows="10" spellcheck="false">{{ summary_text }}</textarea>
             </label>
             {% if not is_formal %}
@@ -333,6 +340,7 @@
       {% if order.plan.get("tickets") or order.plan.get("form") %}
         <p class="order-meta">模块：{{ entries | map(attribute="module") | join("、") }}</p>
         {% if order.plan.get("form") and order.plan.form.files %}<p class="order-meta">程序清单：{{ order.plan.form.files | join("、") }}</p>{% endif %}
+        {% if order.plan.get("later_ignored") %}<div class="alert alert-warn">没有用后来的 {{ order.plan.later_ignored.versions | join("、") }}，原因：{{ order.plan.later_ignored.reason }}</div>{% endif %}
         {% if order.plan.get("formal_version") %}
         {% set added = order.plan.batch_added %}
         <div class="alert alert-warn">同时出正式版本 {{ order.plan.formal_version }}，按整个批次出全。

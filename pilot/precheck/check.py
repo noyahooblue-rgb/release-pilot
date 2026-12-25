@@ -51,8 +51,8 @@ class Result:
     extra: list[Finding] = field(default_factory=list)
     #: The program could not judge these.
     unknown: list[Finding] = field(default_factory=list)
-    #: Numbers at the start of commits that this kind of summary cannot confirm.
-    unconfirmed: list[str] = field(default_factory=list)
+    #: Tickets of commits that go in, but that this kind of summary does not list: a person has to look.
+    unconfirmed: list[Finding] = field(default_factory=list)
 
     @property
     def open_questions(self) -> list[Question]:
@@ -152,7 +152,8 @@ def run_check(
     tickets = summary.tickets
     registered = summary.modules
     a_ticket = re.compile(rf"(?:{layout.ticket})(?![A-Za-z0-9])")
-    unconfirmed: set[str] = set()
+    unconfirmed: dict[str, list[Commit]] = {}
+    ticket_modules: dict[str, set[str]] = {}
     building = {d for d in layout.deployed if d in registered}
     result = Result(base, branch, tip, clone.date(tip), len(commits), len(tickets), sorted(building))
 
@@ -210,7 +211,8 @@ def run_check(
             if not carriers & building:
                 add(not_built, module, commit)
             elif other:
-                unconfirmed.add(other.group())
+                add(unconfirmed, other.group(), commit)
+                ticket_modules.setdefault(other.group(), set()).add(module)
             elif not number:
                 add(extra, (module, _why_no_ticket(commit, tickets)), commit)
             elif summary.by_ticket and not tickets[number].modules & (carriers | {module}):
@@ -219,7 +221,10 @@ def run_check(
     def lines(found: list[Commit]) -> tuple[str, ...]:
         return tuple(_line(c) for c in found)
 
-    result.unconfirmed = sorted(unconfirmed)
+    result.unconfirmed = [
+        Finding(number, "、".join(sorted(ticket_modules[number])), lines(found))
+        for number, found in sorted(unconfirmed.items())
+    ]
     files_named = bool(summary.files)
     if not files_named and any(t.is_kind(SQL_KIND) or t.is_kind(CONFIG_KIND) for t in tickets.values()):
         result.unknown.append(

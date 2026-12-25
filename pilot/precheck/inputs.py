@@ -57,7 +57,7 @@ class Layout:
     #: The local clone, so that it need not be typed each time.
     repo: str = ""
     #: What a ticket number looks like at the start of a commit message.
-    ticket: str = r"[A-Za-z][A-Za-z0-9_]*-\d+"
+    ticket: str = r"[A-Z][A-Z0-9_]*-\d+"
 
 
 def _names(raw: Any, what: str) -> tuple[str, ...]:
@@ -202,7 +202,7 @@ _OTHER_LABELS = (
 _LABEL_RE = re.compile(
     r"\s*[*＊]?\s*("
     + "|".join(sorted((*FORM_LABELS.values(), *_OTHER_LABELS), key=len, reverse=True))
-    + r")\s*[*＊]?\s*(?:[:：\s]\s*(.*)|$)",
+    + r")\s*(?:[（(][^（）()]*[）)])?\s*[*＊]?\s*(?:[:：\t]\s*(.*)|$)",
     re.IGNORECASE,
 )
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -231,17 +231,38 @@ def _words(lines: list[str], label: str) -> list[str]:
     return list(dict.fromkeys(words))
 
 
+def _branch(fields: dict[str, list[str]]) -> str:
+    words = " ".join(fields.get("branch", [])).split()
+    if len(words) > 1:
+        raise PrecheckError("“分支”只能有一个，请核对是不是和别的内容写在了一起")
+    return words[0] if words else ""
+
+
+def _is_header(line: str) -> bool:
+    cells = {c.strip().replace(" ", "") for c in re.split(r"[\t|,]", line)}
+    return bool(cells & set(_HEADERS["ticket"])) and bool(cells & set(_HEADERS["modules"]))
+
+
 def read_summary(text: str) -> Summary:
     """The summary as the form of the ticket platform ("名称：内容"), or as a table of tickets."""
-    first = next((line for line in text.splitlines() if line.strip()), "")
-    header = {c.strip().replace(" ", "") for c in re.split(r"[\t|,]", first)}
-    fields = {} if header & set(_HEADERS["ticket"]) else _form_fields(text)
-    if not fields:
-        tickets = parse_summary(text)
+    lines = text.splitlines()
+    header = next((n for n, line in enumerate(lines) if _is_header(line)), None)
+    fields = _form_fields("\n".join(lines[:header]))
+    if header is not None or not fields:
+        # A table does not tell the tasks and the branch; they may stand above it like in the form.
+        tickets = parse_summary("\n".join(lines[header or 0 :]))
         return Summary(
             tickets,
             {m for t in tickets.values() for m in t.modules},
             {f for t in tickets.values() for f in t.files},
+            _words(fields.get("tasks", []), FORM_LABELS["tasks"]),
+            _branch(fields),
+        )
+    # A name that is not recognised would silently take its numbers out of the release.
+    absent = [label for key, label in FORM_LABELS.items() if key not in fields]
+    if absent:
+        raise PrecheckError(
+            f"没有找到“{'”“'.join(absent)}”。每个名称都要在，各占一行、后面写冒号；没有内容就留空"
         )
     words = {
         key: _words(fields.get(key, []), label)
@@ -254,16 +275,13 @@ def read_summary(text: str) -> Summary:
             tickets.setdefault(number, Ticket(number)).kinds.add(kind)
     if not tickets and not words["modules"]:
         raise PrecheckError("汇总单里没有备单号，也没有模块，请核对有没有复制全")
-    branches = [line.strip() for line in fields.get("branch", []) if line.strip()]
-    if len(branches) > 1:
-        raise PrecheckError("“分支”只能有一个，请核对下面几行有没有带上名称")
     files = {f.replace("\\", "/").strip("/") for f in _cells("\n".join(fields.get("files", [])))}
     return Summary(
         tickets,
         set(words["modules"]),
         files - _EMPTY - {""},
         words["tasks"],
-        next(iter(branches), ""),
+        _branch(fields),
         by_ticket=False,
     )
 

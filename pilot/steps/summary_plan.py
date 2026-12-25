@@ -10,14 +10,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from pilot.precheck.inputs import CONFIG_KIND, FORM_LABELS, SQL_KIND, Ticket, read_summary
+from pilot.precheck.inputs import FORM_LABELS, Ticket, read_summary
 from pilot.steps.sub_versions import TOKEN_RE, ReleaseShape
 
 #: Tickets of this kind only have code, which the builds always bring.
 CODE_KIND = "普通"
-
-#: Heading of the summary, in the order the page asks for it.
-SUMMARY_COLUMNS = ("备单号", "类型", "模块", "文件")
 
 
 @dataclass(frozen=True)
@@ -43,7 +40,7 @@ def load_document_rules(raw: Any) -> DocumentRules | None:
     return DocumentRules(**words)
 
 
-def summary_result(text: str, tasks_text: str, kinds: set[str]) -> dict[str, Any]:
+def summary_result(text: str, kinds: set[str]) -> dict[str, Any]:
     """What the plan keeps of the pasted summary. Raises ValueError with what to correct.
 
     ``kinds``: those that have a source of their own. A kind that no source knows would lose its files.
@@ -64,40 +61,26 @@ def summary_result(text: str, tasks_text: str, kinds: set[str]) -> dict[str, Any
         raise ValueError(f"{CODE_KIND}备单 {'、'.join(without)} 没有填模块")
     if not summary.modules:
         raise ValueError("整张汇总单没有一个模块。只改 SQL 或配置文件时要不要出模块还没有确认，请先手工发版")
-    tasks = list(dict.fromkeys(line.strip() for line in tasks_text.splitlines() if line.strip()))
-    named = {task.split()[0] for task in tasks}
-    tasks += [t for t in summary.tasks if t not in named]
-    if not tasks:
-        raise ValueError("请填写本次的任务，每行一个")
+    if not summary.tasks:
+        raise ValueError("请填写本次的任务编号；贴表格时，在表头上面加一行“任务编号：”")
+    if not summary.by_ticket and not summary.branch:
+        raise ValueError("请填写分支，流水线要用")
     return {
         "entries": [{"module": m} for m in sorted(summary.modules)],
         "tickets": [
             {"number": t.number, "kinds": sorted(t.kinds), "modules": sorted(t.modules), "files": sorted(t.files)}
             for t in tickets.values()
         ],
-        "release_tasks": tasks,
+        "release_tasks": summary.tasks,
+        # As typed: what the platform adds later must not look like something the person wrote.
+        "summary_input": text,
         "form": None if summary.by_ticket else {"branch": summary.branch, "files": sorted(summary.files)},
         "source_orders": [],
     }
 
 
-def summary_text(plan: dict[str, Any]) -> str:
-    """The kept summary as ``summary_result`` reads it, for a person to correct; empty fields to fill in at first."""
-    tickets, form = plan.get("tickets", []), plan.get("form") or {}
-    if form or not tickets:
-        values = {
-            "branch": form.get("branch", ""),
-            "tasks": ",".join(str(t).split()[0] for t in plan.get("release_tasks", [])),
-            "sql": ",".join(tickets_of_kind(plan, SQL_KIND)),
-            "config": ",".join(tickets_of_kind(plan, CONFIG_KIND)),
-            "modules": ",".join(str(e["module"]) for e in plan.get("entries", [])),
-            "files": "\n".join(form.get("files", [])),
-        }
-        return "\n".join(f"{label}：{values[key]}" for key, label in FORM_LABELS.items())
-    rows = [
-        "\t".join([t["number"], *("、".join(t[key]) for key in ("kinds", "modules", "files"))]) for t in tickets
-    ]
-    return "\n".join(["\t".join(SUMMARY_COLUMNS), *rows])
+#: What the page shows before anybody has filled it in.
+EMPTY_FORM = "\n".join(f"{label}：" for label in FORM_LABELS.values())
 
 
 def _tickets(plan: dict[str, Any]) -> list[Ticket]:

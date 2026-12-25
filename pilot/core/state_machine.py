@@ -577,14 +577,19 @@ class OrderStore:
         if made_from is not None and made_from != list_digest(order.plan):
             raise ValueError(f"构建 {ref} 是按旧清单出的，清单改过以后不能再用，请按新清单重新构建")
         # Orders of this very version may hand the build on, however often it changed hands. A functional
-        # version and the formal version made with it share one build.
+        # version and the formal version made with it share one build, within their batch.
         family = {order.version_name, order.plan.get("formal_version"), order.plan.get("same_build_as")}
         owners = conn.execute(
-            "SELECT DISTINCT o.version_name FROM effects e JOIN orders o ON o.id = e.order_id "
+            "SELECT o.version_name, o.plan_json FROM effects e JOIN orders o ON o.id = e.order_id "
             "WHERE e.action = ? AND e.external_ref = ?",
             (action, ref),
         ).fetchall()
-        if any(row["version_name"] not in family for row in owners):
+        batch = str(order.plan.get("batch", ""))
+        if any(
+            row["version_name"] != order.version_name
+            and (row["version_name"] not in family or str(json.loads(row["plan_json"]).get("batch", "")) != batch)
+            for row in owners
+        ):
             raise ValueError(f"构建编号 {ref} 已属于另一张发版单，请重新核对")
         for other in elsewhere_in_tx(conn, order.id, action):
             set_state_in_tx(conn, other.id, EffectState.ABANDONED)

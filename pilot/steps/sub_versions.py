@@ -147,6 +147,14 @@ def load_shape(section: dict[str, Any]) -> ReleaseShape | None:
                 parameters=_parameters(item.get("parameters"), str(item["id"]), letters),
             )
         )
+    kinds = {p.kind for p in pipelines if p.kind}
+    for p in pipelines:
+        for name, value in p.parameters:
+            used = {w.partition(":")[2] for w in TOKEN_RE.findall(value) if ":" in w}
+            if used - kinds:
+                raise ValueError(
+                    f"流水线 {p.id} 的 parameters.{name} 里的备单类型 {'、'.join(sorted(used - kinds))} 没有在任何 when 里写"
+                )
     ids = {p.id for p in pipelines}
     if not pipelines or len(ids) != len(pipelines):
         raise ValueError("pipelines 不能为空，id 不能重复")
