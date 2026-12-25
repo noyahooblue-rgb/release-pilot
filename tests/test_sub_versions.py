@@ -43,7 +43,8 @@ def zipped(files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for name, content in files.items():
-            zf.writestr(name, content)
+            # A fixed time: the same files give the same archive, whenever a test makes it.
+            zf.writestr(zipfile.ZipInfo(name), content)
     return buf.getvalue()
 
 
