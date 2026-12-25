@@ -227,7 +227,8 @@ def test_an_order_from_the_draft_to_the_end(
     opener.look("waiting for the approver", page, "等放行人放行")
     approver.look("the approval", page, "双人放行已开启")
     # The words that ask for the approval are open for the opener, folded for the approver.
-    for person, shown in ((opener, True), (approver, False)):
+    # Who filled in a result may not approve this order either, whatever the role, and has to ask.
+    for person, shown in ((opener, True), (approver, False), (eyes(web.filler), True)):
         person.page.goto(HOST + page)
         assert person.page.locator("#rp-notice").is_visible() is shown
     approver.look("the list of the approver", "/", "打开核对")

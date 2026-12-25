@@ -211,8 +211,9 @@
       </section>
     {% endfor %}{% endif %}
 
-    {# Whoever approves is the one the words are for, so they come second there. #}
-    {% if session and notice and can_approve and stage == "PENDING_APPROVAL" %}
+    {# Whoever may approve this very order is the one the words are for, so they come second there. #}
+    {% set own = session and (session.username == order.created_by or session.username in fillers) %}
+    {% if session and notice and can_approve and stage == "PENDING_APPROVAL" and not (two_person_required and own) %}
       <section class="section" id="rp-notice-card">
         <details class="fold"><summary>{{ notice.title }}<span class="muted">要请别人放行时，复制这段话发出去</span>{{ chev() }}</summary><div class="in">
           <p class="lead t13">平台不会自己通知任何人，请复制后发出去，发之前可以改。{{ notice.missing }}</p>
