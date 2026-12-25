@@ -49,8 +49,8 @@
         <div class="stat-value">{{ summary.active }}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">需人工介入</div>
-        <div class="stat-value">{{ summary.needs_action }}</div>
+        <div class="stat-label">等你操作 / 出错停下</div>
+        <div class="stat-value">{{ summary.your_turn }} / {{ summary.failed }}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">待放行 / 已完成</div>
@@ -63,7 +63,8 @@
         <h2>新建发版单</h2>
         <form id="rp-create-order-form" class="form-inline">
           <input id="rp-version-name" class="input" style="flex:1 1 320px" type="text" placeholder="{{ '版本号，不带子版本字母，例如 DEMO-G-APP_V01.1_B44' if shape else '目标版本号，例如 DEMO-G-APP_V01.1Y_B44.10' }}" required>
-          <input id="rp-batch" class="input" type="text" maxlength="128" placeholder="批次，例如 B44{{ '' if needs_batch else '（可不填）' }}"{% if needs_batch %} required{% endif %}>
+          <input id="rp-batch" class="input" type="text" maxlength="128" list="rp-batches" autocomplete="off" placeholder="批次，例如 B44{{ '' if needs_batch else '（可不填）' }}"{% if needs_batch %} required{% endif %}>
+          <datalist id="rp-batches">{% for b in batches %}<option value="{{ b }}"></option>{% endfor %}</datalist>
           {% if shape %}
           <fieldset class="letters"><legend>子版本</legend>
             {% for x in shape.letters %}<label class="check"><input type="checkbox" name="letter" value="{{ x }}" checked> {{ x }}</label>{% endfor %}
@@ -83,13 +84,13 @@
             <div>
               <div>
                 <a href="/orders/{{ o.id }}"><strong>{{ o.version_name }}</strong></a>
-                <span class="badge {{ stage_badge_class(o.stage.value) }}">{{ stage_labels.get(o.stage.value, o.stage.value) }}</span>
-                <span class="badge">{{ o.stage.value }}</span>
+                <span class="badge {{ stage_badge_class(o) }}">{{ stage_label(o) }}</span>
                 {% if tasks_left.get(o.id) %}<span class="badge badge-warn">还有 {{ tasks_left[o.id] }} 件人工事项</span>{% endif %}
               </div>
               <div class="order-meta">
-                单号：{{ o.id }} · 创建人：{{ o.created_by }}{% if o.reason_code %} · 阻塞原因：{{ o.reason_code }}{% endif %}
+                单号：{{ o.id }} · 创建人：{{ o.created_by }}{% if o.plan.get("batch") %} · 批次：{{ o.plan.batch }}{% endif %} · 更新于 {{ o.updated_at | local_time }}
               </div>
+              {% if o.stage.value == "NEEDS_ACTION" and o.reason_message %}<div class="order-meta">{{ step_names.get(o.failed_stage, "") }}：{{ o.reason_message | truncate(80) }}</div>{% endif %}
             </div>
             <div class="order-actions">
               <a class="btn btn-secondary btn-sm" href="/orders/{{ o.id }}">查看详情</a>

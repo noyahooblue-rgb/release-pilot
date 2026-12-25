@@ -29,7 +29,7 @@ SENT_BACK = "SENT_BACK"
 #: What an order remembers about having been sent back; collecting the list again must not lose it.
 SENT_BACK_MARKS = (
     *("relay_attempt_no", "sent_back", "stale_build", "dropped_builds", "relay_leftover"),
-    *("used_archives", "sealed_before"),
+    *("used_archives", "sealed_before", "last_build", "batch_doubt"),
 )
 
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
@@ -56,6 +56,8 @@ class HumanTask:
     name: str
     before: str
     how: str = ""
+    #: Recorded once for every task of the release (a requirement), not once for all of them.
+    by_task: bool = False
 
     def __post_init__(self) -> None:
         if not _TASK_ID_RE.fullmatch(self.id):
@@ -64,6 +66,8 @@ class HumanTask:
             raise ValueError(f"人工事项 {self.id} 没有名称")
         if self.before not in (*STEP_ORDER, BEFORE_SEAL, AFTER_PUBLISH):
             raise ValueError(f"人工事项 {self.id} 的 before 写错了：{self.before}")
+        if self.by_task and self.before == "COLLECT_PLAN":
+            raise ValueError(f"人工事项 {self.id} 不能写 by_task：汇总清单之前还不知道有哪些任务")
 
 
 def load_manual_steps(raw: Any) -> frozenset[str]:
@@ -86,6 +90,7 @@ def load_human_tasks(raw: Any) -> tuple[HumanTask, ...]:
             name=str(item.get("name", "")),
             before=str(item.get("before", "")),
             how=str(item.get("how", "")).strip(),
+            by_task=item.get("by_task") is True,
         )
         for item in raw or []
     )
@@ -97,6 +102,11 @@ def load_human_tasks(raw: Any) -> tuple[HumanTask, ...]:
 def open_tasks(tasks: tuple[HumanTask, ...], plan: dict[str, Any], before: str) -> list[HumanTask]:
     done = plan.get("tasks", {})
     return [t for t in tasks if t.before == before and t.id not in done]
+
+
+def items_of(task: HumanTask, plan: dict[str, Any]) -> list[str]:
+    """What has to be ticked one by one before ``task`` is done; nothing for an ordinary task."""
+    return list(dict.fromkeys(str(t) for t in plan.get("release_tasks", []))) if task.by_task else []
 
 
 def is_uploaded(plan: dict[str, Any]) -> bool:
@@ -173,9 +183,12 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
     sealed = sealed_content(plan)
     if sealed["tickets"] or sealed["files"]:
         kept["sealed_before"] = sealed
-    if "tasks" in kept:
-        valid = tasks_before(tasks, step)
-        kept["tasks"] = {k: v for k, v in kept["tasks"].items() if k in valid}
+    valid = tasks_before(tasks, step)
+    for key in ("tasks", "task_items"):
+        if key in kept:
+            kept[key] = {k: v for k, v in kept[key].items() if k in valid}
+    if plan.get("build", {}).get("parts"):  # those that did not change may be used once more
+        kept["last_build"] = plan["build"]["parts"]
     return kept
 
 

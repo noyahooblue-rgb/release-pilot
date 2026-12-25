@@ -128,6 +128,15 @@ def listed_files(plan: dict[str, Any]) -> list[str]:
     return sorted({*files} - {*earlier})
 
 
+def bare_names(paths: list[str], endings: tuple[str, ...]) -> set[str]:
+    return {p.rsplit("/", 1)[-1] for p in paths if p.lower().endswith(tuple(e.lower() for e in endings))}
+
+
+def absent_from_archive(plan: dict[str, Any], endings: tuple[str, ...], inside: list[str]) -> set[str]:
+    """Files of the summary that the archive lacks, by their bare names."""
+    return bare_names(listed_files(plan), endings) - bare_names(inside, endings)
+
+
 def full_parameters(plan: dict[str, Any], shape: ReleaseShape | None) -> list[tuple[str, list[tuple[str, str]]]]:
     """For a formal version from the build of a functional one: what still has to be built by itself."""
     kinds = plan.get("full_kinds", [])

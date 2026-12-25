@@ -191,10 +191,10 @@ def test_an_error_text_that_cannot_be_stored_still_stops_the_order(
     assert "RuntimeError" in release.store.get_order(oid).reason_message
 
 
-def test_going_back_to_the_build_says_that_every_file_is_needed_again(release: Release) -> None:
+def test_going_back_to_the_build_says_which_files_are_needed_again(release: Release) -> None:
     oid = release.to_ingest()
     page = release.site.opener.get(f"/orders/{oid}").text
-    assert page.count("构建产物要全部重新上传，没改的也要。") == 3
+    assert page.count("没有变的产物可以沿用，不用重新上传。") == 3
     back = release.site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"})
     assert back.status_code == 200, back.text
-    assert "没改的也要重新上传" in release.store.get_order(oid).reason_message
+    assert "沿用上次的" in release.store.get_order(oid).reason_message

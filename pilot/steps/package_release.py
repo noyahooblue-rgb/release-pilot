@@ -27,7 +27,7 @@ from pilot.steps.sub_versions import (
     place_files,
     wrong_archive_name,
 )
-from pilot.steps.summary_plan import DocumentRules, listed_files, load_document_rules
+from pilot.steps.summary_plan import DocumentRules, bare_names, listed_files, load_document_rules
 
 #: One relay path segment: no separators, no dot-segments, no control characters.
 _SEGMENT_RE = re.compile(r"[^/\\\x00-\x1f:*?\"<>|]{1,128}")
@@ -458,6 +458,14 @@ def _make_package(
             }
             for x in build.get("without", [])
         ]
+        kept = [f"“{p['name']}”{p['letter']}" for p in build.get("parts", []) if p.get("kept")]
+        if kept:
+            text = f"退回后沿用了上次的产物：{'、'.join(kept)}。这几个里面要是有改动，请退回换成新的"
+            warnings.append({"code": "KEPT_FROM_LAST", "message": text})
+        lacking = build.get("lacking")
+        if lacking:
+            text = f"程序清单上的 {'、'.join(lacking['files'])} 不在正式版本里。{build['filled_by']} 的说明：{lacking['reason']}"
+            warnings.append({"code": "LACKING_EXPLAINED", "message": text})
     taken = {str(path).casefold() for path in known}
     for root in roots.values():
         _refuse_taken(root / "manifest.json", root, taken)
@@ -720,16 +728,13 @@ def _compare_with_list(
     build arranges its files is not known for certain, so this only tells people to look.
     """
 
-    def bare(paths: list[str]) -> set[str]:
-        return {p.rsplit("/", 1)[-1] for p in paths if p.lower().endswith(tuple(e.lower() for e in endings))}
-
     if not endings:
         return []
-    listed = bare(listed_files(order.plan))
+    listed = bare_names(listed_files(order.plan), endings)
     if not listed:
         text = f"程序清单里没有 {'、'.join(endings)} 文件，没法核对“{name}”，请打开看一下是不是这次的"
         return [{"code": "NOT_COMPARED", "message": text}]
-    there = bare(inside)
+    there = bare_names(inside, endings)
     found = []
     for code, some, text in (
         ("LISTED_FILE_ABSENT", listed - there, "里没有找到程序清单上的"),

@@ -188,6 +188,7 @@ table.data-table th, table.data-table td {
 table.data-table th { color: var(--ink-soft); font-weight: 600; background: var(--surface-subtle); }
 
 .toast { font-size: 13px; margin-top: 8px; min-height: 20px; color: var(--ink-soft); }
+.data-table .toast:empty { min-height: 0; margin: 0; }
 .toast.error { color: var(--danger); }
 .toast.ok { color: var(--ok); }
 
