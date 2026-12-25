@@ -587,7 +587,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             else [],
             items_of=items_of,
             notice=notice_for(order, cfg, page=reachable(str(request.base_url)), relay=relay_address()),
-            last_archives=services.pipeline.manual.last_archives(order) if waiting_at == Stage.BUILD.value else {},
+            last_archives=services.pipeline.manual.archives_to_offer(order, shape_for_page())
+            if waiting_at == Stage.BUILD.value
+            else {},
             keep_last=KEEP_LAST,
             asks_for_reason=waiting_at == Stage.BUILD.value and asks_for_reason(order),
             entry_columns=COLUMNS,
