@@ -48,6 +48,9 @@
           {% elif stage == "DRAFT" %}
           <h2>还没有开始</h2>
           <p>点击后平台按顺序执行，停在“放行”等审批人。中间要人做的步骤，会停下来告诉你怎么做。</p>
+          {% elif waiting_for is not none %}
+          <h2>排队等推送</h2>
+          <p>{% if waiting_for %}正在等 {{ waiting_for | join("、") }} 推完。{% else %}中转站正在推同一个目录里别的版本。{% endif %}同一个目录一次只能推一张单，轮到时会自动开始，不用守着。</p>
           {% elif running %}
           <h2>正在{{ step_name }}</h2>
           <p>平台在做，不用守着，这一页会自己更新。</p>
@@ -65,6 +68,7 @@
         {% if session %}
         <div class="strip-acts">
           {% if stage == "DRAFT" %}<button class="btn btn-primary btn-lg rp-start-btn" data-order-id="{{ order.id }}" type="button">开始执行</button>{% endif %}
+          {% if waiting_for is not none %}<button class="btn btn-lg" id="rp-stop-waiting" data-order-id="{{ order.id }}" type="button">停止排队</button>{% endif %}
           {% if stopped %}
             {% if skippable %}
             <button class="btn btn-lg rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="skip" type="button">跳过并继续</button>
@@ -73,7 +77,7 @@
             <button class="btn btn-lg rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="rebuild" data-seen-attempt="{{ build_effect.attempt if build_effect else 0 }}" data-confirm-text="{% if stale_build %}退回之前的那次构建不再使用，确认后会按新清单触发一次构建。{% elif uncertain %}你已到构建平台确认没有这次构建吗？确认后会重新触发一次构建。{% elif elsewhere %}同一版本已触发过构建，确认后会再触发一次{% elif known_build %}会丢弃构建 {{ known_build }} 并重新触发一次构建{% else %}会重新触发一次构建{% endif %}" type="button">重新构建</button>
             {% endif %}
             {% if not uncertain and not elsewhere and not planned %}
-            <button class="btn btn-primary btn-lg rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="retry" type="button">{{ "继续查构建 " ~ known_build if known_build else "重试当前步骤" }}</button>
+            <button class="btn btn-primary btn-lg rp-manual-action-btn" data-order-id="{{ order.id }}" data-action="retry" type="button">{{ "继续查构建 " ~ known_build if known_build else "继续推送" if order.reason_code == "PUSH_STOPPED" else "重试当前步骤" }}</button>
             {% endif %}
           {% endif %}
         </div>
@@ -352,7 +356,7 @@
         </form>
       {% endmacro %}
       <section class="section" id="rp-manual-card">
-        {% if order.reason_code in your_turn %}
+        {% if order.reason_code in your_turn and order.reason_code != "PUSH_STOPPED" %}
         <div class="section-head"><h2>人工完成这一步</h2></div>
         {{ manual_body() }}
         {% else %}
@@ -375,6 +379,10 @@
       </section>
     {% endif %}
 
+
+    {% if cleaned %}
+    <p class="hint" style="margin-top:20px">本机留的产物和组好的包已由 {{ cleaned.actor }} 于 {{ cleaned.created_at | local_time }} 清理（{{ cleaned.detail.bytes | file_size }}）。制品库里的版本不受影响。</p>
+    {% endif %}
 
     <section class="section">
       <div class="section-head"><h2>发版清单</h2></div>

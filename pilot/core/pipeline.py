@@ -54,6 +54,7 @@ class PipelineRunner:
         self._audit = audit
         self._judge = judge
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
         self._relay: VersionRelayClient | None = None
         self._relay_endpoint = ""
         self._step_local = threading.local()
@@ -131,6 +132,13 @@ class PipelineRunner:
                 self._cfg.site_file("selectors.yaml", DEMO_CONFIG / "demo-selectors.yaml")
             ),
         )
+
+    def stop(self) -> None:
+        """The service is about to stop: begin no push any more, and do not wait for one."""
+        self._stopping.set()
+
+    def _pause(self, seconds: float) -> None:
+        self._stopping.wait(seconds)
 
     def close(self) -> None:
         with self._lock:
@@ -251,6 +259,8 @@ class PipelineRunner:
                 actor=approver,
                 poll_interval_sec=cfg.poll_interval_sec,
                 timeout_sec=float(cfg.timeout_for(Stage.PUBLISHING.value)),
+                sleep_fn=self._pause,
+                stopping=self._stopping.is_set,
             )
         return order
 

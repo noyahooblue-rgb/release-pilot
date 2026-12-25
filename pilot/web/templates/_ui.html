@@ -3,6 +3,9 @@
 
 {% macro banner(tone, title="", icon_name="") %}<div class="banner" data-tone="{{ tone }}">{{ icon(icon_name or {"danger": "alert-circle", "pending": "alert-circle", "sealed": "check-circle"}.get(tone, "info-circle")) }}<div>{{ caller() }}</div></div>{% endmacro %}
 
+{# 中转站令牌快到期了。link：读的人能不能自己去换 #}
+{% macro token_banner(token, link=False) %}{% set when = token.day ~ (" 前后" if token.guessed else " ") %}{% call banner("danger" if token.left < 0 and not token.guessed else "pending") %}<b>{% if token.left >= 0 %}中转站的令牌 {{ when }}到期，还有 {{ token.left }} 天。{% elif token.guessed %}中转站的令牌可能已经到期。{% else %}中转站的令牌 {{ token.day }} 已经到期。{% endif %}</b>到期后不能入库和推送。{% if link %}请先到中转站建一个新的，再到<a href="/settings">凭据与审计</a>换上。{% else %}请管理员到中转站建一个新的，再在这里换上。{% endif %}{% if token.guessed %}没有填过到期日，这是按 90 天算的。{% endif %}{% endcall %}{% endmacro %}
+
 {# 版本号最后一段放大：B44.01 显示成 B44. 和 01 #}
 {% macro big_number(name) %}{% set head, tail = name | build_no %}{% if tail %}<div class="n">{% if head %}<small>{{ head }}</small>{% endif %}{{ tail }}</div><div class="full">{{ name }}</div>{% else %}<div class="n is-text">{{ name }}</div>{% endif %}{% endmacro %}
 

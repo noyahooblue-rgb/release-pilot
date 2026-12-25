@@ -1,5 +1,5 @@
 {% extends "_page.html" %}
-{% from "_ui.html" import icon, banner, chev %}
+{% from "_ui.html" import icon, banner, chev, token_banner %}
 {% set here = "/settings" %}
 {% block title %}凭据与审计 · {% endblock %}
 {% block body %}
@@ -29,6 +29,7 @@
       <div class="section-head"><h2>外部系统凭据</h2></div>
       {% if can_manage_credentials %}
       <p class="lead">密码和令牌加密保存，存进去之后谁也看不到原文，只能换新的。</p>
+      {% if token %}<div style="margin-bottom:16px">{{ token_banner(token) }}</div>{% endif %}
       <div class="rows">
         {% for sys_key in allowed_systems %}
           {% set meta = creds_by_sys.get(sys_key) %}
@@ -36,7 +37,7 @@
             <summary>
               <div class="grow">
                 <div class="nm">{{ system_labels.get(sys_key, sys_key) }}</div>
-                <div class="hint">{% if meta.configured %}{{ meta.updated_at | local_time }} 更新{% if meta.account %}，由 {{ meta.account }} 录入{% endif %}{% else %}还没有录入{% endif %}</div>
+                <div class="hint">{% if meta.configured %}{{ meta.updated_at | local_time }} 更新{% if meta.account %}，由 {{ meta.account }} 录入{% endif %}{% if meta.expires_on %}，{{ meta.expires_on }} {{ "前后到期（没有填到期日，按 90 天算）" if meta.expiry_guessed else "到期" }}{% endif %}{% else %}还没有录入{% endif %}</div>
               </div>
               <span class="cap badge {{ 'badge-ok' if meta.configured else '' }}">{{ "已配置" if meta.configured else "未配置" }}</span>
               {{ chev() }}
@@ -46,6 +47,7 @@
                 <label class="lf">服务地址<span class="field"><input name="endpoint" type="text" autocomplete="off" spellcheck="false" value="{{ meta.endpoint if meta else '' }}"></span></label>
                 <label class="lf">账号<span class="field"><input name="username" type="text" autocomplete="off" placeholder="{{ '现为 ' ~ meta.username_hint if meta.username_hint else '可不填' }}"></span></label>
                 <label class="lf">新密码或令牌<span class="field"><input name="secret" type="password" autocomplete="new-password"></span></label>
+                {% if sys_key == "version_relay" %}<label class="lf">令牌到期日<span class="field"><input name="expires_on" type="text" autocomplete="off" inputmode="numeric" placeholder="例如 2026-12-31，不填按 90 天算"></span></label>{% endif %}
                 <button class="btn btn-primary" type="submit">加密保存</button>
               </div>
               <div class="msg"></div>
@@ -85,6 +87,45 @@
       {% endfor %}
       </div>
     </section>
+
+    <section class="section" id="rp-backup-card">
+      <div class="section-head"><h2>每天自动备份</h2><span class="cap badge {{ 'badge-danger' if backup.problem else 'badge-ok' if backup.latest else '' }}">{{ "上次没有做成" if backup.problem else "正常" if backup.latest else "还没有备份" }}</span></div>
+      {% if backup.problem %}{% call banner("pending") %}{{ backup.problem }}。平台每小时会再试一次。{% endcall %}{% endif %}
+      <p class="lead" style="margin:0">{% if backup.latest %}最近一份是 {{ backup.latest }} 的。{% else %}平台启动一分钟后会做第一份。{% endif %}备份单子、加密的凭据和配置，留最近 {{ backup.keep }} 份，在数据目录的 daily-backups 里。它和数据在同一块磁盘上，要防磁盘坏，请定期拷到别处。</p>
+    </section>
+
+    {% if is_admin %}
+    <section class="section" id="rp-cleanup-card">
+      <div class="section-head"><h2>清理旧产物</h2>{% if leftovers %}<span class="count">{{ leftovers | length }}</span>{% endif %}</div>
+      <p class="lead">已完成满 {{ keep_days }} 天的单，本机还留着上传的产物和组好的包。平台不会自己删，要你选好再确认。单子和记录都保留，中转站和制品库里的版本不受影响。</p>
+      {% if leftovers %}
+      <form id="rp-cleanup-form">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>版本号</th><th>最后更新</th><th>文件数</th><th>大小</th></tr></thead>
+            <tbody>
+              {% for x in leftovers %}
+                <tr>
+                  <td><label class="check-label"><input type="checkbox" name="order" value="{{ x.order_id }}" data-size="{{ x.size }}" checked> <span class="fname">{{ x.version_name }}</span></label></td>
+                  <td class="nowrap">{{ x.finished_at | local_time }}</td>
+                  <td>{{ x.files }}</td>
+                  <td class="nowrap">{{ x.size | file_size }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="line-form" style="margin-top:16px">
+          <button class="btn" type="submit">清理选中的</button>
+          <span class="hint" id="rp-cleanup-sum" aria-live="polite">共 {{ leftovers | sum(attribute="size") | file_size }}</span>
+        </div>
+        <div class="msg" style="margin-top:8px"></div>
+      </form>
+      {% else %}
+      <p class="muted">现在没有可以清理的。</p>
+      {% endif %}
+    </section>
+    {% endif %}
 
     <section class="section">
       <div class="section-head"><h2>审计日志</h2>{% if audit_events | length >= 100 %}<span class="hint">只列最近 100 条</span>{% endif %}</div>

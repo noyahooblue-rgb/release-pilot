@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -221,6 +222,12 @@ def _row_to_order(row: sqlite3.Row) -> Order:
     )
 
 
+#: Checkpoint of an approved order while the relay still pushes another one of the same layer.
+PUSH_QUEUED = "PUSH_QUEUED"
+#: Reason of an order whose waiting a person ended. Nothing of it was pushed.
+PUSH_STOPPED = "PUSH_STOPPED"
+
+
 class OrderStore:
     """Transactional SQLite WAL state machine for ReleasePilot orders."""
 
@@ -237,6 +244,54 @@ class OrderStore:
         self._audit = audit
         self.effects = EffectLog(db)
         self.human_tasks = config.human_tasks
+        self._gates: dict[str, threading.Lock] = {}
+
+    def push_gate(self, order_id: str) -> threading.Lock:
+        """Held while a push is asked for, and while a person stops the waiting: never both at once.
+
+        One process owns the data directory (``instance_lock``), so a lock in memory is enough.
+        """
+        return self._gates.setdefault(order_id, threading.Lock())
+
+    def stop_waiting(self, order_id: str, *, actor: str) -> Order:
+        """A person no longer wants an approved order to wait for its turn; it was not pushed yet."""
+        with self.push_gate(order_id):
+            with self._db.transaction() as conn:
+                cur = self._order_in_tx(conn, order_id)
+                if cur.stage != Stage.PUBLISHING or cur.checkpoint != PUSH_QUEUED:
+                    raise InvalidTransitionError("这张单已经不在排队，刷新页面看它现在的状态")
+                self._audit.record(
+                    "manual_action", actor=actor, order_id=order_id, action="stop_waiting", status_code=200, conn=conn
+                )
+                self._transition_in_tx(
+                    conn,
+                    order_id,
+                    Stage.NEEDS_ACTION,
+                    actor=actor,
+                    checkpoint="BLOCKED",
+                    reason_code=PUSH_STOPPED,
+                    reason_message=f"{actor} 停止了排队，这张单还没有开始推。要发就点“继续推送”，不发了就中止",
+                )
+            return self.get_order(order_id)
+
+    def finished_before(self, moment: str) -> list[Order]:
+        """Orders that were published and not touched since ``moment``, oldest first."""
+        with self._db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM orders WHERE stage = ? AND updated_at < ? ORDER BY updated_at",
+                (Stage.PUBLISHED.value, moment),
+            ).fetchall()
+        return [_row_to_order(r) for r in rows]
+
+    def pushing_in_layer(self, order: Order) -> list[Order]:
+        """Other orders of the same layer that are at their push, but not themselves waiting."""
+        layer = order.plan.get("ingest", {}).get("layer_path")
+        with self._db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM orders WHERE stage = ? AND id != ? AND checkpoint != ?",
+                (Stage.PUBLISHING.value, order.id, PUSH_QUEUED),
+            ).fetchall()
+        return [o for o in map(_row_to_order, rows) if layer and o.plan.get("ingest", {}).get("layer_path") == layer]
 
     def _clean_text(self, text: str) -> str:
         return self._redactor.redact(text, scrub_paths=True)
