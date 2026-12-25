@@ -313,11 +313,11 @@ class ManualResults:
     ) -> Order:
         template = self._template()
         if template.documents is not None:
+            sources = [p for p in template.shape.pipelines if p.kind] if template.shape else []
+            kinds, apart = {p.kind for p in sources}, frozenset(p.kind for p in sources if p.formal_apart)
             if data.get("same_build") is True:
-                plan = take_over(self._store, order, str(data.get("later_reason", "")))
+                plan = take_over(self._store, order, str(data.get("later_reason", "")), apart)
             else:
-                sources = [p for p in template.shape.pipelines if p.kind] if template.shape else []
-                kinds, apart = {p.kind for p in sources}, frozenset(p.kind for p in sources if p.formal_apart)
                 plan = summary_result(str(data.get("summary", "")), kinds)
                 formal = check_formal_name(order, str(data.get("formal_version", "")), template)
                 plan |= {"formal_version": formal, "batch_added": {}, "same_build_as": ""}
@@ -603,7 +603,7 @@ class ManualResults:
                 )
 
     def _used_archives(
-        self, order: Order, parts: list[dict[str, str]], shape: ReleaseShape
+        self, order: Order, parts: list[dict[str, Any]], shape: ReleaseShape
     ) -> list[dict[str, Any]]:
         """What this order remembers about archives whose name tells no version, with the new ones added.
 
@@ -628,6 +628,11 @@ class ManualResults:
                     if used["sha256"] != mine["sha256"]:
                         continue
                     self._refuse_used(order, other, name, used["tickets"] == mine["tickets"])
+                    if other.id == order.id or other.stage == Stage.CANCELLED:
+                        # Right when only the code changed, wrong when the SQL did: people are told.
+                        for part in parts:
+                            if part["pipeline"] == mine["pipeline"]:
+                                part["used_before"] = True
         return old + [x for x in new if x not in old]
 
     @staticmethod

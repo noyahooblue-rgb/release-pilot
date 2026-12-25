@@ -1015,6 +1015,47 @@ def locked(files: dict[str, bytes]) -> bytes:
     return bytes(data)
 
 
+def test_the_formal_version_needs_all_sql_when_an_earlier_order_is_sealed_later(on_site: OnSite) -> None:
+    release, store = on_site.release, on_site.store
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    last = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-4", files="db/b.sql"), formal_version=FORMAL)
+    on_site.seal(first)
+    release.fill(last, "BUILD", builds=on_site.builds(last, "20", {"b.sql": b"1"}))
+    on_site.package(last)
+    formal = on_site.to_build(FORMAL, same_build=True, summary="")
+    assert store.get_order(formal).plan["full_kinds"] == ["数据库"]
+    part = on_site.builds(formal, "20", {"b.sql": b"1"})
+    assert "全量包" in release.refused(formal, "BUILD", builds=part)
+
+
+def test_going_back_does_not_undo_what_was_sealed(on_site: OnSite) -> None:
+    release, store, site = on_site.release, on_site.store, on_site.site
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    on_site.seal(first)
+    assert site.opener.post(f"/api/orders/{first}/send-back", json={"step": "COLLECT_PLAN"}).status_code in (200, 202)
+    site.wait(first, "COLLECT_PLAN", "MANUAL_STEP")
+    release.fill(first, "COLLECT_PLAN", summary=form(sql="DEMO-2,DEMO-5", files="db/a.sql\ndb/c.sql"))
+    last = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-4", files="db/b.sql"), formal_version=FORMAL)
+    held = store.get_order(last).plan["held_back"]
+    # What it lists since then nobody had yet.
+    assert held["tickets"] == {"数据库": ["DEMO-2"]} and held["waiting"] == {"数据库": ["DEMO-5"]}
+    assert held["files"] == ["db/a.sql"] and held["kinds"] == ["数据库"]
+
+
+def test_the_same_database_archive_after_a_new_build_is_mentioned(on_site: OnSite) -> None:
+    release, site = on_site.release, on_site.site
+    oid = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "10", {"a.sql": b"1"}))
+    assert on_site.package(oid)[1] == []
+    assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code in (200, 202)
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    release.relay.stored = {}  # as if the administrator had removed the unsealed files
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "11", {"a.sql": b"1"}))
+    assert on_site.package(oid)[1] == ["USED_BEFORE"]
+
+
 @pytest.mark.parametrize("each", [True, False])
 def test_an_archive_from_before_the_configuration_changed_is_not_kept(on_site: OnSite, each: bool) -> None:
     release = on_site.release

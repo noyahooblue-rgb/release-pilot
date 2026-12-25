@@ -645,6 +645,9 @@ def _spread(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(archive, dest)
             known[dest] = (dest.stat().st_size, build["artifact_sha256"])
+        if build.get("used_before"):
+            text = f"“{pipeline.name}”和上一次上传的是同一个文件。这次改过它里面的内容，就请换成新出的"
+            moved.append({"code": "USED_BEFORE", "message": text})
         return moved + _compare_with_list(order, pipeline.name, pipeline.listed, inside)
     try:
         unpacked = safe_extract_zip(archive, scratch)

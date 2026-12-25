@@ -11,7 +11,7 @@ import json
 import re
 from typing import Any
 
-from pilot.core.human_steps import batch_key
+from pilot.core.human_steps import batch_key, sealed_content
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.package_release import PackageTemplate
 
@@ -54,8 +54,31 @@ def functional_order(store: OrderStore, order: Order) -> Order | None:
     )
 
 
-def take_over(store: OrderStore, order: Order, later_reason: str = "") -> dict[str, Any]:
-    """The plan of a formal order, from the functional order of the same build."""
+def _sealed(order: Order) -> tuple[set[tuple[str, str]], set[str]]:
+    content = sealed_content(order.plan)
+    return {(k, n) for k, n in content["tickets"]}, set(content["files"])
+
+
+def _kinds_apart(store: OrderStore, order: Order, other: Order, apart: frozenset[str]) -> list[str]:
+    """Kinds of which ``other`` may not have everything, because an earlier order was sealed with some.
+
+    Asked again here: such an order may have been sealed after the list of ``other`` was made.
+    """
+    kinds = set(other.plan.get("held_back", {}).get("kinds", []))
+    wanted = {str(t["number"]) for t in other.plan.get("tickets", [])}
+    batch = _batch_orders(store, order)
+    for earlier in batch[next(n for n, o in enumerate(batch) if o.id == other.id) + 1 :]:
+        kinds |= {k for k, number in _sealed(earlier)[0] if k in apart and number in wanted}
+    return sorted(kinds)
+
+
+def take_over(
+    store: OrderStore, order: Order, later_reason: str = "", apart: frozenset[str] = frozenset()
+) -> dict[str, Any]:
+    """The plan of a formal order, from the functional order of the same build.
+
+    ``apart``: as for ``with_whole_batch``.
+    """
     other = functional_order(store, order)
     if other is None:
         raise ValueError("没有找到同时出这个正式版本的功能版本单，请刷新页面")
@@ -73,7 +96,7 @@ def take_over(store: OrderStore, order: Order, later_reason: str = "") -> dict[s
         "source_orders": [],
         # The formal version has everything of the batch, also what the functional one left to earlier ones.
         "held_back": {},
-        "full_kinds": list(other.plan.get("held_back", {}).get("kinds", [])),
+        "full_kinds": _kinds_apart(store, order, other, apart),
         "formal_version": "",
         "batch_added": {},
         "same_build_as": other.version_name,
@@ -162,23 +185,22 @@ def with_whole_batch(
             f"{'、'.join(sorted(unwanted & had))} 写在这次的汇总单里，又写了不要补。确实撤掉了，请从汇总单里删掉"
         )
     seen: set[str] = set()
-    # Sealed, so people had it: what those brought is not executed again. The rest may never come.
-    released = {o.id for o in others if o.plan.get("ingest", {}).get("sealed")}
     before: set[tuple[str, str]] = set()
     waiting: set[tuple[str, str]] = set()
     files_before: set[str] = set()
     for other in others:
+        # Sealed, so people had it: that is not executed again. The rest may never come.
+        released, released_files = _sealed(other)
         for t in other.plan["tickets"]:
             seen |= {t["number"], *t["modules"]}
             if t["number"] in unwanted:
                 continue
             # The same ticket may have been about fewer modules or files this time.
             mine = tickets.setdefault(t["number"], {**t, "kinds": [], "modules": [], "files": []})
-            if other.id in released:
-                before |= {(k, t["number"]) for k in t["kinds"]}
-                files_before |= {*t["files"]} - unwanted
-            else:
-                waiting |= {(k, t["number"]) for k in t["kinds"]}
+            theirs_of_kind = {(str(k), str(t["number"])) for k in t["kinds"]}
+            before |= theirs_of_kind & released
+            waiting |= theirs_of_kind - released
+            files_before |= ({*t["files"]} & released_files) - unwanted
             for key in ("kinds", "modules", "files"):
                 mine[key] = sorted({*mine[key], *t[key]} - unwanted)
         theirs = {str(e["module"]) for e in other.plan["entries"]}
@@ -187,8 +209,7 @@ def with_whole_batch(
         tasks += [t for t in jobs if t not in tasks and t not in unwanted]
         files = {*(other.plan.get("form") or {}).get("files", [])}
         seen |= {*theirs, *jobs, *files}
-        if other.id in released:
-            files_before |= files - unwanted
+        files_before |= (files & released_files) - unwanted
     if unwanted - seen:
         raise ValueError(
             f"不要补的 {'、'.join(sorted(unwanted - seen))}，在这个批次以前的单里没有找到，请核对有没有写错"
