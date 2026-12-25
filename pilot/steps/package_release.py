@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from pilot.steps.sub_versions import (
     load_shape,
     order_versions,
     place_files,
+    wrong_archive_name,
 )
 from pilot.steps.summary_plan import DocumentRules, listed_files, load_document_rules
 
@@ -227,9 +229,15 @@ def _member_name(info: zipfile.ZipInfo) -> str:
     raise PathTraversalError(f"zip member name in an unknown encoding: {info.filename}")
 
 
+def _refuse_locked(infos: list[zipfile.ZipInfo]) -> None:
+    if any(i.flag_bits & 0x1 for i in infos):
+        raise PathTraversalError("压缩包加了密码，请换成不加密码的")
+
+
 def zip_names(zip_path: Path) -> list[str]:
     """The files of an archive under the names they get when it is unpacked."""
     with zipfile.ZipFile(zip_path) as zf:
+        _refuse_locked(zf.infolist())
         names = [_member_name(i) for i in zf.infolist() if not i.is_dir()]
     return [_member_rel(n) for n in names if not n.endswith("\\")]
 
@@ -248,6 +256,7 @@ def safe_extract_zip(
         members = [
             i for i in zf.infolist() if not (i.is_dir() or i.filename.endswith("\\"))
         ]
+        _refuse_locked(members)
         if len(members) > limits.max_entries:
             raise ZipBombError(f"archive has {len(members)} entries (limit {limits.max_entries})")
         declared_total = 0
@@ -584,6 +593,12 @@ def _spread(
         ) from None
     shape = template.shape
     pipeline = shape.pipeline(build["pipeline"])
+    if bool(build["letter"]) != pipeline.each:
+        raise _PackagingError(
+            "CONFIG_CHANGED",
+            f"回填之后配置改过，{pipeline.name}的产物现在要{'每个子版本各传一个' if pipeline.each else '只传一个'}，请退回构建重新回填",
+            {"stage": Stage.PACKAGE.value},
+        )
     regions = dict(shape.regions)
     # The configuration of a formal version lies under the functional version that was built.
     built_as = str(order.plan.get("same_build_as", "")) or order.version_name
@@ -603,9 +618,20 @@ def _spread(
     ]
     if rules[0].keep:
         rule = rules[0]
+        given = str(build.get("given_name", ""))
+        wrong = wrong_archive_name(shape, pipeline.id, build["letter"], given, mine, order.version_name, built_as)
+        if wrong:  # the name was checked when it came, but by the rules of that time
+            raise _PackagingError(
+                "CONFIG_CHANGED",
+                f"{pipeline.name}的产物{wrong if given else '是按以前的配置传的，没有核对过文件名'}。请退回构建重新回填",
+                {"stage": Stage.PACKAGE.value},
+            )
         inside = zip_names(archive)
         with zipfile.ZipFile(archive) as zf:
-            broken = zf.testzip()
+            try:
+                broken = zf.testzip()
+            except (zlib.error, EOFError, NotImplementedError) as exc:
+                raise LayoutError("压缩包读不出来，请重新下载") from exc
         if broken or not inside:
             raise LayoutError(f"压缩包{f'里的 {broken} 是坏的' if broken else '是空的'}，请重新下载")
         takers = [v for v in mine if not rule.only or v.letter in rule.only]
@@ -623,9 +649,9 @@ def _spread(
     try:
         unpacked = safe_extract_zip(archive, scratch)
         placed, left_out = place_files(sorted(unpacked), rules, order.version_name, mine, others, built_as=built_as, regions=regions)
-        wrong = [v.name for v in versions if v.letter in skipped and left_out.pop(v.name, 0)]
-        if wrong:
-            raise LayoutError(f"填写时勾了 {'、'.join(wrong)} 不涉及，压缩包里却有它的文件")
+        unasked = [v.name for v in versions if v.letter in skipped and left_out.pop(v.name, 0)]
+        if unasked:
+            raise LayoutError(f"填写时勾了 {'、'.join(unasked)} 不涉及，压缩包里却有它的文件")
         if build["letter"]:
             foreign = sorted(name for name, n in left_out.items() if n)
             if foreign:
@@ -653,7 +679,8 @@ def _spread(
         for ending in pipeline.expect
         if not any(t.endswith(ending.lower()) for t in targets)
     ]
-    return moved + lacking + _compare_with_list(order, pipeline.name, pipeline.listed, list(placed)) + [
+    twins = _same_for_all(pipeline.name, mine, placed, unpacked) if pipeline.kind and rules[0].own else []
+    return moved + lacking + twins + _compare_with_list(order, pipeline.name, pipeline.listed, list(placed)) + [
         {
             "code": "NOT_SELECTED",
             "message": f"这张单没有勾选 {name}，产物里它的 {n} 个文件没有带上"
@@ -662,6 +689,23 @@ def _spread(
         }
         for name, n in sorted(left_out.items())
     ]
+
+
+def _same_for_all(
+    name: str,
+    versions: list[SubVersion],
+    placed: dict[str, list[tuple[SubVersion, str]]],
+    unpacked: dict[str, tuple[int, str]],
+) -> list[dict[str, Any]]:
+    """Every version got the very same files, although each has a directory of its own."""
+    got = [
+        sorted((target, unpacked[rel][1]) for rel, homes in placed.items() for w, target in homes if w == v)
+        for v in versions
+    ]
+    if len(got) < 2 or any(x != got[0] for x in got):
+        return []
+    text = f"几个子版本的“{name}”完全一样，请核对导出的文件有没有放错实例"
+    return [{"code": "SAME_CONTENT", "message": text}]
 
 
 def _compare_with_list(
@@ -676,9 +720,12 @@ def _compare_with_list(
     def bare(paths: list[str]) -> set[str]:
         return {p.rsplit("/", 1)[-1] for p in paths if p.lower().endswith(tuple(e.lower() for e in endings))}
 
-    listed = bare(listed_files(order.plan)) if endings else set()
-    if not listed:
+    if not endings:
         return []
+    listed = bare(listed_files(order.plan))
+    if not listed:
+        text = f"程序清单里没有 {'、'.join(endings)} 文件，没法核对“{name}”，请打开看一下是不是这次的"
+        return [{"code": "NOT_COMPARED", "message": text}]
     there = bare(inside)
     found = []
     for code, some, text in (

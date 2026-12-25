@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -62,7 +63,8 @@ def precheck_command(argv: list[str] | None = None) -> int:
             branch=args.branch or _ask("这次出包用的分支"),
             answers=answers,
         )
-        points = args.out / POINTS / f"{datetime.now():%Y%m%d-%H%M%S}.csv" if several else None
+        branch_name = re.sub(r"[^\w.-]+", "_", result.tip)
+        points = args.out / POINTS / f"{branch_name}-{datetime.now():%Y%m%d-%H%M%S}.csv" if several else None
         page = html_report(result, ANSWERS, points.name if points else "")
         # Reasons for questions that are not asked now stay in the file: they may come back.
         rows = {(q.module, q.commit, q.deployed): q.reason for q in result.questions}

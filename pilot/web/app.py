@@ -145,7 +145,7 @@ JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 STEP_RESULT_KEYS = frozenset(
     {"sub_versions", "approval", "tasks", "files", "tickets", "release_tasks", "material_check", "build", "package"}
     | {"ingest", "publish", "form", "summary_input", "formal", "formal_version", "batch_added"}
-    | {"same_build_as", "taken_list", "later_ignored", "held_back", "full_kinds"}
+    | {"same_build_as", "taken_list", "later_ignored", "held_back", "full_kinds", "used_archives"}
 )
 
 

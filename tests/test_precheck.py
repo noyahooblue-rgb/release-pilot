@@ -24,7 +24,7 @@ from pilot.precheck.inputs import (
     read_summary,
     read_text,
 )
-from pilot.precheck.repo import Clone, open_code
+from pilot.precheck.repo import Clone, Clones, open_code
 from pilot.precheck.report import html_report, summary_lines, verdict
 
 LAYOUT = Layout(deployed=("demo-gate", "demo-pay"), config=("conf/*",), ignore=("*.md",))
@@ -277,6 +277,8 @@ def test_the_form_is_compared_with_the_commits(repo: Repo) -> None:
     repo.commit("DEMO-13 加配置", {"conf/a.properties": "1"})
     repo.commit("DEMO-20 改支付", {"demo-pay/A.java": "1"})
     form = FORM.replace(", DEMO-14", "")
+    assert whats(repo.check(form).unknown) == ["登记的模块没有改动"]  # demo-gate
+    repo.commit("DEMO-20 改入口", {"demo-gate/A.java": "1"})
     clear = repo.check(form)
     assert clear.clear, clear
     # The form does not list tickets that are only about code: a person has to look at those.
@@ -287,7 +289,7 @@ def test_the_form_is_compared_with_the_commits(repo: Repo) -> None:
     repo.commit("DEMO-20 加表", {"sql/b.sql": "1"})
     repo.commit("DEMO-12 加表", {"sql/c.sql": "1"})
     found = repo.check(form.replace("sql\\中文", "sql/none.sql\nsql\\中文").replace("demo-gate,", ""))
-    assert whats(found.missing) == ["程序清单里的文件没有找到改动", "SQL 不会进包"]
+    assert whats(found.missing) == ["程序清单里的文件没有找到改动", "SQL 不会进包", "demo-gate 的改动不会进包"]
     assert whats(found.extra) == ["demo-pay 会带上没登记的改动"]
     assert whats(found.unknown) == ["备单 DEMO-12 提交了没有登记的文件"]
     left = repo.check(form_of(sql="DEMO-12", modules="demo-gate"))
@@ -457,10 +459,57 @@ def test_a_repository_without_a_start_or_not_updated_is_not_passed_over(repos: R
     config = repos.path / "demo-core" / ".git" / "config"
     os.utime(config, (0, 0))
     result = repos.check("DEMO-11\t普通\tdemo-gate\t")
-    assert whats(result.unknown) == ["有仓库没有查", "有仓库超过一天没有更新"] and not result.clear
-    assert whats(repos.check("DEMO-11\t普通\tdemo-gate\t", base="old,main").unknown) == ["有仓库超过一天没有更新"]
+    assert whats(result.unknown) == ["有仓库没有查", "有仓库不是最新的"] and not result.clear
+    assert whats(repos.check("DEMO-11\t普通\tdemo-gate\t", base="old,main").unknown) == ["有仓库不是最新的"]
     with pytest.raises(PrecheckError, match="没有一个仓库"):
         repos.check("DEMO-11\t普通\tdemo-gate\t", base="nowhere")
+
+
+def test_an_update_that_failed_is_not_an_update(repos: Repos) -> None:
+    repos.branch("demo-gate")
+    gate = repos.each["demo-gate"]
+    gate.commit("DEMO-11 改", {"src/A.java": "1"})
+    assert repos.check("DEMO-11\t普通\tdemo-gate\t").clear
+    gate.git("remote", "add", "origin", str(repos.path / "nowhere"))
+    subprocess.run(["git", "-C", str(gate.path), "fetch"], capture_output=True, check=False)
+    assert whats(repos.check("DEMO-11\t普通\tdemo-gate\t").unknown) == ["有仓库不是最新的"]
+
+
+def test_no_new_commit_at_all_is_not_a_good_result(repos: Repos) -> None:
+    repos.branch("demo-gate")
+    result = run_check(open_code(repos.path), LAYOUT, read_summary(form_of(modules="demo-gate")), base="old", branch="dev")
+    assert whats(result.unknown) == ["没有新的提交"] and not result.clear and result.repo_count == 3
+
+
+def test_repositories_that_nobody_looked_at_are_named(repos: Repos, tmp_path: Path) -> None:
+    repos.branch("demo-gate")
+    repos.each["demo-gate"].commit("DEMO-11 改", {"src/A.java": "1"})
+    repos.each["demo-core"].git("branch", "-m", "old", "work")
+    clones = Clones(repos.path)
+    clones.start("old")
+    clones.finish("dev")
+    points = tmp_path / "p.csv"
+    points.write_bytes(clones.points_csv())
+    # demo-core had neither branch, so where it stands is no start for the next time.
+    assert "demo-core" not in points.read_text(encoding="utf-8-sig")
+
+    with points.open("a", encoding="utf-8") as out:
+        out.write("demo-util,g1234567\n")
+    (repos.path / "group").mkdir()
+    repos.each["demo-core"].path.rename(repos.path / "group" / "demo-core")
+    result = repos.check("DEMO-11\t普通\tdemo-gate\t", base=str(points))
+    found = {f.detail.split("：")[0] for f in result.unknown if f.what == "有仓库没有查"}
+    assert found == {"demo-util", "group"}
+
+
+def test_a_listed_file_that_two_repositories_have(repos: Repos) -> None:
+    for name in ("demo-gate", "demo-pay"):
+        repos.each[name].commit("DEMO-1 开始", {"conf/a.yml": "0"})
+    repos.branch("demo-gate", "demo-pay")
+    repos.each["demo-gate"].commit("DEMO-13 配置", {"conf/a.yml": "1"})
+    text = form_of(config="DEMO-13", modules="demo-gate", files="conf/a.yml")
+    result = run_check(open_code(repos.path), LAYOUT, read_summary(text), base="old", branch="dev")
+    assert whats(result.unknown) == ["程序清单里的文件不止一个仓库有"]
 
 
 def test_the_branch_of_the_server_counts(repos: Repos, tmp_path: Path) -> None:

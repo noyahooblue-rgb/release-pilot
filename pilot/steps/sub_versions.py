@@ -275,6 +275,30 @@ def kept_name(rule: ContentRule, v: SubVersion, base: str, built_as: str, region
     return f"{target}/{name}" if target else name
 
 
+def wrong_archive_name(
+    shape: ReleaseShape,
+    pipeline: str,
+    letter: str,
+    name: str,
+    versions: list[SubVersion],
+    base: str,
+    built_as: str,
+) -> str:
+    """An archive that stays packed tells by its name which version it is; "" when it is the right one."""
+    rule = shape.rules(pipeline)[0]
+    if not rule.keep:
+        return ""
+    wanted = {
+        _fill(rule.keep, v, base, built_as, dict(shape.regions)) for v in versions if letter in ("", v.letter)
+    }
+    # A browser adds "(1)" to a second download, and the page puts the pipeline and the letter in front.
+    plain = re.sub(r"\s*\(\d+\)(?=\.zip$)", "", name, flags=re.IGNORECASE)
+    shown = plain.removeprefix("_".join(filter(None, (pipeline, letter))) + "_")
+    if plain in wanted or shown in wanted:
+        return ""
+    return f"应该是 {'、'.join(sorted(wanted))}，现在是 {shown}，请核对有没有选错"
+
+
 def place_files(
     rels: list[str],
     rules: list[ContentRule],

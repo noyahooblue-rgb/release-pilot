@@ -36,15 +36,16 @@ from pilot.steps.package_release import (
 from pilot.steps.sub_versions import (
     ReleaseShape,
     SubVersion,
-    kept_name,
     order_versions,
     package_parts,
+    wrong_archive_name,
 )
 from pilot.steps.summary_plan import (
     missing_documents,
     refuse_other_folders,
     refuse_wrong_sources,
     summary_result,
+    tickets_of_kind,
 )
 
 COLUMNS = ("模块", "仓库", "分支", "提交号", "手册路径", "含 SQL")
@@ -253,25 +254,6 @@ def _tells_folders(relay: RelayFactory) -> bool:
         return False
 
 
-def _refuse_other_name(
-    order: Order, shape: ReleaseShape, pipeline: str, letter: str, name: str, label: str
-) -> None:
-    """An archive that stays packed tells by its name which version it is."""
-    rule = shape.rules(pipeline)[0]
-    if not rule.keep:
-        return
-    versions = [v for v in order_versions(order.plan) if letter in ("", v.letter)]
-    built_as = str(order.plan.get("same_build_as", ""))
-    wanted = {
-        kept_name(rule, v, order.version_name, built_as, dict(shape.regions)).rsplit("/", 1)[-1] for v in versions
-    }
-    # A browser adds "(1)" to a second download, and the page puts the pipeline and the letter in front.
-    plain = re.sub(r"\s*\(\d+\)(?=\.zip$)", "", name, flags=re.IGNORECASE)
-    shown = plain.removeprefix("_".join(filter(None, (pipeline, letter))) + "_")
-    if plain not in wanted and shown not in wanted:
-        raise ValueError(f"{label}的产物应该是 {'、'.join(sorted(wanted))}，现在是 {shown}，请核对有没有选错")
-
-
 class ManualResults:
     """Takes the result of one step from a person and moves the order on."""
 
@@ -382,7 +364,7 @@ class ManualResults:
                 tasks,
                 template.documents,
                 formal=template.is_formal(order.version_name),
-                kinds=[k for t in order.plan.get("tickets", []) for k in t["kinds"]],
+                kinds=[k for k, _ in template.documents.manuals_when if tickets_of_kind(order.plan, k)],
             )
             reason = str(data.get("reason", "")).strip()[:500]
             if lacking and not reason:
@@ -546,7 +528,10 @@ class ManualResults:
                 source, uploader = inbox.existing(files[letter], order.plan)
                 if not zipfile.is_zipfile(source):
                     raise ValueError(f"{label}的产物必须是完整的 zip 文件")
-                _refuse_other_name(order, shape, p.id, letter, files[letter], label)
+                built_as = str(order.plan.get("same_build_as", ""))
+                wrong = wrong_archive_name(shape, p.id, letter, files[letter], versions, order.version_name, built_as)
+                if wrong:
+                    raise ValueError(f"{label}的产物{wrong}")
                 wanted.append((p.id, letter, source, files[letter], uploader))
             if unconcerned >= {v.letter for v in versions}:
                 raise ValueError(f"{p.name}不能每个子版本都勾“不涉及”，请核对汇总单")
@@ -559,7 +544,7 @@ class ManualResults:
         copies: list[Path] = []
         parts: list[dict[str, str]] = []
         try:
-            for pipeline, letter, source, _, uploader in wanted:
+            for pipeline, letter, source, given_name, uploader in wanted:
                 # Hash the platform's own copy: the file in the inbox can still be changed by others.
                 copies.append(self._artifacts / f"{order.id}_manual_{uuid.uuid4().hex[:8]}.zip")
                 shutil.copyfile(source, copies[-1])
@@ -572,10 +557,11 @@ class ManualResults:
                         "artifact_file": copies[-1].name,
                         "artifact_sha256": sha256_stream(copies[-1])[1],
                         "artifact_by": uploader,
+                        "given_name": given_name,
                     }
                 )
             self._refuse_old_artifact(order, parts, {p.id for p in shape.pipelines if p.required})
-            self._refuse_leftover(order, parts, shape)
+            used_archives = self._used_archives(order, parts, shape)
             used = {name for *_, name, _ in wanted}
             done = self._store.complete_by_hand(
                 order,
@@ -589,6 +575,7 @@ class ManualResults:
                         "parts": parts,
                         "without": without,
                     },
+                    "used_archives": used_archives,
                     "files": {k: v for k, v in order.plan["files"].items() if k not in used},
                 },
                 evidence={"builds": ids, "artifacts": [p["artifact_sha256"] for p in parts]},
@@ -615,28 +602,53 @@ class ManualResults:
                     f"{part['name']}的产物和构建 {last['build_id']} 的一模一样，请上传构建 {part['build_id']} 的产物"
                 )
 
-    def _refuse_leftover(self, order: Order, parts: list[dict[str, str]], shape: ReleaseShape) -> None:
-        """An archive whose name tells no version stays in its directory until the next build replaces it."""
+    def _used_archives(
+        self, order: Order, parts: list[dict[str, str]], shape: ReleaseShape
+    ) -> list[dict[str, Any]]:
+        """What this order remembers about archives whose name tells no version, with the new ones added.
+
+        Such an archive stays in its directory until the next build replaces it, so an old one is easily
+        taken again. The record outlives going back; ``plan["build"]`` does not.
+        """
         fixed = {r.pipeline for r in shape.contents if r.keep and "{" not in r.keep}
-        mine = {p["artifact_sha256"]: p["name"] for p in parts if p["pipeline"] in fixed}
-        for other in self._store.list_orders(limit=500) if mine else []:
-            same_build = order.version_name == other.plan.get("formal_version") or (
-                other.version_name == order.plan.get("formal_version")
+        new: list[dict[str, Any]] = [
+            {
+                "pipeline": p["pipeline"],
+                "sha256": p["artifact_sha256"],
+                "tickets": sorted(tickets_of_kind(order.plan, shape.pipeline(p["pipeline"]).kind)),
+            }
+            for p in parts
+            if p["pipeline"] in fixed
+        ]
+        old = list(order.plan.get("used_archives", []))
+        for mine in new:
+            name = shape.pipeline(mine["pipeline"]).name
+            for other in [order, *(o for o in self._store.list_orders(limit=500) if o.id != order.id)]:
+                for used in other.plan.get("used_archives", []):
+                    if used["sha256"] != mine["sha256"]:
+                        continue
+                    self._refuse_used(order, other, name, used["tickets"] == mine["tickets"])
+        return old + [x for x in new if x not in old]
+
+    @staticmethod
+    def _refuse_used(order: Order, other: Order, name: str, same_tickets: bool) -> None:
+        """``other`` had this very archive. Only the same tickets of the same release may have it again."""
+        if other.id == order.id:
+            if not same_tickets:
+                raise ValueError(f"{name}还是备单号改动之前的那个文件，请重跑流水线，上传新出的")
+            return
+        shared = order.version_name == other.plan.get("formal_version") or (
+            other.version_name == order.plan.get("formal_version")
+        )
+        if order.plan.get("full_kinds") or (shared and other.plan.get("full_kinds")):
+            raise ValueError(
+                f"{name}和 {other.version_name} 用的是同一个文件。正式版本要整个批次的全量包，请单独组一个"
             )
-            if other.id == order.id or other.version_name == order.version_name:
-                continue
-            if same_build and not order.plan.get("full_kinds") and not order.plan.get("held_back"):
-                continue  # one build made both, and there was nothing before it
-            for part in other.plan.get("build", {}).get("parts", []):
-                if part["artifact_sha256"] in mine:
-                    raise ValueError(
-                        f"{mine[part['artifact_sha256']]}和 {other.version_name} 用的是同一个文件。"
-                        + (
-                            "正式版本要整个批次的全量包，请单独组一个"
-                            if order.plan.get("full_kinds")
-                            else "很可能是上一次留在目录里的，请核对这次有没有出新的"
-                        )
-                    )
+        again = other.stage == Stage.CANCELLED or other.version_name == order.version_name
+        if not (same_tickets and (shared or again)):
+            raise ValueError(
+                f"{name}和 {other.version_name} 用的是同一个文件。很可能是上一次留在目录里的，请核对这次有没有出新的"
+            )
 
     def _checked_in_relay(
         self, order: Order, data: dict[str, Any], *, pushed: bool = False

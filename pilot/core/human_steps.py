@@ -27,13 +27,14 @@ HUMAN_TASK = "HUMAN_TASK"
 SENT_BACK = "SENT_BACK"
 
 #: What an order remembers about having been sent back; collecting the list again must not lose it.
-SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds", "relay_leftover")
+SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds", "relay_leftover", "used_archives")
 
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
 _RESULTS = {
     "COLLECT_PLAN": (
         *("entries", "tickets", "release_tasks", "form", "summary_input"),
         *("formal", "formal_version", "batch_added", "same_build_as", "taken_list", "later_ignored"),
+        *("held_back", "full_kinds"),
     ),
     "CHECK_MATERIALS": ("material_check",),
     "BUILD": ("build",),

@@ -36,6 +36,11 @@ class Clone:
     absent: tuple[str, ...] = ()
     unstarted: tuple[str, ...] = ()
     stale: tuple[str, ...] = ()
+    #: ... those in the record of the last time but not here, and directories with repositories one level down.
+    gone: tuple[str, ...] = ()
+    deeper: tuple[str, ...] = ()
+    #: How many there are; 0: this is one repository.
+    count: int = 0
 
     @staticmethod
     def inner(path: str) -> str:
@@ -169,6 +174,12 @@ class Clones(Clone):
         self._each = {
             p.name: Clone(p) for p in sorted(path.iterdir()) if p.is_dir() and (p / ".git").exists()
         }
+        self.count = len(self._each)
+        self.deeper = tuple(
+            p.name
+            for p in sorted(path.iterdir())
+            if p.is_dir() and p.name not in self._each and any((q / ".git").exists() for q in p.iterdir())
+        )
         self._base: dict[str, str] = {}
         self._tip: dict[str, str] = {}
         old = time.time() - _DAY
@@ -209,8 +220,9 @@ class Clones(Clone):
             raise PrecheckError(f"打不开提交号记录 {path}") from exc
         if not rows or tuple(rows[0][:2]) != POINT_COLUMNS:
             raise PrecheckError(f"{path.name} 不是检查时生成的提交号记录")
-        points = {r[0]: r[1].removeprefix("g") for r in rows[1:] if len(r) >= 2 and r[0] in self._each}
-        return {name: self._each[name].resolve(sha) for name, sha in points.items()}
+        points = {r[0]: r[1].removeprefix("g") for r in rows[1:] if len(r) >= 2}
+        self.gone = tuple(sorted(points.keys() - self._each.keys()))
+        return {name: c.resolve(points[name]) for name, c in self._each.items() if name in points}
 
     def finish(self, branch: str) -> None:
         self._tip = self._find(branch)
@@ -220,9 +232,13 @@ class Clones(Clone):
         self.unstarted = tuple(n for n in self._tip if n not in self._base)
 
     def points_csv(self) -> bytes:
-        """Where every repository stands now. The "g" keeps Excel from reading a commit as a number."""
+        """Where every repository stands now. The "g" keeps Excel from reading a commit as a number.
+
+        One without the branch and without a start is left out: nobody has looked at its commits yet.
+        """
         out = io.StringIO()
-        csv.writer(out).writerows([POINT_COLUMNS, *((n, "g" + self._now(n)) for n in self._each)])
+        known = self._base | self._tip
+        csv.writer(out).writerows([POINT_COLUMNS, *((n, "g" + known[n]) for n in self._each if n in known)])
         return out.getvalue().encode("utf-8-sig")
 
     def _now(self, name: str) -> str:
@@ -262,7 +278,9 @@ def _last_update(path: Path) -> float:
     git = path / ".git"
     for name in ("FETCH_HEAD", "config"):
         if (git / name).is_file():
-            return (git / name).stat().st_mtime
+            found = (git / name).stat()
+            # git empties FETCH_HEAD before it calls the server, so after a failure nothing is in it.
+            return found.st_mtime if found.st_size else 0.0
     return time.time()
 
 

@@ -55,6 +55,8 @@ class Result:
     unconfirmed: list[Finding] = field(default_factory=list)
     #: Several repositories: those that have no such branch, so nothing of them was compared.
     repos_absent: list[str] = field(default_factory=list)
+    #: 0: the code is one repository.
+    repo_count: int = 0
 
     @property
     def open_questions(self) -> list[Question]:
@@ -173,12 +175,22 @@ def run_check(
     building = {d for d in layout.deployed if d in registered}
     result = Result(base, branch, tip, clone.date(tip), len(commits), len(tickets), sorted(building))
 
-    result.repos_absent = list(clone.absent)
+    result.repos_absent, result.repo_count = list(clone.absent), clone.count
     if clone.unstarted:
         what = f"{'、'.join(clone.unstarted)}：这些仓库有这次的分支，但没有 {base}，不知道从哪里开始比"
         result.unknown.append(Finding("有仓库没有查", what))
     if clone.stale:
-        result.unknown.append(Finding("有仓库超过一天没有更新", f"{'、'.join(clone.stale)}：请先更新代码再查一次"))
+        what = f"{'、'.join(clone.stale)}：超过一天没有更新，或者上一次更新失败了，请更新代码再查一次"
+        result.unknown.append(Finding("有仓库不是最新的", what))
+    if clone.gone:
+        what = f"{'、'.join(clone.gone)}：提交号记录里有，代码目录里却没有"
+        result.unknown.append(Finding("有仓库没有查", what))
+    if clone.deeper:
+        what = f"{'、'.join(clone.deeper)}：里面还有仓库。请把所有仓库直接放在代码目录下面，不要多一层文件夹"
+        result.unknown.append(Finding("有仓库没有查", what))
+    if not commits:
+        what = f"{branch} 和 {base} 相比一个提交都没有，请核对是不是选错了比较的起点"
+        result.unknown.append(Finding("没有新的提交", what))
     lost = sorted(m for m in registered if modules.repo_of(m) in clone.absent)
     if lost:
         what = f"{'、'.join(lost)} 填在备单里，但它的仓库没有 {branch} 这个分支"
@@ -299,6 +311,12 @@ def run_check(
                 )
     if not summary.by_ticket:
         touched = {f for c in commits for f in c.files}
+        for path in sorted(summary.files) if clone.count else []:
+            homes = {f.split("/", 1)[0] for f in files if _same_file(f, path)}
+            still = homes - {f.split("/", 1)[0] for f in touched if _same_file(f, path)}
+            if still and still != homes:
+                what = f"{path}：{'、'.join(sorted(homes - still))} 里改了，{'、'.join(sorted(still))} 里也有这个文件但没有改动"
+                result.unknown.append(Finding("程序清单里的文件不止一个仓库有", what))
         for path in sorted(summary.files):
             if not any(_same_file(f, path) for f in touched):
                 result.missing.append(
@@ -325,6 +343,13 @@ def run_check(
         result.missing.append(
             Finding(f"{module} 的改动不会进包", f"备单里没有人填 {needed}", lines(found))
         )
+
+    # Of any kind, SQL too. In a table the tickets themselves are looked up, which says more.
+    active = {d for c in commits for f in c.files for d in modules.carriers.get(modules.of(f), ())}
+    idle = sorted(building - active - {*lost})
+    if idle and commits and not summary.by_ticket:
+        what = f"{'、'.join(idle)}：它和它用到的公共模块都没有新提交。请核对是不是还没有合并，或者起点选错了"
+        result.unknown.append(Finding("登记的模块没有改动", what))
 
     known = answers or {}
     for module, found in sorted(changed.items()):
