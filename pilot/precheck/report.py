@@ -50,7 +50,9 @@ def _section(title: str, findings: list[Finding], empty: str) -> str:
     )
 
 
-def html_report(result: Result, answers_name: str) -> str:
+def html_report(result: Result, answers_name: str, points_name: str = "") -> str:
+    """``points_name``: the file with the commit of every repository, when there are several."""
+    base = result.base.strip('"').replace("\\", "/").rsplit("/", 1)[-1] if result.base.lower().endswith(".csv") else result.base
     questions = "".join(
         f"<tr><td><strong>{escape(q.module)}</strong></td><td>{escape(q.deployed)}</td><td>{escape(q.commit)}</td>"
         f"<td>{escape(q.reason) or '还没有答复'}</td></tr>"
@@ -68,9 +70,12 @@ def html_report(result: Result, answers_name: str) -> str:
     )
     tone = "alert-ok" if result.clear and not result.unconfirmed else "alert-warn"
     facts = (
-        f"分支 {result.tip}（查到提交 {result.tip_sha}，{result.tip_date}，下次出问题单版本时拿它做比较起点），和 {result.base} 相比多了 "
+        f"分支 {result.tip}（{f'最后一个提交在 {result.tip_date}，各仓库的提交号记在 {points_name}' if points_name else f'查到提交 {result.tip_sha}，{result.tip_date}'}"
+        f"，下次出问题单版本时拿它做比较起点），和 {base} 相比多了 "
         f"{result.commit_count} 个提交；汇总单 {result.ticket_count} 张备单；"
-        f"会构建 {'、'.join(result.building) or '（备单里没有部署模块）'}"
+        + (f"查了 {result.repo_count} 个仓库；" if result.repo_count else "")
+        + f"会构建 {'、'.join(result.building) or '（备单里没有部署模块）'}"
+        + (f"；没有这个分支、所以没有比较的仓库：{'、'.join(result.repos_absent)}" if result.repos_absent else "")
     )
     return (
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>出包前检查</title>'

@@ -17,6 +17,9 @@ from pilot.steps.sub_versions import TOKEN_RE, ReleaseShape
 CODE_KIND = "普通"
 
 
+_FOLDER_RE = re.compile(r"[^/\\:*?\"<>|]+")
+
+
 @dataclass(frozen=True)
 class DocumentRules:
     """Words that must appear in the path of a document. ``formal`` ones only count for formal versions."""
@@ -24,20 +27,43 @@ class DocumentRules:
     manuals: tuple[str, ...] = ()
     task: tuple[str, ...] = ()
     task_formal: tuple[str, ...] = ()
+    #: Kind of ticket -> manuals that a release with such a ticket needs besides.
+    manuals_when: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: Directories of the archive for the manuals and for the documents of the tasks; "": anywhere.
+    manuals_dir: str = ""
+    task_dir: str = ""
 
 
 def load_document_rules(raw: Any) -> DocumentRules | None:
     """``documents`` of the packaging template; without it a release is a list of modules, as before."""
     if raw is None:
         return None
-    if not isinstance(raw, dict) or set(raw) - {"manuals", "task", "task_formal"}:
-        raise ValueError("documents 里只能写 manuals、task、task_formal")
-    words = {}
-    for key, value in raw.items():
+    if not isinstance(raw, dict) or set(raw) - {"folders", "manuals", "manuals_when", "task", "task_formal"}:
+        raise ValueError("documents 里只能写 folders、manuals、manuals_when、task、task_formal")
+
+    def words(value: Any, key: str) -> tuple[str, ...]:
         if not isinstance(value or [], list) or not all(isinstance(x, str) and x.strip() for x in value or []):
             raise ValueError(f"documents.{key} 要写成列表")
-        words[key] = tuple(x.strip() for x in value or [])
-    return DocumentRules(**words)
+        return tuple(x.strip() for x in value or [])
+
+    more, folders = raw.get("manuals_when") or {}, raw.get("folders") or {}
+    if not isinstance(more, dict):
+        raise ValueError("documents.manuals_when 要写成“备单类型: 列表”")
+    if folders and (
+        not isinstance(folders, dict)
+        or set(folders) != {"manuals", "task"}
+        or not all(isinstance(x, str) and _FOLDER_RE.fullmatch(x) for x in folders.values())
+        or folders["manuals"] == folders["task"]
+    ):
+        raise ValueError("documents.folders 要写 manuals 和 task 两个目录名，不能一样")
+    return DocumentRules(
+        manuals=words(raw.get("manuals"), "manuals"),
+        task=words(raw.get("task"), "task"),
+        task_formal=words(raw.get("task_formal"), "task_formal"),
+        manuals_when=tuple((str(k), words(v, f"manuals_when.{k}")) for k, v in more.items()),
+        manuals_dir=folders.get("manuals", ""),
+        task_dir=folders.get("task", ""),
+    )
 
 
 def summary_result(text: str, kinds: set[str]) -> dict[str, Any]:
@@ -90,7 +116,26 @@ def _tickets(plan: dict[str, Any]) -> list[Ticket]:
 
 
 def tickets_of_kind(plan: dict[str, Any], kind: str) -> list[str]:
-    return [t.number for t in _tickets(plan) if kind in t.kinds]
+    """Those of this order: what an earlier version of the batch already brought is not built again."""
+    earlier = plan.get("held_back", {}).get("tickets", {}).get(kind, [])
+    return [t.number for t in _tickets(plan) if kind in t.kinds and t.number not in earlier]
+
+
+def listed_files(plan: dict[str, Any]) -> list[str]:
+    """The files that the summary names for this order, without those of earlier versions."""
+    files = [*(plan.get("form") or {}).get("files", []), *(f for t in _tickets(plan) for f in t.files)]
+    earlier = plan.get("held_back", {}).get("files", [])
+    return sorted({*files} - {*earlier})
+
+
+def full_parameters(plan: dict[str, Any], shape: ReleaseShape | None) -> list[tuple[str, list[tuple[str, str]]]]:
+    """For a formal version from the build of a functional one: what still has to be built by itself."""
+    kinds = plan.get("full_kinds", [])
+    apart = [p for p in shape.pipelines if p.formal_apart and p.kind in kinds] if shape is not None else []
+    return [
+        (f"{p.name}，单独组一个整个批次的全量包", [(f"全部{p.kind}备单号", "\n".join(tickets_of_kind(plan, p.kind)))])
+        for p in apart
+    ]
 
 
 def build_parameters(
@@ -104,11 +149,12 @@ def build_parameters(
     tickets = _tickets(plan)
     if not tickets and not plan.get("form"):
         return []
-    modules = ",".join(str(e["module"]) for e in plan.get("entries", []))
+    # The build pages take one value in each line.
+    modules = "\n".join(str(e["module"]) for e in plan.get("entries", []))
     pipelines = [p for p in shape.pipelines if p.parameters] if shape is not None else []
     if not pipelines or shape is None:
         kinds = list(dict.fromkeys(k for t in tickets for k in sorted(t.kinds)))
-        numbers = [(f"{kind}备单号", ",".join(tickets_of_kind(plan, kind))) for kind in kinds]
+        numbers = [(f"{kind}备单号", "\n".join(tickets_of_kind(plan, kind))) for kind in kinds]
         return [("流水线参数", [("涉及模块", modules), *numbers])]
 
     letters = [str(v["letter"]) for v in plan.get("sub_versions", [])]
@@ -130,7 +176,7 @@ def build_parameters(
         for word in TOKEN_RE.findall(text):
             what, _, kind = word.partition(":")
             if kind:
-                numbers = ",".join(tickets_of_kind(plan, kind))
+                numbers = "\n".join(tickets_of_kind(plan, kind))
                 found[word] = numbers if what == "tickets" else "true" if numbers else "false"
             else:
                 found[word] = words.get(word, "")
@@ -140,23 +186,64 @@ def build_parameters(
     return [(p.name, [(name, value(text)) for name, text in p.parameters]) for p in pipelines]
 
 
-def missing_documents(names: list[str], tasks: list[str], rules: DocumentRules, *, formal: bool) -> list[str]:
-    """What the documents lack, in words. A task is known by its first word, normally its number."""
+def _named(word: str, name: str) -> bool:
+    """``word`` is in the path; "A 不含 B" is for a name that another document has as its beginning."""
+    wanted, _, unwanted = word.translate(_BRACKETS).partition(" 不含 ")
+    plain = name.translate(_BRACKETS)
+    return wanted.strip() in plain and not (unwanted.strip() and unwanted.strip() in plain)
+
+
+_BRACKETS = str.maketrans("（）", "()")
+
+
+def refuse_other_folders(names: list[str], rules: DocumentRules) -> None:
+    """The directories of the archive become directories of the version, so nothing else may be in it."""
+    folders = [f for f in (rules.task_dir, rules.manuals_dir) if f]
+    strange = sorted(n for n in names if folders and n.split("/", 1)[0] not in folders)
+    if strange:
+        raise ValueError(
+            f"zip 打开后第一层只能有 {'、'.join(folders)} 这两个文件夹，名字的大小写也要一样。"
+            f"现在有 {len(strange)} 个文件不在里面，例如 {strange[0]}"
+        )
+
+
+def missing_documents(
+    names: list[str],
+    tasks: list[str],
+    rules: DocumentRules,
+    *,
+    formal: bool,
+    kinds: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    """What the documents lack, in words. A task is known by its first word, normally its number.
+
+    ``kinds``: those of the tickets of this release.
+    """
     # DEMO-T10 is not DEMO-T1.
     keys = {task.split()[0]: None for task in tasks}
+    inputs = [n for n in names if not rules.task_dir or n.startswith(f"{rules.task_dir}/")]
     of_task = {
-        key: [n for n in names if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", n)]
+        key: [n for n in inputs if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", n)]
         for key in keys
     }
     # The notes of a task about its installation are not the manual of the release.
-    general = [n for n in names if not any(n in mine for mine in of_task.values())]
-    lacking = [word for word in rules.manuals if not any(word in n for n in general)]
+    taken = {n for mine in of_task.values() for n in mine}
+    general = [n for n in names if n not in taken]
+    shared: list[str] = []
+    if rules.task_dir:
+        general = [n for n in names if n.startswith(f"{rules.manuals_dir}/")]
+        # Documents without the number of a task: of the only task, or perhaps of every one.
+        shared = [n for n in inputs if n not in taken]
+        if len(of_task) == 1:
+            of_task = {key: inputs for key in of_task}
+    manuals = rules.manuals + tuple(w for kind, words in rules.manuals_when if kind in kinds for w in words)
+    lacking = [word for word in manuals if not any(_named(word, n) for n in general)]
     for key, mine in of_task.items():
         if not mine:
             lacking.append(f"{key} 的任务文档")
             continue
         wanted = rules.task + (rules.task_formal if formal else ())
-        lacking += [f"{key} 的{word}" for word in wanted if not any(word in n for n in mine)]
+        lacking += [f"{key} 的{word}" for word in wanted if not any(_named(word, n) for n in mine + shared)]
     return lacking
 
 

@@ -59,7 +59,7 @@ from pilot.steps.formal_version import functional_order, later_versions, refuse_
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
 from pilot.steps.manual_results import COLUMNS, entries_text, version_digest
 from pilot.steps.sub_versions import ReleaseShape, order_versions, package_parts
-from pilot.steps.summary_plan import EMPTY_FORM, build_parameters
+from pilot.steps.summary_plan import EMPTY_FORM, build_parameters, full_parameters
 from pilot.web.helper_routes import AGENT_PREFIX, helper_router
 
 #: One handed-over file; the packaging step has its own limits for what a zip may expand to.
@@ -145,7 +145,7 @@ JUDGE_REASON_FALLBACK = "模型这次没有给出可用的答案，请选择。"
 STEP_RESULT_KEYS = frozenset(
     {"sub_versions", "approval", "tasks", "files", "tickets", "release_tasks", "material_check", "build", "package"}
     | {"ingest", "publish", "form", "summary_input", "formal", "formal_version", "batch_added"}
-    | {"same_build_as", "taken_list", "later_ignored"}
+    | {"same_build_as", "taken_list", "later_ignored", "held_back", "full_kinds", "used_archives", "sealed_before"}
 )
 
 
@@ -410,6 +410,13 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         except (OSError, ValueError, yaml.YAMLError):
             return None
 
+    def document_folders() -> list[str]:
+        try:
+            rules = services.pipeline.package_template().documents
+        except (OSError, ValueError, yaml.YAMLError):
+            return []
+        return [f for f in (rules.task_dir, rules.manuals_dir) if f] if rules else []
+
     def summary_for_page() -> bool:
         """Whether releases of this site come from the summary of their tickets."""
         try:
@@ -424,9 +431,9 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             return True
 
     def parameters_for_page(order: Order) -> list[tuple[str, list[tuple[str, str]]]]:
-        """What to type into the build platform; nothing for a version that another build brings along."""
+        """What to type into the build platform; of a version that another build brings along, only the rest."""
         if order.plan.get("same_build_as"):
-            return []
+            return full_parameters(order.plan, shape_for_page())
         try:
             return build_parameters(order.version_name, order.plan, shape_for_page(), formal=is_formal(order))
         except ValueError as exc:  # the naming rule of the site changed after the order was opened
@@ -511,6 +518,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             audit_events=audit_events,
             guide=build_guide(order, cfg, summary=by_summary),
             by_summary=by_summary,
+            document_folders=document_folders(),
             summary_text=order.plan.get("summary_input") or EMPTY_FORM,
             build_parameters=parameters_for_page(order),
             is_formal=is_formal(order),

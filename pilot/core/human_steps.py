@@ -27,13 +27,17 @@ HUMAN_TASK = "HUMAN_TASK"
 SENT_BACK = "SENT_BACK"
 
 #: What an order remembers about having been sent back; collecting the list again must not lose it.
-SENT_BACK_MARKS = ("relay_attempt_no", "sent_back", "stale_build", "dropped_builds", "relay_leftover")
+SENT_BACK_MARKS = (
+    *("relay_attempt_no", "sent_back", "stale_build", "dropped_builds", "relay_leftover"),
+    *("used_archives", "sealed_before"),
+)
 
 #: What each step writes into the plan; a later step's result is void once an earlier one changes.
 _RESULTS = {
     "COLLECT_PLAN": (
         *("entries", "tickets", "release_tasks", "form", "summary_input"),
         *("formal", "formal_version", "batch_added", "same_build_as", "taken_list", "later_ignored"),
+        *("held_back", "full_kinds"),
     ),
     "CHECK_MATERIALS": ("material_check",),
     "BUILD": ("build",),
@@ -138,6 +142,22 @@ def steps_before(at: str) -> tuple[str, ...]:
     return tuple(s for s in order[: order.index(at)] if s in MANUAL_STEPS) if at in order else ()
 
 
+def sealed_content(plan: dict[str, Any]) -> dict[str, list[Any]]:
+    """Tickets as [kind, number] and files that this order ever sealed: people had those.
+
+    Going back does not undo that, but what the order lists afterwards is new.
+    """
+    earlier = plan.get("sealed_before", {})
+    tickets = {(str(k), str(n)) for k, n in earlier.get("tickets", [])}
+    files = {str(f) for f in earlier.get("files", [])}
+    if plan.get("ingest", {}).get("sealed"):
+        for t in plan.get("tickets", []):
+            tickets |= {(str(k), str(t["number"])) for k in t.get("kinds", [])}
+            files |= {str(f) for f in t.get("files", [])}
+        files |= {str(f) for f in (plan.get("form") or {}).get("files", [])}
+    return {"tickets": [list(pair) for pair in sorted(tickets)], "files": sorted(files)}
+
+
 def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str) -> dict[str, Any]:
     """The plan without anything that was decided after ``step``."""
     later = list(_RESULTS)[list(_RESULTS).index(step) + 1 :]
@@ -150,6 +170,9 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
     leftover = {*plan.get("relay_leftover", []), *uploaded_paths(plan)}
     if leftover:
         kept["relay_leftover"] = sorted(leftover)
+    sealed = sealed_content(plan)
+    if sealed["tickets"] or sealed["files"]:
+        kept["sealed_before"] = sealed
     if "tasks" in kept:
         valid = tasks_before(tasks, step)
         kept["tasks"] = {k: v for k, v in kept["tasks"].items() if k in valid}

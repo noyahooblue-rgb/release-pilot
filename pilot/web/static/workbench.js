@@ -143,7 +143,7 @@
   const manualForm = document.getElementById("rp-manual-form");
   if (manualForm) {
     // Values to copy into another system: one click selects the whole of it.
-    manualForm.querySelectorAll("input[readonly]").forEach((el) => {
+    manualForm.querySelectorAll("input[readonly], textarea[readonly]").forEach((el) => {
       el.addEventListener("click", () => el.select());
     });
     manualForm.addEventListener("submit", async (e) => {

@@ -12,9 +12,9 @@ packaging:
     - prefix: "DEMO-G-"
       bucket: "正式版本"
   subdirs:
-    app: "01_app"
-    sql: "02_sql"
-    doc: "03_doc"
+    app: "exe"
+    sql: "exe/script"
+    doc: "" # 文档 zip 里的 indoc、reldoc 两个文件夹直接放在版本目录下
 
   # ---- 一张单发几个子版本（Y、O、M） ----
   # 只发一个版本的产品，把下面三节整个删掉。
@@ -23,13 +23,19 @@ packaging:
     # 字母放在版本号的哪一段后面。开单填 DEMO-G-APP_V01.1_B44，
     # 得到 DEMO-G-APP_V01.1Y_B44 这三个名字。必须和你们现在的命名一致。
     after: '_V\d+(\.\d+)+'
+    # 产物目录里用什么名字称呼每个子版本，contents 里写成 {region}。
+    regions: {Y: 亚太, O: 欧非, M: 美洲}
 
-  # 有这一节，就按备单平台的汇总单发版：粘贴汇总单，文档打成一个 zip 上传，
-  # zip 里的目录原样放进每个子版本的 03_doc。删掉这一节，就回到逐个模块填提交号和手册的旧做法。
+  # 有这一节，就按备单平台的汇总单发版：粘贴汇总单，文档打成一个 zip 上传。删掉这一节，就回到逐个模块填提交号和手册的旧做法。
   # 下面写的是文件名或目录名里必须出现的字。缺了会提示，写明原因才能继续，放行人看得到原因。
+  # “甲 不含 乙”表示名字里有甲、又没有乙的才算，用来分开手册和它的附件。
   documents:
-    manuals: [安装手册, 维护手册, 应急手册] # 整个版本要有的手册，任务自己的文档不算
-    task: []                          # 每个任务都要有的文档。任务号本身一定会核对
+    folders: {task: indoc, manuals: reldoc} # zip 第一层只能有这两个文件夹
+    manuals: [安装手册, 维护手册 不含 附件, 应急预案] # reldoc 里每次都要有的
+    manuals_when:
+      数据库: [数据库手册] # 有数据库备单时另外要有的。你们要两份，把另一份名字里特有的字也写进来
+    # indoc 里每个任务都要有的。文件名或文件夹名要带任务编号；几个任务共用的不带也行，但那样分不出是谁缺了。
+    task: [ProductBacklog, 代码复查记录单, 需求说明书, 细化设计说明书, 总体设计说明书, 应用分析说明书]
     task_formal: [测试报告, 验收报告] # 正式版每个任务另外要有的
 
   # 构建流水线，按先后顺序写。required: false 表示有时不用跑，页面上可以不填。
@@ -37,9 +43,12 @@ packaging:
   # when: 汇总单里有这一类备单时必须有产物，没有这一类时不许有。
   # build_id: false 表示不用单独填构建编号。
   # archive: one = 一个压缩包里有全部子版本；each = 每个子版本各一个压缩包。
+  # formal_apart: true 表示功能版本只出这次新增的，批次最后一次也一样；正式版本要单独组一个整个批次的全量包。
+  # listed: 这些后缀的文件，拿程序清单和包里的对一遍，对不上就提示放行人。用来发现拿了上一次的旧包。
+  # expect: 每个子版本都该有的文件后缀，没有就提示放行人。
   #
   # parameters 是流水线页面上每一格的名字和该填的值，平台算好后列在单子上，照着复制。
-  # 每次都不变的格子不用写。大括号里能写：
+  # 每次都不变的格子不用写。有多个值时一行一个。大括号里能写：
   #   version 开单填的版本号；Y、O、M 对应子版本的完整名字；
   #   formal、formal_Y、formal_O、formal_M 是同时出的正式版本，不出正式版时这一格留空；
   #   is_formal 这次同不同时出正式版，true 或 false；
@@ -49,8 +58,9 @@ packaging:
   pipelines:
     - id: config
       name: 第一条流水线（源码，合并代码、组配置文件）
-      archive: each
+      archive: one
       when: 配置文件
+      expect: [.yml, .xlsx]
       parameters:
         label: "{version}"
         label_Y: "{Y}"
@@ -60,7 +70,7 @@ packaging:
         Joblist: "{tickets:配置文件}"
     - id: app
       name: 第二条流水线（独立脚本包，编译部署模块）
-      archive: one
+      archive: each
       parameters:
         label: "tsf_{version}"
         label_Y: "tsf_{Y}"
@@ -75,26 +85,29 @@ packaging:
         sp_label_O: "tsf_{formal_O}"
         sp_label_M: "tsf_{formal_M}"
     - id: sql
-      name: 第二条流水线出的 SQL 包
+      name: 第二条流水线出的数据库包
       archive: one
       when: 数据库
       build_id: false
+      formal_apart: true
+      listed: [.sql]
 
-  # 压缩包里的哪个目录归哪个子版本。填之前先解压一次真实产物看目录。
-  # from 是压缩包里的目录，to 是组包后的子目录；{version} 子版本名，{letter} 字母，{base} 开单填的版本号。
-  # from 里不写 {version} 或 {letter}，表示这个目录每个子版本都放一份；from 写成 "" 就是整个压缩包。
-  # only 表示只放进这几个子版本；这张单没有它们时平台会停下来问，不会悄悄漏掉。
+  # 产物放到哪里。to 是版本目录下的子目录。能用的词：{version} 子版本名，{letter} 字母，{region} 上面 regions 里的名字，
+  # {base} 开单填的版本号，{built_as} 构建时用的版本号（正式版本沿用功能版本的构建时，是那个功能版本）。
+  # keep 表示压缩包原样放进去，不解开；写的是它的文件名，传上来的名字对不上会拒收，防止 Y、O、M 传串。
+  # 不写 keep 就解开，from 是压缩包里的目录。from 里不写 {version}、{letter} 或 {region}，每个子版本都放一份；from 写成 "" 就是整个压缩包。
+  # only 表示只放进这几个子版本；first_of 表示按顺序只放进这张单里有的第一个，不是第一个时会提示写进手册、告诉运维。
   # 开单时没勾选的子版本，它自己目录里的文件不会带上，放行页会写明有几个。
   # 有文件没归到任何子版本，或者某个子版本没拿到自己的文件，平台会停下来，不会猜。
-  # 待确认：下面的目录还没有对照过真实产物。
   contents:
     - pipeline: app
-      from: "{version}"
-      to: "01_app"
+      keep: "tsf_{version}.zip"
+      to: "exe"
     - pipeline: sql
-      from: ""
-      to: "02_sql"
-      only: [Y] # 待确认：Y 是不是亚太、不出 Y 时 SQL 放哪里，都还没有核实
+      keep: "database-DEMO.zip" # 换成你们数据库包的真实文件名
+      to: "exe/script"
+      first_of: [Y, O, M]
+    # 把构建机上“P配置文件”下面这个版本号的文件夹整个下载，放进导出的参数表，再对文件夹本身右键压缩。
     - pipeline: config
-      from: ""
-      to: "04_config"
+      from: "{built_as}/{region}/应用级配置"
+      to: "exe/应用级配置"

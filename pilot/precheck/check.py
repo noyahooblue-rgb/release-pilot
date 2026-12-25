@@ -15,7 +15,7 @@ from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
 from pilot.precheck.inputs import CONFIG_KIND, SQL_KIND, Layout, PrecheckError, Summary, Ticket
-from pilot.precheck.repo import Clone, Commit
+from pilot.precheck.repo import Clone, Clones, Commit
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,10 @@ class Result:
     unknown: list[Finding] = field(default_factory=list)
     #: Tickets of commits that go in, but that this kind of summary does not list: a person has to look.
     unconfirmed: list[Finding] = field(default_factory=list)
+    #: Several repositories: those that have no such branch, so nothing of them was compared.
+    repos_absent: list[str] = field(default_factory=list)
+    #: 0: the code is one repository.
+    repo_count: int = 0
 
     @property
     def open_questions(self) -> list[Question]:
@@ -103,7 +107,7 @@ def _same_file(path: str, named: str) -> bool:
 
 
 def _line(commit: Commit) -> str:
-    return f"{commit.sha[:10]} {commit.author} {commit.date} {commit.title}"
+    return f"{commit.repo + ' ' if commit.repo else ''}{commit.sha[:10]} {commit.author} {commit.date} {commit.title}"
 
 
 class _Modules:
@@ -127,6 +131,10 @@ class _Modules:
         }
         self.uses_known = all(d in layout.uses or d in needs for d in layout.deployed)
 
+    def repo_of(self, module: str) -> str:
+        """The first directory of a module: its repository when there is one for every module."""
+        return next((d.split("/", 1)[0] for d, n in self._by_dir.items() if n == module), "")
+
     def of(self, path: str) -> str:
         """The module of a file: the closest directory above it that is one."""
         for parent in PurePosixPath(path).parents:
@@ -145,7 +153,17 @@ def run_check(
     branch: str,
     answers: dict[tuple[str, str, str], str] | None = None,
 ) -> Result:
-    base_sha, tip = clone.resolve(base), clone.resolve(branch)
+    if isinstance(clone, Clones):
+        clone.start(base)
+        clone.finish(branch)
+        base_sha, tip = "", ""
+    else:
+        base_sha, tip = clone.resolve(base), clone.resolve(branch)
+
+    def in_place(path: str, patterns: Iterable[str]) -> bool:
+        """By its path in the repository as well, so that one rule serves all of them."""
+        return _matches(path, patterns) or _matches(clone.inner(path), patterns)
+
     files = clone.files(tip)
     modules = _Modules(layout, clone, tip, files)
     commits = clone.commits(base_sha, tip)
@@ -157,6 +175,26 @@ def run_check(
     building = {d for d in layout.deployed if d in registered}
     result = Result(base, branch, tip, clone.date(tip), len(commits), len(tickets), sorted(building))
 
+    result.repos_absent, result.repo_count = list(clone.absent), clone.count
+    if clone.unstarted:
+        what = f"{'、'.join(clone.unstarted)}：这些仓库有这次的分支，但没有 {base}，不知道从哪里开始比"
+        result.unknown.append(Finding("有仓库没有查", what))
+    if clone.stale:
+        what = f"{'、'.join(clone.stale)}：超过一天没有更新，或者上一次更新失败了，请更新代码再查一次"
+        result.unknown.append(Finding("有仓库不是最新的", what))
+    if clone.gone:
+        what = f"{'、'.join(clone.gone)}：提交号记录里有，代码目录里却没有"
+        result.unknown.append(Finding("有仓库没有查", what))
+    if clone.deeper:
+        what = f"{'、'.join(clone.deeper)}：里面还有仓库。请把所有仓库直接放在代码目录下面，不要多一层文件夹"
+        result.unknown.append(Finding("有仓库没有查", what))
+    if not commits:
+        what = f"{branch} 和 {base} 相比一个提交都没有，请核对是不是选错了比较的起点"
+        result.unknown.append(Finding("没有新的提交", what))
+    lost = sorted(m for m in registered if modules.repo_of(m) in clone.absent)
+    if lost:
+        what = f"{'、'.join(lost)} 填在备单里，但它的仓库没有 {branch} 这个分支"
+        result.missing.append(Finding("登记的模块没有这次的分支", what))
     if not modules.uses_known:
         result.unknown.append(
             Finding("模块关系不全", "有部署模块既没有 pom.xml，也没有在配置的 uses 里写它用到哪些模块，公共模块漏填查不全")
@@ -189,10 +227,10 @@ def run_check(
         # The form does not list the tickets about code, so their numbers cannot be looked up.
         other = None if number or summary.by_ticket else a_ticket.match(commit.message)
         for path in commit.files:
-            if _matches(path, layout.ignore):
+            if in_place(path, layout.ignore):
                 continue
-            if _matches(path, (*layout.sql, *layout.config)):
-                kind = SQL_KIND if _matches(path, layout.sql) else CONFIG_KIND
+            if in_place(path, (*layout.sql, *layout.config)):
+                kind = SQL_KIND if in_place(path, layout.sql) else CONFIG_KIND
                 if number and tickets[number].is_kind(kind):
                     taken.setdefault(number, set()).add(path)
                 elif path not in files:
@@ -260,7 +298,7 @@ def run_check(
                 result.missing.append(Finding(f"备单 {number} 登记的文件已经被删掉", path))
         mine = taken.get(number, set())
         for kind, patterns in ((SQL_KIND, layout.sql), (CONFIG_KIND, layout.config)):
-            if patterns and ticket.is_kind(kind) and not any(_matches(f, patterns) for f in mine):
+            if patterns and ticket.is_kind(kind) and not any(in_place(f, patterns) for f in mine):
                 result.unknown.append(
                     Finding(f"{kind}备单 {number} 的提交里没有{kind}的文件", "请核对是不是用错了备单号")
                 )
@@ -273,6 +311,12 @@ def run_check(
                 )
     if not summary.by_ticket:
         touched = {f for c in commits for f in c.files}
+        for path in sorted(summary.files) if clone.count else []:
+            homes = {f.split("/", 1)[0] for f in files if _same_file(f, path)}
+            still = homes - {f.split("/", 1)[0] for f in touched if _same_file(f, path)}
+            if still and still != homes:
+                what = f"{path}：{'、'.join(sorted(homes - still))} 里改了，{'、'.join(sorted(still))} 里也有这个文件但没有改动"
+                result.unknown.append(Finding("程序清单里的文件不止一个仓库有", what))
         for path in sorted(summary.files):
             if not any(_same_file(f, path) for f in touched):
                 result.missing.append(
@@ -281,7 +325,7 @@ def run_check(
             elif not any(_same_file(f, path) for f in files):
                 result.missing.append(Finding("程序清单里的文件已经被删掉", path))
     for path, found in sorted(loose_files.items()):
-        kind = "SQL" if _matches(path, layout.sql) else "配置文件"
+        kind = "SQL" if in_place(path, layout.sql) else "配置文件"
         why = _why_not_taken(found[0], tickets, SQL_KIND if kind == "SQL" else CONFIG_KIND)
         # Once more under a ticket of its kind is enough: the build then takes the whole file.
         if any(path in paths for paths in taken.values()):
@@ -299,6 +343,13 @@ def run_check(
         result.missing.append(
             Finding(f"{module} 的改动不会进包", f"备单里没有人填 {needed}", lines(found))
         )
+
+    # Of any kind, SQL too. In a table the tickets themselves are looked up, which says more.
+    active = {d for c in commits for f in c.files for d in modules.carriers.get(modules.of(f), ())}
+    idle = sorted(building - active - {*lost})
+    if idle and commits and not summary.by_ticket:
+        what = f"{'、'.join(idle)}：它和它用到的公共模块都没有新提交。请核对是不是还没有合并，或者起点选错了"
+        result.unknown.append(Finding("登记的模块没有改动", what))
 
     known = answers or {}
     for module, found in sorted(changed.items()):

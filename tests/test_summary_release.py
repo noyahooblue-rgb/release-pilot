@@ -24,7 +24,9 @@ from pilot.steps.package_release import load_package_template, zip_names
 from pilot.steps.summary_plan import (
     DocumentRules,
     build_parameters,
+    load_document_rules,
     missing_documents,
+    refuse_other_folders,
     summary_result,
 )
 
@@ -222,7 +224,7 @@ def test_the_packages_hold_what_the_summary_promises(release: SummaryRelease) ->
     site.wait(oid, "BUILD", "MANUAL_STEP")
     page = site.opener.get(f"/orders/{oid}").text
     assert (
-        'value="demo-core,demo-pay"' in page and "数据库备单号" in page and 'value="DEMO-2"' in page
+        ">demo-core\ndemo-pay</textarea>" in page and "数据库备单号" in page and 'value="DEMO-2"' in page
     )
     assert page.count("data-build-id") == 2, "a package made by hand has no build number"
     builds = release.builds(oid)
@@ -538,7 +540,7 @@ def test_every_field_of_both_pipelines_is_worked_out() -> None:
     }
     second = both["第二条流水"]
     assert second["label_Y"] == "tsf_DEMO-ABC-APP_V01.1Y_B53.01"
-    assert second["name_jar"] == "a-server,b-server" and second["Joblist"] == "DEMO-2,DEMO-4"
+    assert second["name_jar"] == "a-server\nb-server" and second["Joblist"] == "DEMO-2\nDEMO-4"
     assert (second["pack_database"], second["is_SP_or_ZP"]) == ("true", "true")
     assert second["sp_label_M"] == "tsf_DEMO-G-APP_V01.1M_SP"
 
@@ -797,3 +799,339 @@ def test_sealing_the_formal_version_by_hand_checks_the_same(
     pair.checked(formal)
     pair.site.wait(formal, "INGEST", "MANUAL_STEP")
     assert "没有构建结果" in pair.release.refused(formal, "INGEST")
+
+
+# ---- the build output and the package as they are on site ------------------------------
+
+REGIONS = {"Y": "亚太", "O": "欧非", "M": "美洲"}
+SITE_DOCS = {
+    "indoc/DEMO-T1/" + n: b"d"
+    for n in ("ProductBacklog.xlsx", "代码复查记录单.xlsx", "需求说明书.docx", "细化设计说明书.docx")
+} | {
+    "indoc/总体设计说明书.docx": b"d",
+    "indoc/应用分析说明书.docx": b"d",
+    "indoc/DEMO-T1/测试报告.docx": b"d",
+    "indoc/DEMO-T1/验收报告.docx": b"d",
+    "reldoc/安装手册_增量.doc": b"d",
+    "reldoc/维护手册（全量）.doc": b"d",
+    "reldoc/维护手册附件-应急预案汇总.docx": b"d",
+    "reldoc/数据库手册.docx": b"d",
+}
+
+
+class OnSite:
+    """The shipped template with the archives that the two pipelines leave behind."""
+
+    def __init__(self, release: SummaryRelease) -> None:
+        self.release, self.site, self.store = release, release.site, release.store
+        release.template.write_bytes((PACKAGING / "site" / "package-template.yaml").read_bytes())
+
+    def upload(self, oid: str, name: str, files: dict[str, bytes]) -> str:
+        self.site.upload(self.site.filler, oid, name, zipped(files))
+        return name
+
+    def to_build(self, version: str, letters: str = "YOM", **collect: Any) -> str:
+        made = self.site.opener.post(
+            "/api/orders", json={"version_name": version, "plan": {"batch": "B44"}, "letters": list(letters)}
+        )
+        assert made.status_code == 201, made.text
+        oid = str(made.json()["id"])
+        assert self.site.opener.post(f"/api/orders/{oid}/start").status_code == 202
+        self.site.wait(oid, "COLLECT_PLAN", "MANUAL_STEP")
+        self.release.fill(oid, "COLLECT_PLAN", **collect)
+        self.site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+        self.site.upload(self.site.opener, oid, "docs.zip", zipped(SITE_DOCS))
+        self.release.fill(oid, "CHECK_MATERIALS", file="docs.zip")
+        self.site.wait(oid, "BUILD", "MANUAL_STEP")
+        return oid
+
+    def builds(
+        self, oid: str, number: str, sql: dict[str, bytes] | None = None, config: dict[str, bytes] | None = None
+    ) -> dict[str, Any]:
+        files = {}
+        for v in self.store.get_order(oid).plan["sub_versions"]:
+            name = f"tsf_{v['name']}.zip"
+            files[v["letter"]] = self.upload(oid, name, {"demo-core/app.jar": f"{name} {number}".encode()})
+        builds: dict[str, Any] = {"app": {"build_id": number, "files": files}}
+        if sql:
+            builds["sql"] = {"files": {"": self.upload(oid, "database-DEMO.zip", sql)}}
+        if config:
+            builds["config"] = {"build_id": number, "files": {"": self.upload(oid, "config.zip", config)}}
+        return builds
+
+    def package(self, oid: str) -> tuple[dict[str, list[str]], list[str]]:
+        self.site.wait(oid, "INGEST", "HUMAN_TASK")
+        package = self.store.get_order(oid).plan["package"]
+        files = {p["folder"]: [f["rel"] for f in p["files"]] for p in package["versions"]}
+        return files, [w["code"] for w in package["warnings"]]
+
+
+    def seal(self, oid: str) -> None:
+        self.package(oid)
+        for task in ("start_check", "developer_check"):
+            assert self.release.record(oid, task) == 200
+        self.release.approve_ready(oid)
+
+
+@pytest.fixture
+def on_site(release: SummaryRelease) -> OnSite:
+    return OnSite(release)
+
+
+def test_the_package_looks_like_the_one_on_site(on_site: OnSite) -> None:
+    release = on_site.release
+    oid = on_site.to_build(BASE, summary=form(sql="DEMO-2", config="DEMO-3", files="db/a.sql"))
+    config = {
+        f"{BASE}/{region}/应用级配置/tool/base/{name}": region.encode()
+        for region in REGIONS.values()
+        for name in ("a.yml", "参数表.xlsx")
+    }
+    builds = on_site.builds(oid, "10", {"db/a.sql": b"1"}, config)
+    # Y and O exchanged; and the archive of another version.
+    y, o = builds["app"]["files"]["Y"], builds["app"]["files"]["O"]
+    swapped = builds | {"app": {"build_id": "10", "files": {**builds["app"]["files"], "Y": o, "O": y}}}
+    assert f"应该是 {y}，现在是 {o}" in release.refused(oid, "BUILD", builds=swapped)
+    release.fill(oid, "BUILD", builds=builds)
+    files, warnings = on_site.package(oid)
+    assert not warnings
+    docs = set(SITE_DOCS)
+    for name in (VY, VO, VM):
+        own = {f"exe/tsf_{name}.zip", *(f"exe/应用级配置/tool/base/{f}" for f in ("a.yml", "参数表.xlsx"))}
+        assert set(files[name]) == docs | own | ({"exe/script/database-DEMO.zip"} if name == VY else set())
+
+
+def test_without_the_first_version_the_sql_goes_to_the_next_and_people_are_told(on_site: OnSite) -> None:
+    oid = on_site.to_build(BASE, "OM", summary=form(sql="DEMO-2", files="db/a.sql\ndb/b.sql"))
+    on_site.release.fill(oid, "BUILD", builds=on_site.builds(oid, "10", {"a.sql": b"1", "old.sql": b"1"}))
+    files, warnings = on_site.package(oid)
+    assert ["exe/script/database-DEMO.zip" in files[n] for n in (VO, VM)] == [True, False]
+    assert warnings == ["PLACED_ELSEWHERE", "LISTED_FILE_ABSENT", "FILE_NOT_LISTED"]
+
+
+def test_configuration_of_one_archive_may_leave_out_a_version(on_site: OnSite) -> None:
+    release = on_site.release
+    oid = on_site.to_build(BASE, summary=form(config="DEMO-3"))
+    root = f"{BASE}/亚太/应用级配置"
+    builds = on_site.builds(oid, "10", None, {f"{root}/a.yml": b"1", f"{root}/a.xlsx": b"1"})
+    builds["config"]["without"] = ["Y", "O", "M"]
+    assert "每个子版本都勾" in release.refused(oid, "BUILD", builds=builds)
+    builds["config"]["without"] = ["O", "M"]
+    release.fill(oid, "BUILD", builds=builds)
+    files, warnings = on_site.package(oid)
+    assert [any("应用级配置" in f for f in files[n]) for n in (VY, VO, VM)] == [True, False, False]
+    assert warnings == ["VERSION_NOT_CONCERNED"] * 2
+
+
+def test_configuration_that_was_waived_but_is_there_stops(on_site: OnSite) -> None:
+    oid = on_site.to_build(BASE, summary=form(config="DEMO-3"))
+    there = {f"{BASE}/{r}/应用级配置/a.yml": b"1" for r in REGIONS.values()}
+    builds = on_site.builds(oid, "10", None, there)
+    builds["config"]["without"] = ["M"]
+    on_site.release.fill(oid, "BUILD", builds=builds)
+    on_site.site.wait(oid, "PACKAGE", "ARTIFACT_LAYOUT_MISMATCH")
+    assert "不涉及" in str(on_site.store.get_order(oid).reason_message)
+
+
+def test_sql_is_new_in_a_functional_version_and_complete_in_the_formal_one(on_site: OnSite) -> None:
+    release, store = on_site.release, on_site.store
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    on_site.seal(first)
+
+    last = on_site.to_build(
+        BASE + ".01", summary=form(sql="DEMO-4", config="DEMO-3", files="db/b.sql"), formal_version=FORMAL
+    )
+    page = on_site.site.opener.get(f"/orders/{last}").text
+    assert "数据库备单 DEMO-2" in page and 'value="DEMO-4"' in page
+    config = {f"{BASE}.01/{r}/应用级配置/a{e}": r.encode() for r in REGIONS.values() for e in (".yml", ".xlsx")}
+    leftover = on_site.builds(last, "20", {"a.sql": b"1"}, config)
+    assert "上一次留在目录里" in release.refused(last, "BUILD", builds=leftover)
+    release.fill(last, "BUILD", builds=on_site.builds(last, "20", {"b.sql": b"1"}, config))
+    assert on_site.package(last)[1] == []
+
+    formal = on_site.to_build(FORMAL, same_build=True, summary="")
+    page = on_site.site.opener.get(f"/orders/{formal}").text
+    assert ">DEMO-4\nDEMO-2</textarea>" in page and "不要在测试环境再执行" in page
+    # The number is that of the shared build; only the database archive was made by itself.
+    part = on_site.builds(formal, "20", {"b.sql": b"1"}, config)
+    assert "全量包" in release.refused(formal, "BUILD", builds=part)
+    release.fill(formal, "BUILD", builds=on_site.builds(formal, "20", {"a.sql": b"1", "b.sql": b"1"}, config))
+    files, warnings = on_site.package(formal)
+    assert not warnings and "exe/script/database-DEMO.zip" in files["DEMO-G-APP_V01.1Y_SP"]
+    assert store.get_order(formal).plan["full_kinds"] == ["数据库"]
+
+
+def test_an_old_database_archive_is_refused_after_the_tickets_changed(on_site: OnSite) -> None:
+    release, site = on_site.release, on_site.site
+    oid = on_site.to_build(BASE, summary=form(sql="DEMO-2"))
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "10", {"a.sql": b"1"}))
+    assert on_site.package(oid)[1] == ["NOT_COMPARED"]  # the list names no SQL file
+
+    def back(step: str) -> None:
+        assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": step}).status_code in (200, 202)
+        site.wait(oid, step, "MANUAL_STEP")
+
+    back("COLLECT_PLAN")
+    release.fill(oid, "COLLECT_PLAN", summary=form(sql="DEMO-2,DEMO-5"))
+    site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    site.upload(site.opener, oid, "docs.zip", zipped(SITE_DOCS))
+    release.fill(oid, "CHECK_MATERIALS", file="docs.zip")
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    assert "备单号改动之前" in release.refused(oid, "BUILD", builds=on_site.builds(oid, "11", {"a.sql": b"1"}))
+    # Another order recognises it too, although this one has no build any more.
+    other = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-4"))
+    assert "上一次留在目录里" in release.refused(other, "BUILD", builds=on_site.builds(other, "20", {"a.sql": b"1"}))
+
+
+def test_a_cancelled_order_does_not_keep_its_database_archive(on_site: OnSite) -> None:
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2"))
+    on_site.release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    on_site.package(first)
+    answer = on_site.site.opener.post(f"/api/orders/{first}/action", json={"action": "cancel"})
+    assert answer.status_code in (200, 202), answer.text
+    again = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-2"))
+    on_site.release.fill(again, "BUILD", builds=on_site.builds(again, "20", {"a.sql": b"1"}))
+
+
+def test_only_a_sealed_order_has_brought_its_sql(on_site: OnSite) -> None:
+    release, store = on_site.release, on_site.store
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    last = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-4"), formal_version=FORMAL)
+    page = on_site.site.opener.get(f"/orders/{last}").text
+    assert ">DEMO-4\nDEMO-2</textarea>" in page and "还没有封版" in page and "以前的版本已经出过" not in page
+    release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    on_site.seal(first)
+    # The same number once more: this version brings only what is new under it, the formal one needs all.
+    more = on_site.to_build(BASE + ".02", summary=form(sql="DEMO-2,DEMO-4", files="db/b.sql"), formal_version=FORMAL)
+    held = store.get_order(more).plan["held_back"]
+    assert held["kinds"] == ["数据库"] and held["tickets"] == {} and held["files"] == ["db/a.sql"]
+
+
+def locked(files: dict[str, bytes]) -> bytes:
+    """A zip whose first member says that it is encrypted."""
+    data = bytearray(zipped(files))
+    data[6] |= 1
+    data[data.find(b"PK\x01\x02") + 8] |= 1
+    return bytes(data)
+
+
+def test_the_formal_version_needs_all_sql_when_an_earlier_order_is_sealed_later(on_site: OnSite) -> None:
+    release, store = on_site.release, on_site.store
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    last = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-4", files="db/b.sql"), formal_version=FORMAL)
+    on_site.seal(first)
+    release.fill(last, "BUILD", builds=on_site.builds(last, "20", {"b.sql": b"1"}))
+    on_site.package(last)
+    formal = on_site.to_build(FORMAL, same_build=True, summary="")
+    assert store.get_order(formal).plan["full_kinds"] == ["数据库"]
+    part = on_site.builds(formal, "20", {"b.sql": b"1"})
+    assert "全量包" in release.refused(formal, "BUILD", builds=part)
+
+
+def test_going_back_does_not_undo_what_was_sealed(on_site: OnSite) -> None:
+    release, store, site = on_site.release, on_site.store, on_site.site
+    first = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(first, "BUILD", builds=on_site.builds(first, "10", {"a.sql": b"1"}))
+    on_site.seal(first)
+    assert site.opener.post(f"/api/orders/{first}/send-back", json={"step": "COLLECT_PLAN"}).status_code in (200, 202)
+    site.wait(first, "COLLECT_PLAN", "MANUAL_STEP")
+    release.fill(first, "COLLECT_PLAN", summary=form(sql="DEMO-2,DEMO-5", files="db/a.sql\ndb/c.sql"))
+    last = on_site.to_build(BASE + ".01", summary=form(sql="DEMO-4", files="db/b.sql"), formal_version=FORMAL)
+    held = store.get_order(last).plan["held_back"]
+    # What it lists since then nobody had yet.
+    assert held["tickets"] == {"数据库": ["DEMO-2"]} and held["waiting"] == {"数据库": ["DEMO-5"]}
+    assert held["files"] == ["db/a.sql"] and held["kinds"] == ["数据库"]
+
+
+def test_the_same_database_archive_after_a_new_build_is_mentioned(on_site: OnSite) -> None:
+    release, site = on_site.release, on_site.site
+    oid = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "10", {"a.sql": b"1"}))
+    assert on_site.package(oid)[1] == []
+    assert site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"}).status_code in (200, 202)
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    release.relay.stored = {}  # as if the administrator had removed the unsealed files
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "11", {"a.sql": b"1"}))
+    assert on_site.package(oid)[1] == ["USED_BEFORE"]
+
+
+@pytest.mark.parametrize("each", [True, False])
+def test_an_archive_from_before_the_configuration_changed_is_not_kept(on_site: OnSite, each: bool) -> None:
+    release = on_site.release
+    shipped = release.template.read_text(encoding="utf-8")
+    keep = 'keep: "tsf_{version}.zip"'
+    assert keep in shipped and "archive: each" in shipped
+    old = shipped.replace(keep, "match: ['*.none']")
+    release.template.write_text(old if each else old.replace("archive: each", "archive: one"), encoding="utf-8")
+    oid = on_site.to_build(BASE, summary=form())
+    files = {x: f"any{x}.zip" for x in ("YOM" if each else [""])}
+    for name in files.values():
+        on_site.site.upload(on_site.site.filler, oid, name, locked({"a.jar": b"1"}))
+    release.fill(oid, "BUILD", builds={"app": {"build_id": "10", "files": files}})
+    on_site.site.wait(oid, "PACKAGE", "PACKAGE_EXTRACT_FAILED")
+    release.template.write_text(shipped, encoding="utf-8")
+    release.retry(oid)
+    on_site.site.wait(oid, "PACKAGE", "CONFIG_CHANGED")
+
+
+def test_a_locked_archive_and_the_same_files_everywhere(on_site: OnSite) -> None:
+    release = on_site.release
+    oid = on_site.to_build(BASE, summary=form(config="DEMO-3"))
+    config = {f"{BASE}/{r}/应用级配置/a{e}": b"same" for r in REGIONS.values() for e in (".yml", ".xlsx")}
+    builds = on_site.builds(oid, "10", None, config)
+    name = builds["app"]["files"]["Y"]
+    on_site.site.upload(on_site.site.filler, oid, name, locked({"a.jar": b"1"}))
+    release.fill(oid, "BUILD", builds=builds)
+    on_site.site.wait(oid, "PACKAGE", "PACKAGE_EXTRACT_FAILED")
+    assert "加了密码" in on_site.store.get_order(oid).reason_message
+    release.site.opener.post(f"/api/orders/{oid}/send-back", json={"step": "BUILD"})
+    on_site.site.wait(oid, "BUILD", "MANUAL_STEP")
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "11", None, config))
+    assert on_site.package(oid)[1] == ["SAME_CONTENT"]
+
+
+def test_documents_in_two_folders() -> None:
+    rules = load_document_rules(
+        {
+            "folders": {"task": "indoc", "manuals": "reldoc"},
+            "manuals": ["安装手册", "维护手册 不含 附件"],
+            "manuals_when": {"数据库": ["数据库手册(甲)"]},
+            "task": ["说明"],
+        }
+    )
+    assert rules is not None
+    names = ["indoc/说明.docx", "reldoc/安装手册.doc", "reldoc/维护手册附件.docx"]
+    assert missing_documents(names, ["DEMO-T1"], rules, formal=False) == ["维护手册 不含 附件"]
+    names.append("reldoc/维护手册.doc")
+    assert missing_documents(names, ["DEMO-T1"], rules, formal=False) == []
+    assert missing_documents(names, ["DEMO-T1"], rules, formal=False, kinds=["数据库"]) == ["数据库手册(甲)"]
+    names.append("reldoc/数据库手册（甲）.docx")
+    assert missing_documents(names, ["DEMO-T1"], rules, formal=False, kinds=["数据库"]) == []
+    # With two tasks every one has to be found, but a document without a number may be for both.
+    two = ["DEMO-T1", "DEMO-T2"]
+    assert missing_documents(names, two, rules, formal=False) == ["DEMO-T1 的任务文档", "DEMO-T2 的任务文档"]
+    of_one = [*names, "indoc/DEMO-T1/a.doc", "indoc/DEMO-T2/a.doc"]
+    assert missing_documents(of_one, two, rules, formal=False) == []
+    refuse_other_folders(names, rules)
+    for wrong in ("文档/indoc/a.doc", "Indoc/a.doc", "a.doc"):
+        with pytest.raises(ValueError, match="第一层"):
+            refuse_other_folders([*names, wrong], rules)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('keep: "tsf_{version}.zip"', 'keep: "tsf_{version}"'),
+        ("regions: {Y: 亚太, O: 欧非, M: 美洲}", "regions: {Y: 亚太}"),
+        ("first_of: [Y, O, M]", "first_of: [Y, X]"),
+        ("      build_id: false\n", ""),
+        ("folders: {task: indoc, manuals: reldoc}", "folders: {task: indoc}"),
+    ],
+)
+def test_mistakes_in_the_shipped_template_are_refused(tmp_path: Path, old: str, new: str) -> None:
+    text = (PACKAGING / "site" / "package-template.yaml").read_text(encoding="utf-8")
+    assert old in text
+    (tmp_path / "t.yaml").write_text(text.replace(old, new), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_package_template(tmp_path / "t.yaml")
