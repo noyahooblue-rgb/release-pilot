@@ -222,9 +222,9 @@ class StepExecutor:
                 self._on_error(order.id, exc)
             name = f"步骤 {order.stage.value} 意外出错（{type(exc).__name__}）"
             evidence = {"stage": order.stage.value, "error_type": type(exc).__name__}
-            if is_disk_full(exc):
-                return self._stop_order(order, reopened, DISK_FULL_TEXT, evidence, DISK_FULL)
             try:
+                if is_disk_full(exc):
+                    return self._stop_order(order, reopened, DISK_FULL_TEXT, evidence, DISK_FULL)
                 return self._stop_order(order, reopened, f"{name}：{exc}", evidence)
             except (InvalidTransitionError, OrderNotFoundError):  # the stage moved meanwhile
                 return self._look(order.id)

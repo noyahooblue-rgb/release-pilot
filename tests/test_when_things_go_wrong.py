@@ -15,10 +15,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from fakes.version_relay import create_version_relay_app
 from pilot.adapters.version_relay import RelayAuthError, RelayConflictError
+from pilot.core.executor import StepExecutor
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.ingest_and_publish import run_ingest_and_seal, run_publish_step
 from tests.rb_acceptance_helpers import (
@@ -120,6 +122,45 @@ def test_a_stopped_relay_is_told_in_plain_words(relay_url: str, tmp_path: Path, 
         stopped = run_ingest_and_seal(store, oid, gone, work_root=tmp_path / "work", actor=ACTOR)
     assert (stopped.stage, stopped.reason_code) == (Stage.NEEDS_ACTION, "RELAY_UNREACHABLE")
     assert "连不上中转站" in stopped.reason_message and "Errno" not in stopped.reason_message
+
+
+class _LostAnswer(CountingRelay):
+    """The push starts, but its answer never arrives."""
+
+    lose = True
+
+    def seal(self, **kwargs: Any) -> dict[str, Any]:
+        answer = super().seal(**kwargs)
+        if self.lose:
+            self.lose = False
+            raise httpx.ReadTimeout("timed out")
+        return answer
+
+
+def test_a_push_whose_answer_is_lost_is_not_called_unsent(relay_url: str, tmp_path: Path) -> None:
+    store, oid = _approved(relay_url, tmp_path)
+    relay = _LostAnswer(base_url=relay_url, token=RELAY_FULL)
+    stopped = _push(store, oid, relay)
+    assert stopped.reason_code == "RELAY_UNREACHABLE"
+    assert "可能已经开始推了" in stopped.reason_message and "不要直接中止" in stopped.reason_message
+
+
+def test_an_order_that_was_stopped_meanwhile_is_left_alone_when_the_disk_is_full(tmp_path: Path) -> None:
+    store, _ = make_store(tmp_path)
+    oid = ingest_order(store, tmp_path / "work", VERSION, FILES)
+
+    class Runner:
+        def run(self, order: Order, actor: str) -> Order:
+            store.transition(order.id, Stage.CANCELLED, actor=actor)
+            _no_space()
+            raise AssertionError
+
+    executor = StepExecutor(store, Runner())
+    future = executor.submit(oid)
+    assert future is not None
+    future.result(timeout=30)
+    executor.shutdown()
+    assert store.get_order(oid).stage == Stage.CANCELLED
 
 
 def _no_space(*_: Any, **__: Any) -> Any:

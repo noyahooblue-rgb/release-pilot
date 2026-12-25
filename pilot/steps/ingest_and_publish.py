@@ -736,13 +736,22 @@ def _publish(
 
 
 def _request_push(relay: VersionRelayClient, ingest: dict[str, Any], layer_path: str, folders: list[str]) -> str:
-    answer = relay.seal(
-        path=layer_path,
-        publish=True,
-        folders=folders or None,
-        client_ref=str(ingest.get("client_ref", "")).strip(),
-        attempt_no=int(ingest.get("attempt_no", 1) or 1),
-    )
+    try:
+        answer = relay.seal(
+            path=layer_path,
+            publish=True,
+            folders=folders or None,
+            client_ref=str(ingest.get("client_ref", "")).strip(),
+            attempt_no=int(ingest.get("attempt_no", 1) or 1),
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):  # nothing was asked for
+        raise
+    except httpx.HTTPError as exc:
+        raise _StopError(
+            RELAY_UNREACHABLE,
+            "已经请中转站推送，但没有收到回答，它可能已经开始推了。请先点重试确认结果，不要直接中止",
+            {"error_type": type(exc).__name__},
+        ) from exc
     job_id = str(answer.get("job_id", "")).strip()
     if not job_id:
         raise _StopError("PUBLISH_TRIGGER_FAILED", "中转站未返回发布任务号", {"layer_path": layer_path})
