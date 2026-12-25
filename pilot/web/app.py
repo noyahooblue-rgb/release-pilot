@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,10 +17,12 @@ from urllib.parse import urlparse
 import yaml
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from pilot.core.audit import AuditLogger
@@ -88,18 +91,73 @@ LOGIN_FAILED_DETAIL = "用户名或密码错误"
 LOGIN_LOCKED_DETAIL = f"登录失败次数过多，请 {LOGIN_LOCK_MINUTES} 分钟后再试"
 WEB_DIR = Path(__file__).resolve().parent
 
+#: One name for each step, wherever it is shown.
 STAGE_LABELS: dict[str, str] = {
     Stage.DRAFT.value: "草稿",
-    Stage.COLLECT_PLAN.value: "采集发版单",
-    Stage.CHECK_MATERIALS.value: "核对材料",
-    Stage.BUILD.value: "构建出包",
-    Stage.PACKAGE.value: "规范打包",
-    Stage.INGEST.value: "入库封包",
-    Stage.PENDING_APPROVAL.value: "待审批放行",
-    Stage.PUBLISHING.value: "发布中",
+    **STEP_NAMES,
+    Stage.PENDING_APPROVAL.value: "等放行",
     Stage.PUBLISHED.value: "已完成",
     Stage.NEEDS_ACTION.value: "出错停下",
     Stage.CANCELLED.value: "已中止",
+}
+
+#: What the audit log records, as the page shows it. The log itself keeps the original words.
+AUDIT_WORDS = {
+    "login": "登录",
+    "order_create": "开单",
+    "state_transition": "状态变更",
+    "manual_action": "人工操作",
+    "credential_change": "凭据变更",
+    "external_call": "调用外部系统",
+    "settings_change": "设置变更",
+    "helper": "浏览器助手",
+    "login_success": "登录成功",
+    "login_failed": "登录失败",
+    "login_locked": "失败太多次，暂时锁定",
+    "login_refused_locked": "锁定期间尝试登录",
+    "logout": "退出登录",
+    "set_user": "新建或修改账号",
+    "create_order": "开单",
+    "update_plan": "更新清单",
+    "hand_over_file": "上传文件",
+    "complete_by_hand": "人工完成一步",
+    "finish_task": "记录事项结果",
+    "tick_item": "记录任务核对",
+    "send_back": "退回改错",
+    "retry": "重试",
+    "rebuild": "重新构建",
+    "skip": "跳过一步",
+    "cancel": "中止",
+    "attach_build": "回填构建编号",
+    "build_started_but_unused": "构建已触发，没有使用",
+    "ingest_and_seal": "上传中转站并封版",
+    "approve": "放行",
+    "approve_and_publish": "放行并推送",
+    "approve_denied": "放行被拒绝",
+    "set_credential": "录入凭据",
+    "token_scope_warning": "令牌权限提醒",
+    "judge_mode": "改判断方式",
+    "judge_mode_denied": "改判断方式被拒绝",
+    "judge_answer": "记录判断",
+    "judge_exam": "陪跑对答案",
+    "two_person_approval_on": "打开双人放行",
+    "two_person_approval_off": "关闭双人放行",
+    "two_person_approval_denied": "改双人放行被拒绝",
+    "connect": "生成连接码",
+    "disconnect": "断开助手",
+    "adopt": "启用录制的流程",
+    "sign_in": "打开网站登录",
+    "record": "录制怎么查",
+    "check": "重做一遍核对",
+    "query": "查清单",
+    "sign_in_done": "登录完成",
+    "record_done": "录制完成",
+    "check_done": "核对完成",
+    "query_done": "查清单完成",
+    "sign_in_failed": "登录没有做成",
+    "record_failed": "录制没有做成",
+    "check_failed": "核对没有做成",
+    "query_failed": "查清单没有做成",
 }
 
 #: Reasons to stop that are part of the plan: nothing went wrong.
@@ -109,26 +167,18 @@ YOUR_TURN = {
     SENT_BACK: "已退回，等人改正",
 }
 
-PIPELINE_STAGES: list[tuple[str, str]] = [
-    (Stage.DRAFT.value, "草稿"),
-    (Stage.COLLECT_PLAN.value, "采集计划"),
-    (Stage.CHECK_MATERIALS.value, "核对材料"),
-    (Stage.BUILD.value, "构建"),
-    (Stage.PACKAGE.value, "打包"),
-    (Stage.INGEST.value, "入库封包"),
-    (Stage.PENDING_APPROVAL.value, "待放行"),
-    (Stage.PUBLISHING.value, "发布中"),
-    (Stage.PUBLISHED.value, "已完成"),
-]
+PIPELINE_STAGES: list[tuple[str, str]] = list(STEP_NAMES.items())
 
 SYSTEM_LABELS: dict[str, str] = {
     "asset_platform": "资产平台（只读）",
     "code_repo": "代码仓库（只读）",
     "build_platform": "构建平台",
-    "version_relay": "VersionRelay 网关",
+    "version_relay": "版本中转站",
     "model_primary": "判断模型主用密钥（地址写在配置文件里）",
     "model_backup": "判断模型备用密钥（地址写在配置文件里）",
 }
+
+ROLE_NAMES = {"operator": "操作员", "approver": "放行人", "admin": "系统管理员"}
 
 JUDGE_MODE_LABELS: dict[str, str] = {
     JudgeMode.MANUAL.value: "人工",
@@ -351,6 +401,35 @@ def _local_time(stamp: str) -> str:
         return stamp
 
 
+def _plain(text: str) -> str:
+    """The name people know for a step, where a message has the one the program uses."""
+    return re.sub(r"步骤 ([A-Z_]+)", lambda m: f"“{STAGE_LABELS[m[1]]}”" if m[1] in STAGE_LABELS else m[0], text)
+
+
+def _audit_word(word: str) -> str:
+    """What was recorded, in the words of the pages; a word without a translation stays as it is."""
+    # An order stops both for a failure and because a person is to do the next thing.
+    names = STAGE_LABELS | {Stage.NEEDS_ACTION.value: "停下"}
+    return AUDIT_WORDS.get(word) or " → ".join(names.get(part, part) for part in word.split("->"))
+
+
+def _build_no(version_name: str) -> tuple[str, str]:
+    """The end of a version name, by which people tell versions apart: ("B44.", "01"), ("", "B44").
+
+    ("", "") when the name has no such end; the page then shows the whole name instead.
+    """
+    _, _, end = version_name.rpartition("_")
+    if "_" not in version_name or not 0 < len(end) <= 12:
+        return "", ""
+    head, dot, tail = end.rpartition(".")
+    return head + dot, tail
+
+
+def _wants_page(request: Request) -> bool:
+    """Whether a person opened this address in a browser, and not a script or the helper."""
+    return request.method == "GET" and not request.url.path.startswith("/api/") and "text/html" in request.headers.get("accept", "")
+
+
 def create_app(config: PilotConfig | None = None) -> FastAPI:
     cfg = config or PilotConfig()
     services = PilotServices(cfg)
@@ -361,6 +440,10 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
 
     templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
     templates.env.filters["local_time"] = _local_time
+    templates.env.filters["build_no"] = _build_no
+    templates.env.filters["plain"] = _plain
+    templates.env.filters["audit_word"] = _audit_word
+    templates.env.globals["role_names"] = ROLE_NAMES
     static_dir = WEB_DIR / "static"
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -434,9 +517,24 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         )
     )
 
+    def problem_page(request: Request, status: int, title: str, detail: str) -> HTMLResponse:
+        sess = services.auth.get_session(request.cookies.get(SESSION_COOKIE_NAME))
+        page = templates.env.get_template("problem.html").render(session=sess, title=title, detail=detail)
+        return HTMLResponse(content=page, status_code=status)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_problem(request: Request, exc: StarletteHTTPException) -> Response:
+        if not _wants_page(request):
+            return await http_exception_handler(request, exc)
+        if exc.status_code == 404:
+            return problem_page(request, 404, "没有这个页面", "网址可能抄错了，或者这张发版单不在这个平台上。")
+        return problem_page(request, exc.status_code, "打不开这个页面", str(exc.detail))
+
     @app.exception_handler(Exception)
-    async def sanitized_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    async def sanitized_exception_handler(request: Request, exc: Exception) -> Response:
         msg = services.redactor.redact(str(exc), scrub_paths=True)
+        if _wants_page(request):
+            return problem_page(request, 500, "平台出错了", f"刷新一次；还是这样就把这句话发给管理员：{msg}")
         return JSONResponse(status_code=500, content={"code": "INTERNAL_ERROR", "message": msg})
 
     @app.get("/health")

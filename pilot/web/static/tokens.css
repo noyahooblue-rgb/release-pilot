@@ -1,215 +1,369 @@
+/* ==========================================================================
+   VersionRelay 设计 token · v1（对应《UI 设计方案 v1.1》§2）
+   --------------------------------------------------------------------------
+   主题切换方式
+   1. 默认跟随系统：<html> 上不写 data-theme，由 prefers-color-scheme 决定。
+   2. 手动切换：在 <html> 上写 data-theme="light" 或 data-theme="dark"，
+      优先级高于系统设置。选择存 localStorage（键 vr-theme），读写失败静默忽略。
+   3. 防闪烁：正式页面在 <head> 最前面用一小段内联脚本先写 data-theme，
+      再加载样式（见 design-notes.md「给实现方的提醒」）。
+   色值分两类
+   - c-*   原色：色点、图标、胶囊底色（按比例淡化）、进度条、描边。保持 v1.1 原值。
+   - ink-* 文字色：同色系加深（浅色）或提亮（深色），保证在卡片和淡色胶囊上达到
+           WCAG AA（≥ 4.5:1）。v1.1 原色直接当文字用时有几种达不到，故新增。
+   新增或改动的 token 在 design-notes.md 的对照表里逐条列出。
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* 品牌与状态原色（v1.1 原值） */
+  --c-primary: #1A6DF0;
+  --c-sealed: #34C759;        /* 已封版 / 成功 */
+  --c-pending: #FF9500;       /* 未封版 / 待处理 / 待重传 / 部分完成 */
+  --c-progress: #32ADE6;      /* 进行中 */
+  --c-uploaded: #5856D6;      /* 已上传 JFrog */
+  --c-danger: #FF3B30;        /* 失败 / 危险 / 需先清理远端 */
+  --c-kind-formal: #1A6DF0;   /* 正式版本 */
+  --c-kind-feature: #00C7BE;  /* 功能版本 */
+  /* 新增原色 */
+  --c-extra: #FFCC00;         /* 清单外：有清单外文件（上传后核对兜底） */
+  --c-legacy: #8E8AB8;        /* 旧版封版（试用数据），灰紫 */
+  --c-idle: #7F8DAE;          /* 未上传 / 未开始，带蓝调的灰，不用中性灰 */
+
+  /* 文字色（新增，AA） */
+  --ink-primary: #0A55CC;
+  --ink-sealed: #1A7535;
+  --ink-pending: #9A4D00;
+  --ink-progress: #006A94;
+  --ink-uploaded: #4A48C4;
+  --ink-danger: #B92318;
+  --ink-kind-formal: #0A55CC;
+  --ink-kind-feature: #00756F;
+  --ink-extra: #7A5A00;
+  --ink-legacy: #5B5788;
+  --ink-idle: #4B597A;
+
+  /* 按钮实底（白字 ≥ 4.5:1） */
+  --btn-primary-bg: #0A5FE0;
+  --btn-primary-bg-hover: #0952C4;
+  --btn-primary-bg-active: #0747AB;
+  --btn-danger-bg: #C9281D;
+  --btn-danger-bg-hover: #AE2118;
+  --on-accent: #FFFFFF;
+
+  /* 表面 */
+  --bg-page: #FFFFFF;
+  --bg-card: #F3F6FD; --bg-tint: #F3F6FD;
+  --bg-card-sub: #FFFFFF;      /* 卡片内的次级区块，带蓝调 */
+  --bg-elevated: #FFFFFF;      /* sheet / 弹窗实底（玻璃退回时用） */
+  --bg-input: #FFFFFF;
+  --bg-hover: rgba(10, 95, 224, .07);
+  --bg-pressed: rgba(10, 95, 224, .13);
+  --bg-selected: rgba(10, 95, 224, .10);
+  --line: rgba(20, 45, 110, .10);
+  --line-strong: rgba(20, 45, 110, .24);
+
+  --text-1: #0D1B3E;
+  --text-2: #55627F;           /* v1.1 为 #6B7280，在页面底色上只有 4.4:1，微调加深并带蓝调 */
+  --text-3: #64708C;           /* 占位符、禁用文字（不承载必读信息） */
+  --scrim: rgba(8, 18, 48, .50);
+
+  /* 日志面板（深色玻璃底，两套主题都用深底） */
+  --log-bg: rgba(16, 20, 32, .88);
+  --log-text: #D7DDEC;
+  --log-dim: #9AA3B8;
+
+  /* 文件类型图标色（v1.1 原值 + 文件夹新增） */
+  --file-zip: #AF52DE;
+  --file-doc: #007AFF;
+  --file-xls: #1F8A3D;
+  --file-pdf: #DE2E24;
+  --file-other: #1278AC;
+  --file-folder: #A37410;
+
+  --shadow-float: 0 12px 32px rgba(10, 25, 70, .16), 0 0 0 1px rgba(20, 45, 110, .08);
+  --shadow-dialog: 0 30px 80px rgba(8, 18, 48, .34);
+  --tint-1: #E4EEFF;
+  --tint-2: #E0F4F2;
+  --tint-3: #EEEAFF;
+  --bg-strip: #0D1B3E;
+  --on-strip: #FFFFFF;
+  --on-strip-2: #B9C6E6;
+  --focus-ring: 0 0 0 3px rgba(0, 122, 255, .38);
+  /* 头像首字与步骤条圆点专用色（对比度口径）：白字/图形须
+     ≥4.5 / ≥3:1，原色 c-uploaded→c-primary 渐变与 c-sealed/c-pending
+     实底均不达标，故单设 token，值由 tools/contrast/check_contrast.py 实测达标。 */
+  --avatar-1: #4A48C4;
+  --avatar-2: #005FC7;
+  --step-done-bg: #1A7535;
+  --step-done-fg: #FFFFFF;
+  --step-cur-bg: #0066D6;
+  --step-part-bg: #9A4D00;
+  --step-part-fg: #FFFFFF;
+  --step-todo-ring: #4F5B70;
+}
+
+[data-theme="dark"] {
+  /* @dark-start */
+  color-scheme: dark;
+
+  --c-primary: #4C93FF;
+  --c-sealed: #30D158;
+  --c-pending: #FF9F0A;
+  --c-progress: #64D2FF;
+  --c-uploaded: #5E5CE6;
+  --c-danger: #FF453A;
+  --c-kind-formal: #4C93FF;
+  --c-kind-feature: #63E6E2;
+  --c-extra: #FFD60A;
+  --c-legacy: #A19DCC;
+  --c-idle: #8C9ABD;
+
+  --ink-primary: #7DB2FF;
+  --ink-sealed: #30D158;
+  --ink-pending: #FF9F0A;
+  --ink-progress: #64D2FF;
+  --ink-uploaded: #A09EFF;     /* #5E5CE6 在深色卡片上只有约 3:1，提亮 */
+  --ink-danger: #FF6961;
+  --ink-kind-formal: #7DB2FF;
+  --ink-kind-feature: #63E6E2;
+  --ink-extra: #FFD60A;
+  --ink-legacy: #BDB9E6;
+  --ink-idle: #AEBAD6;
+
+  --btn-primary-bg: #1F69E6;   /* #0A84FF 配白字只有 3.6:1，按钮底加深 */
+  --btn-primary-bg-hover: #2A70E4;
+  --btn-primary-bg-active: #1A5CCB;
+  --btn-danger-bg: #D9352B;
+  --btn-danger-bg-hover: #DA372C;
+  --on-accent: #FFFFFF;
+
+  --bg-page: #0A1022;
+  --bg-card: #141C33; --bg-tint: #141C33;
+  --bg-card-sub: #0E152A;
+  --bg-elevated: #18213B;
+  --bg-input: #0C1326;
+  --bg-hover: rgba(125, 178, 255, .09);
+  --bg-pressed: rgba(125, 178, 255, .16);
+  --bg-selected: rgba(125, 178, 255, .15);
+  --line: rgba(150, 180, 255, .13);
+  --line-strong: rgba(150, 180, 255, .28);
+
+  --text-1: #EEF3FF;
+  --text-2: #A9B5D3;           /* v1.1 为 #A1A1AA（中性锌灰），改为带蓝调 */
+  --text-3: #93A0C0;
+  --scrim: rgba(2, 5, 16, .68);
+
+  --log-bg: rgba(10, 12, 20, .78);
+  --log-text: #D7DDEC;
+  --log-dim: #9AA3B8;
+
+  --file-zip: #BF5AF2;
+  --file-doc: #0A84FF;
+  --file-xls: #30D158;
+  --file-pdf: #FF453A;
+  --file-other: #64D2FF;
+  --file-folder: #FFC24D;
+
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, .5), 0 0 0 1px rgba(150, 180, 255, .16);
+  --shadow-dialog: 0 30px 80px rgba(0, 0, 0, .6), 0 0 0 1px rgba(150, 180, 255, .14);
+  --tint-1: #152649;
+  --tint-2: #11303A;
+  --tint-3: #231F4A;
+  --bg-strip: #1B2B57;
+  --on-strip: #FFFFFF;
+  --on-strip-2: #BFCBEA;
+  --focus-ring: 0 0 0 3px rgba(77, 163, 255, .50);
+  /* 头像/步骤条专用色（同浅色块说明） */
+  --avatar-1: #4A48C4;
+  --avatar-2: #0060C9;
+  --step-done-bg: #30D158;
+  --step-done-fg: #0C2B14;
+  --step-cur-bg: #0A6FE0;
+  --step-part-bg: #FF9F0A;
+  --step-part-fg: #3D2700;
+  --step-todo-ring: #A9B3C7;
+  /* @dark-end */
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    /* 与 [data-theme="dark"] 完全相同，由 build.py 自动复制，勿手改 */
+    color-scheme: dark;
+
+    --c-primary: #4C93FF;
+    --c-sealed: #30D158;
+    --c-pending: #FF9F0A;
+    --c-progress: #64D2FF;
+    --c-uploaded: #5E5CE6;
+    --c-danger: #FF453A;
+    --c-kind-formal: #4C93FF;
+    --c-kind-feature: #63E6E2;
+    --c-extra: #FFD60A;
+    --c-legacy: #A19DCC;
+    --c-idle: #8C9ABD;
+
+    --ink-primary: #7DB2FF;
+    --ink-sealed: #30D158;
+    --ink-pending: #FF9F0A;
+    --ink-progress: #64D2FF;
+    --ink-uploaded: #A09EFF;     /* #5E5CE6 在深色卡片上只有约 3:1，提亮 */
+    --ink-danger: #FF6961;
+    --ink-kind-formal: #7DB2FF;
+    --ink-kind-feature: #63E6E2;
+    --ink-extra: #FFD60A;
+    --ink-legacy: #BDB9E6;
+    --ink-idle: #AEBAD6;
+
+    --btn-primary-bg: #1F69E6;   /* #0A84FF 配白字只有 3.6:1，按钮底加深 */
+    --btn-primary-bg-hover: #2A70E4;
+    --btn-primary-bg-active: #1A5CCB;
+    --btn-danger-bg: #D9352B;
+    --btn-danger-bg-hover: #DA372C;
+    --on-accent: #FFFFFF;
+
+    --bg-page: #0A1022;
+    --bg-card: #141C33; --bg-tint: #141C33;
+    --bg-card-sub: #0E152A;
+    --bg-elevated: #18213B;
+    --bg-input: #0C1326;
+    --bg-hover: rgba(125, 178, 255, .09);
+    --bg-pressed: rgba(125, 178, 255, .16);
+    --bg-selected: rgba(125, 178, 255, .15);
+    --line: rgba(150, 180, 255, .13);
+    --line-strong: rgba(150, 180, 255, .28);
+
+    --text-1: #EEF3FF;
+    --text-2: #A9B5D3;           /* v1.1 为 #A1A1AA（中性锌灰），改为带蓝调 */
+    --text-3: #93A0C0;
+    --scrim: rgba(2, 5, 16, .68);
+
+    --log-bg: rgba(10, 12, 20, .78);
+    --log-text: #D7DDEC;
+    --log-dim: #9AA3B8;
+
+    --file-zip: #BF5AF2;
+    --file-doc: #0A84FF;
+    --file-xls: #30D158;
+    --file-pdf: #FF453A;
+    --file-other: #64D2FF;
+    --file-folder: #FFC24D;
+
+    --shadow-float: 0 12px 32px rgba(0, 0, 0, .5), 0 0 0 1px rgba(150, 180, 255, .16);
+    --shadow-dialog: 0 30px 80px rgba(0, 0, 0, .6), 0 0 0 1px rgba(150, 180, 255, .14);
+    --tint-1: #152649;
+    --tint-2: #11303A;
+    --tint-3: #231F4A;
+    --bg-strip: #1B2B57;
+    --on-strip: #FFFFFF;
+    --on-strip-2: #BFCBEA;
+    --focus-ring: 0 0 0 3px rgba(77, 163, 255, .50);
+  /* 头像/步骤条专用色（同浅色块说明） */
+  --avatar-1: #4A48C4;
+  --avatar-2: #0060C9;
+  --step-done-bg: #30D158;
+  --step-done-fg: #0C2B14;
+  --step-cur-bg: #0A6FE0;
+  --step-part-bg: #FF9F0A;
+  --step-part-fg: #3D2700;
+  --step-todo-ring: #A9B3C7;
+  
+  }
+}
+
+/* 与主题无关的 token */
 :root {
-  --bg: #f5f7fa;
-  --surface: #ffffff;
-  --surface-subtle: #f8fafc;
-  --ink: #0f172a;
-  --ink-soft: #475569;
-  --accent: #0066cc;
-  --accent-hover: #0052a3;
-  --accent-soft: #e8f2fc;
-  --ok: #15803d;
-  --ok-soft: #dcfce7;
-  --warn: #b45309;
-  --warn-soft: #fef3c7;
-  --danger: #b91c1c;
-  --danger-soft: #fee2e2;
-  --border: #e2e8f0;
-  --radius: 14px;
-  --radius-sm: 10px;
-  --shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 4px 14px rgba(15, 23, 42, 0.04);
+  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI",
+               "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Noto Sans Mono",
+               "DejaVu Sans Mono", "Microsoft YaHei UI", monospace;
+
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-15: 15px;   /* 正文 */
+  --fs-17: 17px;
+  --fs-22: 22px;
+  --fs-28: 28px;
+  --fs-h1: clamp(30px, 4.2vw, 44px);   /* 页标题，全站同一字号 */
+  --fs-num: clamp(56px, 6vw, 72px);    /* 最新版大号数字 */
+  --lh-tight: 1.3;
+  --lh: 1.5;
+  --fw-regular: 400;
+  --fw-medium: 600;    /* 微软雅黑只有常规和加粗两档，500 会落回常规，全站只用两档 */
+  --fw-semibold: 600;
+
+  --r-card: 24px;
+  --r-ctl: 14px;
+  --r-pill: 999px;
+  --r-sheet: 28px;   /* 新增：sheet 顶部圆角 */
+  --r-sm: 6px;       /* 新增：复选框、小图标底 */
+  --r-tile: 14px;    /* 新增：分类色图标块 */
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+
+  --ctl-h: 40px;     /* 控件高度，最小点击区 32px 以上 */
+  --ctl-h-sm: 34px;
+  --topbar-h: 60px;
+  --content-max: 1080px;
+
+  /* ---------- 动效（见 motion.md）----------
+     时长按「变化的尺度」分四级；退出比进入快约 30%。
+     曲线：进入 = 减速落定；退出 = 加速离开；移动 = 两端在屏内的位移（FLIP）；
+     弹簧 = 只给 sheet 与抽屉入场，用 CSS linear() 画的轻弹簧（约 3% 过冲），不支持时退回进入曲线。 */
+  --dur-micro: 120ms;      /* 按下、悬停 */
+  --dur-micro-out: 90ms;
+  --dur-s: 200ms;          /* 勾选、胶囊、数字、图标替换、提示气泡 */
+  --dur-s-out: 140ms;
+  --dur-m: 280ms;          /* 卡片、抽屉、展开收起、列表补位 */
+  --dur-m-out: 200ms;
+  --dur-l: 360ms;          /* sheet、页面切换 */
+  --dur-l-out: 250ms;
+  --dur-progress: 250ms;   /* 进度与数值：最多每 250ms 更新一次，过渡同长 */
+  --dur-draw: 260ms;       /* 对勾描边绘出 */
+
+  --ease-enter: cubic-bezier(.2, .8, .2, 1);
+  --ease-exit: cubic-bezier(.4, 0, 1, 1);
+  --ease-move: cubic-bezier(.3, 0, .2, 1);
+  --ease-spring: var(--ease-enter);
+  --ease-linear: linear;
+
+  --delay-tip: 350ms;      /* 悬停多久出提示 */
+  --delay-loading: 300ms;  /* 超过多久才显示加载态（150ms 内完成的操作永远看不到加载态） */
+
+    --press: .98;            /* 卡片、行按下缩放 */
+  --press-btn: .97;        /* 按钮按下缩放 */
+  --enter-scale: .98;      /* 浮层入场起始缩放 */
 }
 
-* { box-sizing: border-box; }
-
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
-  background: var(--bg);
-  color: var(--ink);
-  line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
+/* 轻弹簧：支持 linear() 时替换（Chrome 113+） */
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spring: linear(0, .06 2.5%, .23 6%, .5 12%, .74 19%, .9 27%, .98 35%, 1.022 44%, 1.032 52%, 1.024 62%, 1.008 76%, 1);
+  }
 }
 
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-
-.topbar {
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--border);
-  padding: 12px 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  position: sticky;
-  top: 0;
-  z-index: 20;
+/* 减少动态效果：位移、缩放归零，只保留淡入淡出 */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --press: 1; --press-btn: 1; --enter-scale: 1;
+    --ease-spring: var(--ease-enter);
+    /* 主要过渡归零/即时（motion.md §5）：微交互、勾选、菜单、卡片
+       等时长令牌全部归零；--dur-l 系列保留，只给 sheet/弹窗的
+       纯淡入淡出用（app.css 的 reduce 块单独重述）。走查 F3 曾
+       测得按钮过渡在 reduce 下仍为 0.12s（--dur-micro 未收敛）。 */
+    --dur-micro: 0ms; --dur-micro-out: 0ms;
+    --dur-s: 0ms; --dur-s-out: 0ms;
+    --dur-m: 0ms; --dur-m-out: 0ms;
+    --dur-progress: 0ms; --dur-draw: 0ms;
+  }
 }
-
-.brand-group { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
-.brand { font-size: 17px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; }
-.nav-links { display: flex; gap: 14px; font-size: 14px; }
-.nav-links a { color: var(--ink-soft); font-weight: 500; padding: 4px 8px; border-radius: 8px; }
-.nav-links a.active, .nav-links a:hover { color: var(--accent); background: var(--accent-soft); text-decoration: none; }
-.user-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-.container { max-width: 1080px; margin: 0 auto; padding: 22px 16px 40px; }
-
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 18px;
-}
-
-.stat-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 14px 16px;
-  box-shadow: var(--shadow);
-}
-.stat-label { font-size: 12px; color: var(--ink-soft); }
-.stat-value { font-size: 24px; font-weight: 700; margin-top: 2px; color: var(--ink); }
-
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 18px;
-  box-shadow: var(--shadow);
-  margin-bottom: 16px;
-}
-
-.card h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
-.card h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
-
-.order-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
-  margin-bottom: 10px;
-}
-.order-row:last-child { margin-bottom: 0; }
-.order-meta { font-size: 13px; color: var(--ink-soft); margin-top: 3px; }
-.order-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-.badge {
-  display: inline-block;
-  padding: 2px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.badge-warn { background: var(--warn-soft); color: var(--warn); }
-.badge-ok { background: var(--ok-soft); color: var(--ok); }
-.badge-danger { background: var(--danger-soft); color: var(--danger); }
-
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: var(--radius-sm);
-  padding: 8px 14px;
-  font-size: 14px;
-  font-weight: 600;
-  background: var(--accent);
-  color: #ffffff;
-  cursor: pointer;
-}
-.btn:hover { background: var(--accent-hover); text-decoration: none; }
-.btn-secondary { background: #e2e8f0; color: var(--ink); }
-.btn-secondary:hover { background: #cbd5e1; }
-.btn-danger { background: var(--danger); color: #ffffff; }
-.btn-danger:hover { background: #991b1b; }
-.btn-sm { padding: 5px 11px; font-size: 13px; }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
-.form-inline { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-.input {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 12px;
-  font-size: 14px;
-  color: var(--ink);
-  background: #ffffff;
-  min-width: 200px;
-}
-.input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-
-.stepper {
-  display: flex;
-  gap: 8px;
-  overflow-x: auto;
-  padding-bottom: 6px;
-}
-.step-pill {
-  flex: 0 0 auto;
-  padding: 6px 12px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  color: var(--ink-soft);
-}
-.step-pill.current {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
-}
-
-.alert {
-  border-radius: var(--radius-sm);
-  padding: 12px 14px;
-  margin-bottom: 12px;
-  font-size: 14px;
-}
-.alert-danger { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
-.alert-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
-.alert-ok { background: var(--ok-soft); color: var(--ok); border: 1px solid #bbf7d0; }
-
-.table-wrap { overflow-x: auto; }
-table.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-table.data-table th, table.data-table td {
-  text-align: left;
-  padding: 9px 10px;
-  border-bottom: 1px solid var(--border);
-}
-table.data-table th { color: var(--ink-soft); font-weight: 600; background: var(--surface-subtle); }
-
-.toast { font-size: 13px; margin-top: 8px; min-height: 20px; color: var(--ink-soft); }
-.data-table .toast:empty { min-height: 0; margin: 0; }
-.toast.error { color: var(--danger); }
-.toast.ok { color: var(--ok); }
-
-@media (max-width: 720px) {
-  .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .order-row { flex-direction: column; align-items: flex-start; }
-  .topbar { flex-direction: column; align-items: flex-start; }
-  .container { padding: 14px 12px 28px; }
-}
-
-.card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-.manual-form { display: grid; gap: 12px; }
-.manual-form label { display: grid; gap: 6px; font-size: 13px; color: var(--ink-soft); }
-.manual-form label.check { display: flex; align-items: center; color: var(--ink); }
-.manual-form textarea.input { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
-.manual-form fieldset { display: grid; gap: 12px; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.manual-form legend { padding: 0 6px; font-weight: 600; }
-.letters { display: flex; gap: 12px; align-items: center; margin: 0; padding: 0; border: 0; }
-.letters legend { float: left; padding: 0; color: var(--ink-soft); }
-.letters .check { display: flex; gap: 6px; align-items: center; }
-.guide { margin: 0; padding-left: 22px; display: grid; gap: 10px; }
-.guide li.next { color: var(--ink-soft); }
-summary { cursor: pointer; }
-summary h3 { display: inline; }

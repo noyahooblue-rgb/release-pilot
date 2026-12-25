@@ -206,8 +206,9 @@ def fill_precheck(bundle: Path) -> None:
         shutil.copytree(source / "pilot" / "precheck", app / "precheck")
         shutil.copyfile(source / "pilot" / "__init__.py", app / "__init__.py")
         (app / "web" / "static").mkdir(parents=True)
-        style = Path("web", "static", "tokens.css")
-        shutil.copyfile(source / "pilot" / style, app / style)
+        for name in ("tokens.css", "app.css", "icons.svg"):  # what precheck/report.py puts in its page
+            style = Path("web", "static", name)
+            shutil.copyfile(source / "pilot" / style, app / style)
         shutil.copytree(source / "packaging" / "precheck", bundle, dirs_exist_ok=True)
     (bundle / "出包前检查.bat").write_bytes(PRECHECK_BAT.encode("ascii"))
 

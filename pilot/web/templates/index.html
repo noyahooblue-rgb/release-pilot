@@ -1,110 +1,123 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ReleasePilot 发版工作台</title>
-  <link rel="stylesheet" href="/static/tokens.css">
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand-group">
-      <div class="brand">ReleasePilot 发版工作台</div>
-      <nav class="nav-links">
-        <a href="/" class="active">发版单</a>
-        <a href="/helper">浏览器助手</a>
-        <a href="/settings">凭据与审计</a>
-      </nav>
-    </div>
-    <div class="user-bar">
-      {% if session %}
-        <span class="badge">{{ session.username }}（{{ session.role }}）</span>
-        <button id="rp-logout-btn" class="btn btn-secondary btn-sm" type="button">退出</button>
-      {% else %}
-        <span class="badge badge-warn">未登录</span>
-      {% endif %}
-    </div>
-  </header>
-
-  <main class="container">
-    {% if not session %}
-      <section class="card" id="rp-login-section">
-        <h2>登录发版工作台</h2>
-        <form id="rp-login-form" class="form-inline">
-          <input id="rp-login-user" class="input" type="text" placeholder="用户名" autocomplete="username" required>
-          <input id="rp-login-pass" class="input" type="password" placeholder="密码" autocomplete="current-password" required>
-          <button class="btn" type="submit">登录</button>
-        </form>
-        <div id="rp-login-toast" class="toast"></div>
-      </section>
-    {% endif %}
-
-    <section class="stats-grid" aria-label="发版单概览">
-      <div class="stat-card">
-        <div class="stat-label">全部发版单</div>
-        <div class="stat-value">{{ summary.total }}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">进行中</div>
-        <div class="stat-value">{{ summary.active }}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">等你操作 / 出错停下</div>
-        <div class="stat-value">{{ summary.your_turn }} / {{ summary.failed }}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">待放行 / 已完成</div>
-        <div class="stat-value">{{ summary.pending_approval }} / {{ summary.done }}</div>
-      </div>
-    </section>
-
-    {% if session %}
-      <section class="card" id="rp-create-section">
-        <h2>新建发版单</h2>
-        <form id="rp-create-order-form" class="form-inline">
-          <input id="rp-version-name" class="input" style="flex:1 1 320px" type="text" placeholder="{{ '版本号，不带子版本字母，例如 DEMO-G-APP_V01.1_B44' if shape else '目标版本号，例如 DEMO-G-APP_V01.1Y_B44.10' }}" required>
-          <input id="rp-batch" class="input" type="text" maxlength="128" list="rp-batches" autocomplete="off" placeholder="批次，例如 B44{{ '' if needs_batch else '（可不填）' }}"{% if needs_batch %} required{% endif %}>
-          <datalist id="rp-batches">{% for b in batches %}<option value="{{ b }}"></option>{% endfor %}</datalist>
-          {% if shape %}
-          <fieldset class="letters"><legend>子版本</legend>
-            {% for x in shape.letters %}<label class="check"><input type="checkbox" name="letter" value="{{ x }}" checked> {{ x }}</label>{% endfor %}
-          </fieldset>
-          {% endif %}
-          <button class="btn" type="submit">创建发版单</button>
-        </form>
-        <div id="rp-create-toast" class="toast"></div>
-      </section>
-    {% endif %}
-
-    <section class="card" id="rp-orders-section">
-      <h2>发版单列表</h2>
-      {% if orders %}
-        {% for o in orders %}
-          <article class="order-row" data-order-id="{{ o.id }}">
-            <div>
-              <div>
-                <a href="/orders/{{ o.id }}"><strong>{{ o.version_name }}</strong></a>
-                <span class="badge {{ stage_badge_class(o) }}">{{ stage_label(o) }}</span>
-                {% if tasks_left.get(o.id) %}<span class="badge badge-warn">还有 {{ tasks_left[o.id] }} 件人工事项</span>{% endif %}
-              </div>
-              <div class="order-meta">
-                单号：{{ o.id }} · 创建人：{{ o.created_by }}{% if o.plan.get("batch") %} · 批次：{{ o.plan.batch }}{% endif %} · 更新于 {{ o.updated_at | local_time }}
-              </div>
-              {% if o.stage.value == "NEEDS_ACTION" and o.reason_message %}<div class="order-meta">{{ step_names.get(o.failed_stage, "") }}：{{ o.reason_message | truncate(80) }}</div>{% endif %}
-            </div>
-            <div class="order-actions">
-              <a class="btn btn-secondary btn-sm" href="/orders/{{ o.id }}">查看详情</a>
-              {% if can_approve and o.stage.value == "PENDING_APPROVAL" %}
-                <button class="btn btn-sm rp-approve-btn" data-order-id="{{ o.id }}" data-version-name="{{ o.version_name }}" type="button">放行发布</button>
-              {% endif %}
-            </div>
-          </article>
-        {% endfor %}
-      {% else %}
-        <p style="color:var(--ink-soft);margin:0">当前暂无发版单。</p>
-      {% endif %}
+{% extends "_page.html" %}
+{% from "_ui.html" import icon, big_number, chev %}
+{% set here = "/" %}
+{% block title %}{{ "发版单 · " if session else "登录 · " }}{% endblock %}
+{% block body %}
+{% if not session %}
+  <main class="shell">
+    <section class="login-card" id="rp-login-section" aria-labelledby="login-title">
+      <header>
+        <h1 id="login-title"><span class="brand-mark brand-mark-lg">{{ icon("ship") }}</span>发版工作台</h1>
+        <p class="t13 muted">从汇总单到推送制品库，一步一步带你发完。</p>
+      </header>
+      <form id="rp-login-form">
+        <label class="lf">用户名<span class="field"><input id="rp-login-user" type="text" autocomplete="username" required autofocus></span></label>
+        <label class="lf">密码<span class="field"><input id="rp-login-pass" type="password" autocomplete="current-password" required></span></label>
+        <button class="btn btn-primary" type="submit">登录</button>
+        <div id="rp-login-toast"></div>
+      </form>
     </section>
   </main>
-  <script src="/static/workbench.js"></script>
-</body>
-</html>
+{% else %}
+  <main class="container">
+    <header class="page-head">
+      <div>
+        <h1>发版单</h1>
+        <p class="meta">
+          {% if not orders %}<span>还没有发版单</span>
+          {% else %}
+          <span><b>{{ summary.your_turn }}</b> 张等你操作</span>
+          <span><b>{{ summary.pending_approval }}</b> 张待放行</span>
+          <span><b>{{ summary.failed }}</b> 张出错停下</span>
+          <span><b>{{ summary.active - summary.pending_approval }}</b> 张进行中</span>
+          <span><b>{{ summary.done }}</b> 张已完成</span>
+          {% endif %}
+        </p>
+      </div>
+      <div class="actions"><button id="rp-create-open" class="btn btn-primary" type="button" aria-expanded="{{ 'false' if orders else 'true' }}" aria-controls="rp-create-section">{{ icon("plus") }}新建发版单</button></div>
+    </header>
+
+    <section class="fold" id="rp-create-section" aria-label="新建发版单"{% if orders %} hidden{% endif %}>
+      <form id="rp-create-order-form" class="in" style="padding-top:22px">
+        <div class="line-form">
+          <label class="lf" style="flex:3 1 320px">版本号{{ "，不带子版本字母" if shape }}<span class="field"><input id="rp-version-name" class="mono" type="text" placeholder="{{ '例如 DEMO-G-APP_V01.1_B44' if shape else '例如 DEMO-G-APP_V01.1Y_B44.10' }}" autocomplete="off" spellcheck="false" required></span></label>
+          <label class="lf">批次{{ "" if needs_batch else "（可不填）" }}<span class="field"><input id="rp-batch" type="text" maxlength="128" list="rp-batches" autocomplete="off" placeholder="例如 B44"{% if needs_batch %} required{% endif %}></span></label>
+          <datalist id="rp-batches">{% for b in batches %}<option value="{{ b }}"></option>{% endfor %}</datalist>
+          {% if shape %}
+          <fieldset class="lf" style="flex:0 0 auto"><legend style="padding:0;margin-bottom:6px">子版本</legend>
+            <div class="letters">{% for x in shape.letters %}<label class="check-label"><input type="checkbox" name="letter" value="{{ x }}" checked> {{ x }}</label>{% endfor %}</div>
+          </fieldset>
+          {% endif %}
+        </div>
+        <div class="line-form" style="margin-top:18px">
+          <button class="btn btn-primary" type="submit">创建发版单</button>
+          <button class="btn btn-ghost" id="rp-create-close" type="button">取消</button>
+        </div>
+        <div id="rp-create-toast" style="margin-top:10px"></div>
+      </form>
+    </section>
+    <div id="rp-list-toast"></div>
+
+    {% macro row(o) %}
+      {% set head, tail = o.version_name | build_no %}
+      <article class="lrow" data-order-id="{{ o.id }}">
+        <span class="no">{{ head }}{{ tail }}</span>
+        <div>
+          <a class="fname" href="/orders/{{ o.id }}">{{ o.version_name }}</a>
+          <div class="sub">{{ o.created_by }} 创建{% if o.plan.get("batch") %}，批次 {{ o.plan.batch }}{% endif %}，更新于 {{ o.updated_at | local_time }}</div>
+        </div>
+        <span>
+          {% if tasks_left.get(o.id) %}<span class="cap badge badge-warn">还有 {{ tasks_left[o.id] }} 件人工事项</span>{% endif %}
+          <span class="cap badge {{ stage_badge_class(o) }}">{{ stage_label(o) }}</span>
+        </span>
+        <a class="btn btn-sm" href="/orders/{{ o.id }}">打开</a>
+      </article>
+    {% endmacro %}
+
+    {% set todo = orders | selectattr("stage.value", "in", ["NEEDS_ACTION", "PENDING_APPROVAL"]) | list %}
+    {% set active = orders | rejectattr("stage.value", "in", ["NEEDS_ACTION", "PENDING_APPROVAL", "PUBLISHED", "CANCELLED"]) | list %}
+    {% set ended = orders | selectattr("stage.value", "in", ["PUBLISHED", "CANCELLED"]) | list %}
+
+    {% if todo %}
+    <section class="section" id="rp-orders-section">
+      <div class="section-head"><h2>要处理的</h2><span class="count">{{ todo | length }}</span></div>
+      <div class="cards">
+        {% for o in todo[:6] %}
+        <article class="big" data-order-id="{{ o.id }}">
+          <header><span>{{ step_names.get(o.failed_stage or o.stage.value, "") }}</span><span class="cap badge {{ stage_badge_class(o) }}">{{ stage_label(o) }}</span></header>
+          {{ big_number(o.version_name) }}
+          <div class="sub">{{ o.created_by }} 创建，更新于 {{ o.updated_at | local_time }}</div>
+          {% if o.stage.value == "NEEDS_ACTION" and o.reason_message %}<p class="why" data-tip="{{ o.reason_message | plain }}">{{ o.reason_message | plain }}</p>{% endif %}
+          <div class="foot">
+            {% if can_approve and o.stage.value == "PENDING_APPROVAL" %}
+              <a class="btn btn-primary btn-lg" href="/orders/{{ o.id }}">打开核对</a>
+              <button class="btn btn-lg rp-approve-btn" data-order-id="{{ o.id }}" data-version-name="{{ o.version_name }}" type="button">放行发布</button>
+            {% else %}
+              <a class="btn btn-primary btn-lg" href="/orders/{{ o.id }}">{{ "看看哪里错了" if stage_badge_class(o) == "badge-danger" else "打开" if o.stage.value == "PENDING_APPROVAL" else "去处理" }}</a>
+            {% endif %}
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+      {% if todo | length > 6 %}<div class="rows" style="margin-top:24px">{% for o in todo[6:] %}{{ row(o) }}{% endfor %}</div>{% endif %}
+    </section>
+    {% endif %}
+
+    {% for name, list in [("进行中", active), ("已结束", ended)] if list %}
+    <section class="section">
+      <div class="section-head"><h2>{{ name }}</h2><span class="count">{{ list | length }}</span></div>
+      <div class="rows">{% for o in list %}{{ row(o) }}{% endfor %}</div>
+    </section>
+    {% endfor %}
+    {% if orders | length >= 50 %}<p class="hint" style="margin-top:16px">只列最近的 50 张，更早的没有显示。</p>{% endif %}
+
+    {% if not orders %}
+    <section class="empty">
+      <span class="art">{{ icon("ship") }}</span>
+      <h3>先建第一张发版单</h3>
+      <p>填上版本号，平台会告诉你每一步做什么。</p>
+    </section>
+    {% endif %}
+  </main>
+{% endif %}
+{% endblock %}
