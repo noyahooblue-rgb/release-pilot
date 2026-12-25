@@ -156,6 +156,11 @@ def plan_sent_back(tasks: tuple[HumanTask, ...], plan: dict[str, Any], step: str
     return kept
 
 
+def batch_key(plan: dict[str, Any]) -> str:
+    """The batch is a directory of the relay on Windows, where case does not count."""
+    return str(plan.get("batch", "")).strip().casefold()
+
+
 def list_digest(plan: dict[str, Any]) -> str:
     """Identifies the module list that a build was made from."""
     listed = plan.get("entries", [])

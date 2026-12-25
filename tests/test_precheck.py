@@ -243,6 +243,8 @@ def test_a_table_may_have_the_tasks_above_it() -> None:
     table = read_summary("任务编号：T1,T2\n分支：b\n\n备单号\t模块\nDEMO-1\tdemo-pay\n")
     assert table.by_ticket and table.tasks == ["T1", "T2"] and table.branch == "b"
     assert table.modules == {"demo-pay"} and set(table.tickets) == {"DEMO-1"}
+    with pytest.raises(PrecheckError, match="数据库备单号"):
+        read_summary("任务编号：T1\n数据库备单号：DEMO-5\n备单号\t模块\nDEMO-1\tdemo-pay\n")
 
 
 def test_the_form_of_the_ticket_platform_is_read() -> None:

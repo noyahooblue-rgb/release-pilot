@@ -6,10 +6,12 @@ the formal order takes over the summary and the build number instead of asking f
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 
-from pilot.core.human_steps import list_digest
+from pilot.core.human_steps import batch_key
 from pilot.core.state_machine import Order, OrderStore, Stage
 from pilot.steps.package_release import PackageTemplate
 
@@ -19,21 +21,22 @@ _SPLIT_RE = re.compile(r"[\s,，、;；]+")
 _LIST_KEYS = ("entries", "tickets", "release_tasks", "form", "summary_input")
 
 
-def _batch(order: Order) -> str:
-    """The batch is a directory of the relay on Windows, where case does not count."""
-    return str(order.plan.get("batch", "")).strip().casefold()
+def _list_digest(plan: dict[str, Any]) -> str:
+    """Everything a formal order takes over; the tasks decide which reports it must have."""
+    taken = [plan.get(key) for key in _LIST_KEYS if key != "summary_input"]
+    return hashlib.sha256(json.dumps(taken, sort_keys=True).encode()).hexdigest()
 
 
 def _batch_orders(store: OrderStore, order: Order) -> list[Order]:
     """Other orders of this batch that know what they release, newest first."""
-    batch = _batch(order)
+    batch = batch_key(order.plan)
     return [
         o
         for o in store.list_orders(limit=500)
         if o.id != order.id
         and o.stage != Stage.CANCELLED
         and batch
-        and _batch(o) == batch
+        and batch_key(o.plan) == batch
         and "tickets" in o.plan
         and o.plan.get("entries")
     ]
@@ -70,7 +73,7 @@ def take_over(store: OrderStore, order: Order, later_reason: str = "") -> dict[s
         "formal_version": "",
         "batch_added": {},
         "same_build_as": other.version_name,
-        "taken_list": list_digest(other.plan),
+        "taken_list": _list_digest(other.plan),
         "later_ignored": {"versions": later, "reason": later_reason.strip()[:500]} if later else {},
     }
 
@@ -93,7 +96,8 @@ def build_numbers(order: Order) -> dict[str, str]:
 def refuse_outdated(store: OrderStore, order: Order, ids: dict[str, str] | None = None) -> None:
     """The formal version has to be the very build that people tested as the last functional version.
 
-    That order lives on by itself, so this is asked again before everything that cannot be undone.
+    That order lives on by itself, so this is asked again before everything that cannot be undone. Once the
+    formal version is approved, a functional version opened later does not take that back.
     ``ids``: the numbers a person just typed; otherwise those the order has.
     """
     name = str(order.plan.get("same_build_as", ""))
@@ -104,11 +108,11 @@ def refuse_outdated(store: OrderStore, order: Order, ids: dict[str, str] | None 
         raise ValueError(f"功能版本 {name} 已经中止，或者不再出这个正式版本。请把这张单退回第一步，重新确认清单")
     if other.version_name != name:
         raise ValueError(f"这个正式版本现在由 {other.version_name} 出，不是 {name}。请把这张单退回第一步，重新沿用")
-    if list_digest(other.plan) != order.plan.get("taken_list"):
+    if _list_digest(other.plan) != order.plan.get("taken_list"):
         raise ValueError(f"功能版本 {name} 的清单后来改过，正式版本还是旧的。请把这张单退回第一步，重新沿用")
     known = set(order.plan.get("later_ignored", {}).get("versions", []))
     later = [v for v in later_versions(store, order, other) if v not in known]
-    if later:
+    if later and not order.plan.get("approval"):
         raise ValueError(f"{name} 之后，这个批次又出了 {'、'.join(later)}。请退回第一步，确认正式版本用哪一次构建")
     theirs = build_numbers(other)
     if not theirs:

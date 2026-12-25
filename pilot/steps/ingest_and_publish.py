@@ -598,7 +598,9 @@ def _publish(
                 try:
                     refuse_outdated(store, order)
                 except ValueError as exc:
-                    raise _StopError("BUILD_NOT_SHARED", str(exc), {}) from exc
+                    raise _StopError(
+                        "BUILD_NOT_SHARED", f"还没有推送。{exc}。已经放行的单退不回去，请中止它，再重新开单", {}
+                    ) from exc
             job_id = _request_push(relay, ingest, layer_path, missing if _by_digest(parts[0]) else [])
             store.update_checkpoint(
                 order.id,

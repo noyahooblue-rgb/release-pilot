@@ -250,6 +250,9 @@ def read_summary(text: str) -> Summary:
     fields = _form_fields("\n".join(lines[:header]))
     if header is not None or not fields:
         # A table does not tell the tasks and the branch; they may stand above it like in the form.
+        other = [FORM_LABELS[key] for key in fields if key not in ("tasks", "branch")]
+        if other:
+            raise PrecheckError(f"表格上面只能写任务编号和分支，“{'”“'.join(other)}”请写进表格里")
         tickets = parse_summary("\n".join(lines[header or 0 :]))
         return Summary(
             tickets,

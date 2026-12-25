@@ -34,6 +34,7 @@ from pilot.core.human_steps import (
     MANUAL_STEP,
     SENT_BACK,
     HumanTask,
+    batch_key,
     is_uploaded,
     list_digest,
     next_tasks,
@@ -584,10 +585,9 @@ class OrderStore:
             "WHERE e.action = ? AND e.external_ref = ?",
             (action, ref),
         ).fetchall()
-        batch = str(order.plan.get("batch", ""))
         if any(
             row["version_name"] != order.version_name
-            and (row["version_name"] not in family or str(json.loads(row["plan_json"]).get("batch", "")) != batch)
+            and (row["version_name"] not in family or batch_key(json.loads(row["plan_json"])) != batch_key(order.plan))
             for row in owners
         ):
             raise ValueError(f"构建编号 {ref} 已属于另一张发版单，请重新核对")

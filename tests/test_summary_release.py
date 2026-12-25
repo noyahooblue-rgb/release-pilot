@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from pilot.core.human_steps import (
     result_fillers,
     review_digest,
 )
+from pilot.steps.formal_version import refuse_outdated
 from pilot.steps.package_release import load_package_template, zip_names
 from pilot.steps.summary_plan import (
     DocumentRules,
@@ -571,8 +573,8 @@ class Pair:
         text = text.replace("name: 脚本流水线, when: 数据库", "name: 脚本流水线, when: 数据库, build_id: false")
         release.template.write_text(text, encoding="utf-8")
 
-    def open(self, summary: str) -> tuple[str, str]:
-        functional = self.release.open(BASE)
+    def open(self, summary: str, batch: str = "B44") -> tuple[str, str]:
+        functional = self.release.open(BASE, plan={"batch": batch})
         self.release.fill(functional, "COLLECT_PLAN", summary=summary, formal_version=FORMAL)
         formal = self.release.open(FORMAL)
         self.release.fill(formal, "COLLECT_PLAN", same_build=True, summary="")
@@ -727,6 +729,31 @@ def test_a_changed_list_must_be_taken_over_again(pair: Pair) -> None:
     pair.documents(formal)
     assert "DEMO-2" in release.refused(formal, "BUILD", builds=pair.built(formal, "60"))
     release.fill(formal, "BUILD", builds=pair.built(formal, "60", sql=True))
+
+
+def test_another_task_needs_its_reports_in_the_formal_version_too(pair: Pair) -> None:
+    release = pair.release
+    functional, formal = pair.open(form())
+    pair.build(functional, "50")
+    pair.build(formal, "50")
+    pair.back(functional, "COLLECT_PLAN")
+    release.fill(functional, "COLLECT_PLAN", summary=form(tasks="DEMO-T1,DEMO-T2"), formal_version=FORMAL)
+    pair.checked(formal)
+    pair.site.wait(formal, "INGEST", "BUILD_NOT_SHARED")
+    assert "清单后来改过" in pair.store.get_order(formal).reason_message
+
+
+def test_after_the_approval_a_new_functional_version_does_not_block(pair: Pair) -> None:
+    release = pair.release
+    functional, formal = pair.open(form(), batch="b44")
+    pair.build(functional, "50")
+    pair.build(formal, "50")
+    pair.checked(formal)
+    release.approve_ready(formal)
+    release.fill(release.open(BASE + ".01"), "COLLECT_PLAN", summary=form())
+    assert pair.approve(formal).status_code == 400
+    order = pair.store.get_order(formal)
+    refuse_outdated(pair.store, replace(order, plan={**order.plan, "approval": {"approved_by": "x"}}))
 
 
 def test_a_later_functional_version_is_noticed(pair: Pair) -> None:
