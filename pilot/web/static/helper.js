@@ -1,6 +1,7 @@
 (function () {
   "use strict";
   const { postJson, showToast } = window.rp;
+  const { confirm, busy } = window.ui;
   const toast = document.getElementById("rp-helper-toast");
 
   const area = document.querySelector('#rp-manual-form [data-field="entries"]');
@@ -18,16 +19,15 @@
 
   // Every button and form here does one call and then shows the new state.
   function run(target, action, where) {
+    // What went wrong is shown next to what was pressed.
+    const near = where || target.closest(".section")?.querySelector("[data-said]") || toast;
     target.addEventListener(target.tagName === "FORM" ? "submit" : "click", async (e) => {
       e.preventDefault();
       const button = target.tagName === "FORM" ? target.querySelector('button[type="submit"]') : target;
-      button.disabled = true;
       try {
-        if ((await action()) !== false) reload();
+        if (await busy(button, action)) reload();
       } catch (err) {
-        button.disabled = false;
-        showToast(where || toast, err.message, true);
-        (where || toast).scrollIntoView({ block: "nearest" });
+        showToast(near, err.message, true);
       }
     });
   }
@@ -41,14 +41,13 @@
   if (connect) {
     run(connect, async () => {
       const ask = connect.dataset.confirmText;
-      if (!ask || window.confirm(ask)) {
+      if (!ask || (await confirm({ title: "重新生成连接码", lead: ask, confirmText: "重新生成" }))) {
         const box = document.getElementById("rp-code");
         const { code } = await postJson("/api/helper/connect");
         box.querySelector("input").value = window.location.origin + "#" + code;
         box.hidden = false;
         box.querySelector("input").select();
       }
-      connect.disabled = false;
       return false; // stay: the code is shown only once
     });
   }
@@ -78,8 +77,8 @@
 
   const fill = document.getElementById("rp-use-draft");
   if (fill) {
-    fill.addEventListener("click", () => {
-      if (area.value.trim() && !window.confirm("表格里已有内容，用助手查到的替换吗？")) return;
+    fill.addEventListener("click", async () => {
+      if (area.value.trim() && !(await confirm({ title: "替换表格里的内容", lead: "表格里已有内容，会换成助手查到的。", confirmText: "替换" }))) return;
       area.value = document.getElementById("rp-draft").value;
       const box = document.getElementById("rp-draft-check");
       const tick = box.querySelector("input[type=checkbox]");

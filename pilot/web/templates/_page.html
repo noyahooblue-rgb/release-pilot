@@ -1,0 +1,37 @@
+{% from "_ui.html" import icon %}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %}发版工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230A5FE0'/%3E%3Cpath d='M12 5v9m0-9L8.8 8.2M12 5l3.2 3.2M6.5 18.5h11' stroke='white' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <script>try{var t=localStorage.getItem("vr-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
+  <link rel="stylesheet" href="/static/tokens.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+{% if session %}
+  <header class="topbar">
+    <div class="container">
+      <a class="brand" href="/"><span class="brand-mark">{{ icon("ship") }}</span><span class="brand-txt">发版工作台</span></a>
+      <nav class="nav" aria-label="主导航">
+        {% for href, name in [("/", "发版单"), ("/helper", "浏览器助手"), ("/settings", "凭据与审计")] %}<a href="{{ href }}"{% if here == href %} aria-current="page"{% endif %}>{{ name }}</a>{% endfor %}
+      </nav>
+      <button id="btn-theme" class="btn btn-ghost btn-sm btn-icon" type="button" aria-label="切换深浅色">{{ icon("moon") }}</button>
+      <div class="menu-wrap">
+        <button class="user-chip" type="button" data-menu="user-menu" aria-haspopup="true" aria-expanded="false"><span class="avatar" aria-hidden="true">{{ session.username[:1] | upper }}</span>{{ session.username }}{{ icon("chev-down", "i-sm") }}</button>
+        <div class="menu" id="user-menu">
+          <div class="menu-head"><b>{{ session.username }}</b><span>{{ role_names.get(session.role, session.role) }}</span></div>
+          <button id="rp-logout-btn" type="button">{{ icon("exit") }}退出登录</button>
+        </div>
+      </div>
+    </div>
+  </header>
+{% endif %}
+{% block body %}{% endblock %}
+  <script src="/static/ui.js"></script>
+  <script src="/static/workbench.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,12 @@
+{# 全站共用的小块。规则见 docs/design-system.md #}
+{% macro icon(name, cls="") %}<svg class="i {{ cls }}" aria-hidden="true"><use href="/static/icons.svg#{{ name }}"></use></svg>{% endmacro %}
+
+{% macro banner(tone, title="", icon_name="") %}<div class="banner" data-tone="{{ tone }}">{{ icon(icon_name or {"danger": "alert-circle", "pending": "alert-circle", "sealed": "check-circle"}.get(tone, "info-circle")) }}<div>{{ caller() }}</div></div>{% endmacro %}
+
+{# 版本号最后一段放大：B44.01 显示成 B44. 和 01 #}
+{% macro big_number(name) %}{% set head, tail = name | build_no %}{% if tail %}<div class="n">{% if head %}<small>{{ head }}</small>{% endif %}{{ tail }}</div><div class="full">{{ name }}</div>{% else %}<div class="n is-text">{{ name }}</div>{% endif %}{% endmacro %}
+
+{% macro pick_file(label, accept=".zip", letter=None, multiple=False) %}<div class="file-pick"><label class="btn btn-sm">{{ "选择文件" if multiple else "选择 zip" }}<input type="file"{% if accept %} accept="{{ accept }}"{% endif %}{% if letter is not none %} data-letter="{{ letter }}"{% endif %}{% if multiple %} multiple{% endif %} aria-label="{{ label }}"></label><span class="nm">或拖到这里</span></div>{% endmacro %}
+
+{# 正文放在 summary 里的折叠块 #}
+{% macro chev() %}{{ icon("chev", "i-sm chev") }}{% endmacro %}
