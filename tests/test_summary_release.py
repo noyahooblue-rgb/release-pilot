@@ -351,7 +351,8 @@ def test_a_rejected_round_must_leave_the_relay_first(release: SummaryRelease) ->
     again["source"]["build_id"], again["script"]["build_id"] = "91", "92"
     release.fill(oid, "BUILD", builds=again)
     release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
-    assert VY in release.store.get_order(oid).reason_message and not relay.sealed
+    message = release.store.get_order(oid).reason_message
+    assert all(v in message for v in (VY, VO, VM)) and "这 3 个版本目录" in message and not relay.sealed
 
     relay.stored.clear()  # a person removed the three directories
     release.retry(oid)

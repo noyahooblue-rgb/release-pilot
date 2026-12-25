@@ -7,6 +7,8 @@
   stage that waits for a person (PENDING_APPROVAL, NEEDS_ACTION) or a terminal stage.
 - Exceptions from a step never escape: the order goes to NEEDS_ACTION with the reason
   redacted. Side-effecting calls are never retried automatically.
+- A database error never ends the work silently: the store call (never the step) is tried again
+  until it works or the service stops, because an order left in a running stage has no button.
 - Credentials are read through a CredentialProvider right before a step builds its client.
 """
 
@@ -15,15 +17,27 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
-from pilot.core.state_machine import Order, OrderStore, Stage
+from pilot.core.state_machine import (
+    InvalidTransitionError,
+    Order,
+    OrderNotFoundError,
+    OrderStore,
+    Stage,
+)
 
 log = logging.getLogger("pilot.executor")
+
+T = TypeVar("T")
+
+# Waits between tries while the database cannot be read or written; the last one repeats.
+RETRY_WAITS_SEC: tuple[float, ...] = (0.2, 1, 5, 15, 30)
 
 # Stages the executor runs. PENDING_APPROVAL, NEEDS_ACTION and terminal stages wait for people.
 RUNNABLE_STAGES: frozenset[Stage] = frozenset(
@@ -67,6 +81,7 @@ class StepExecutor:
         self._queued: set[str] = set()
         self._again: dict[str, str] = {}
         self._closed = False
+        self._closing = threading.Event()
         self._on_error = on_error
 
     @property
@@ -109,7 +124,33 @@ class StepExecutor:
     def shutdown(self, *, wait: bool = True) -> None:
         with self._lock:
             self._closed = True
+        self._closing.set()
         self._pool.shutdown(wait=wait, cancel_futures=True)
+
+    def _patiently(self, what: str, order_id: str, call: Callable[[], T]) -> T:
+        """Call the store; on a database or disk error wait and ask again until the service stops."""
+        tries = 0
+        while True:
+            try:
+                return call()
+            except (sqlite3.Error, OSError) as exc:
+                wait = RETRY_WAITS_SEC[min(tries, len(RETRY_WAITS_SEC) - 1)]
+                tries += 1
+                log.error(
+                    "order %s: %s failed (%s), try %d, next in %.1f s", order_id, what, type(exc).__name__, tries, wait
+                )
+                if self._closing.wait(wait):
+                    raise
+
+    def _look(self, order_id: str) -> Order:
+        return self._patiently("reading the order", order_id, lambda: self._store.get_order(order_id))
+
+    def _lease(self, order_id: str) -> bool:
+        return self._patiently(
+            "taking the order",
+            order_id,
+            lambda: self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec),
+        )
 
     def _drive(self, order_id: str, actor: str) -> None:
         try:
@@ -123,9 +164,10 @@ class StepExecutor:
                             return
                         actor = self._again.pop(order_id)
                     # A double click must not run a step twice: go on only if somebody moved the order.
-                    if left is not None and self._store.get_order(order_id) != left:
+                    if left is not None and self._look(order_id) != left:
                         break
-        except BaseException:
+        except BaseException as exc:
+            log.error("order %s: the worker stopped (%s)", order_id, type(exc).__name__, exc_info=exc)
             with self._lock:
                 self._queued.discard(order_id)
                 self._again.pop(order_id, None)
@@ -134,39 +176,56 @@ class StepExecutor:
     def _drive_once(self, order_id: str, actor: str) -> Order | None:
         """Run steps until the order waits; return it as it was then (None: not ours to run)."""
         order: Order | None = None
-        if not self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec):
+        if not self._lease(order_id):
             log.info("order %s is leased by another worker; skipped", order_id)
             return None
         try:
             while not self._is_closed():
-                order = self._store.get_order(order_id)
+                order = self._look(order_id)
                 if order.stage not in RUNNABLE_STAGES:
                     return order
                 # Renew before each step: a step may legitimately run up to its timeout.
-                self._store.try_lease(order_id, owner=self._owner, seconds=self._lease_sec)
+                self._lease(order_id)
+                reopened = self._reopened(order_id)
                 after = self._run_one(order, actor)
                 if after.stage == order.stage and after.checkpoint == order.checkpoint:
-                    return after  # no progress: do not spin
+                    # No progress: do not spin. But a retry can land before the failed step is read
+                    # back; then hand back the older state, so that the request counts as a change.
+                    return after if self._reopened(order_id) == reopened else order
             return order
         finally:
-            self._store.release_lease(order_id, owner=self._owner)
+            self._patiently(
+                "letting the order go",
+                order_id,
+                lambda: self._store.release_lease(order_id, owner=self._owner),
+            )
+
+    def _reopened(self, order_id: str) -> int:
+        """How often a person has put the order back to work."""
+        return self._patiently(
+            "reading the order", order_id, lambda: self._store.times_reopened(order_id)
+        )
 
     def _run_one(self, order: Order, actor: str) -> Order:
         try:
             return self._runner.run(order, actor)
         except BaseException as exc:  # noqa: BLE001 - every failure must land in NEEDS_ACTION
+            failure = exc
             if self._on_error is not None:
                 self._on_error(order.id, exc)
             try:
-                return self._store.fail_to_needs_action(
-                    order.id,
-                    reason_code="STEP_EXCEPTION",
-                    reason_message=f"步骤 {order.stage.value} 意外出错（{type(exc).__name__}）：{exc}",
-                    actor="system",
-                    evidence={"stage": order.stage.value, "error_type": type(exc).__name__},
-                )
-            except Exception:  # noqa: BLE001 - the stage may have moved meanwhile
-                return self._store.get_order(order.id)
+                return self._patiently("recording a failed step", order.id, lambda: self._stop_order(order, failure))
+            except (InvalidTransitionError, OrderNotFoundError):  # the stage moved meanwhile
+                return self._look(order.id)
+
+    def _stop_order(self, order: Order, exc: BaseException) -> Order:
+        return self._store.fail_to_needs_action(
+            order.id,
+            reason_code="STEP_EXCEPTION",
+            reason_message=f"步骤 {order.stage.value} 意外出错（{type(exc).__name__}）：{exc}",
+            actor="system",
+            evidence={"stage": order.stage.value, "error_type": type(exc).__name__},
+        )
 
     def _is_closed(self) -> bool:
         with self._lock:

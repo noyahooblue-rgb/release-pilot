@@ -287,7 +287,7 @@
         <p>退回后，那一步之后的结果和确认都要重做。{% if order.stage.value == "PENDING_APPROVAL" %}中转站里已封版的内容不会撤掉，内容有变时要先由中转站系统管理员处理。{% endif %}</p>
         <form id="rp-back-form" class="form-inline" data-order-id="{{ order.id }}">
           <select id="rp-back-step" class="input" aria-label="退回到哪一步">
-            {% for s in back_steps | reverse %}<option value="{{ s }}"{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS"] and build_effect and build_effect.state.value == "CONFIRMED" %} data-note="现在的构建 {{ build_effect.external_ref }} 会作废，清单有变就要重新构建。"{% endif %}>{{ step_names[s] }}</option>{% endfor %}
+            {% for s in back_steps | reverse %}{% set note %}{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS"] and build_effect and build_effect.state.value == "CONFIRMED" %}现在的构建 {{ build_effect.external_ref }} 会作废，清单有变就要重新构建。{% endif %}{% if s in ["COLLECT_PLAN", "CHECK_MATERIALS", "BUILD"] and order.plan.get("build", {}).get("filled_by") %}构建产物要全部重新上传，没改的也要。{% endif %}{% endset %}<option value="{{ s }}"{% if note %} data-note="{{ note }}"{% endif %}>{{ step_names[s] }}</option>{% endfor %}
           </select>
           <button class="btn btn-secondary" type="submit">退回到这一步</button>
         </form>

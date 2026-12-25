@@ -722,6 +722,9 @@ def test_an_order_moved_on_while_its_worker_is_leaving_still_runs() -> None:
         def get_order(self, _oid: str) -> SimpleNamespace:
             return SimpleNamespace(id="a", checkpoint=self.now[0], stage=self.now[1])
 
+        def times_reopened(self, _oid: str) -> int:
+            return 0
+
         def release_lease(self, *_: Any, **__: Any) -> None:
             leaving.set()
             moved.wait(5)
