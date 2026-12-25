@@ -17,6 +17,8 @@ import httpx
 from pilot.adapters.asset_platform import RawOrderEntry
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayClient, VersionRelayError
 from pilot.core.credential_provider import CredentialUnavailableError
+from pilot.core.effects import build_key
+from pilot.core.human_steps import list_digest
 from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, Stage
 from pilot.steps.collect_plan import merge_and_check_entries
 from pilot.steps.formal_version import (
@@ -622,6 +624,27 @@ class ManualResults:
             for p in order.plan.get("last_build", [])
             if (self._artifacts / Path(str(p["artifact_file"])).name).is_file()
         }
+
+    def archives_to_offer(self, order: Order) -> dict[tuple[str, str], dict[str, Any]]:
+        """``last_archives`` without those that would only be refused, because the list changed since."""
+        shape = self._template().shape
+        if shape is None:
+            return {}
+        dropped = order.plan.get("dropped_builds", {})
+        used = order.plan.get("used_archives", [])
+        offer = {}
+        for (pipeline, letter), part in self.last_archives(order).items():
+            line = next((p for p in shape.pipelines if p.id == pipeline), None)
+            if line is None:
+                continue
+            made_from = dropped.get(build_key(line.action, part["build_id"]))
+            if made_from is not None and made_from != list_digest(order.plan):
+                continue
+            tickets = sorted(tickets_of_kind(order.plan, line.kind))
+            if any(u["sha256"] == part["artifact_sha256"] and u["tickets"] != tickets for u in used):
+                continue
+            offer[pipeline, letter] = part
+        return offer
 
     def _functional_archives(self, order: Order) -> dict[tuple[str, str], str]:
         """(pipeline, letter) -> hash of the archive in the functional version that a formal one goes with."""

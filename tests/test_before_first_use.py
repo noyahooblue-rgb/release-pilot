@@ -173,6 +173,9 @@ def test_archives_of_an_old_list_are_not_kept(on_site: OnSite) -> None:
     release.fill(oid, "CHECK_MATERIALS", file="docs.zip")
     site.wait(oid, "BUILD", "MANUAL_STEP")
     kept = {"app": {"build_id": "10", "files": dict.fromkeys("YOM", KEEP_LAST)}, "sql": {"files": {"": KEEP_LAST}}}
+    # The page offers only what can be handed in again; a request that asks for more is told why not.
+    page = site.opener.get(f"/orders/{oid}").text
+    assert page.count(f'value="{KEEP_LAST}"') == 1 and "上次填的是" not in page
     assert "旧清单" in release.refused(oid, "BUILD", builds=kept)
     # A new number with the archives of the old build.
     stale = on_site.builds(oid, "10") | {"sql": kept["sql"]}
@@ -183,6 +186,21 @@ def test_archives_of_an_old_list_are_not_kept(on_site: OnSite) -> None:
     new = on_site.builds(oid, "11")
     release.fill(oid, "BUILD", builds={**new, "sql": kept["sql"]})
     on_site.package(oid)
+
+
+def test_the_database_archive_of_other_tickets_is_not_offered(on_site: OnSite) -> None:
+    release, site = on_site.release, on_site.site
+    oid = on_site.to_build(BASE, summary=form(sql="DEMO-2", files="db/a.sql"))
+    release.fill(oid, "BUILD", builds=on_site.builds(oid, "10", {"a.sql": b"1"}))
+    on_site.package(oid)
+    back(on_site, oid, "COLLECT_PLAN")
+    release.fill(oid, "COLLECT_PLAN", summary=form(sql="DEMO-2,DEMO-3", files="db/a.sql"))
+    site.wait(oid, "CHECK_MATERIALS", "MANUAL_STEP")
+    release.fill(oid, "CHECK_MATERIALS", file="docs.zip")
+    site.wait(oid, "BUILD", "MANUAL_STEP")
+    assert f'value="{KEEP_LAST}"' not in site.opener.get(f"/orders/{oid}").text
+    kept = {"sql": {"files": {"": KEEP_LAST}}}
+    assert "备单号改动之前" in release.refused(oid, "BUILD", builds=on_site.builds(oid, "11") | kept)
 
 
 def test_a_kept_archive_that_the_functional_version_replaced_is_mentioned(on_site: OnSite) -> None:
