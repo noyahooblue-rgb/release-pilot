@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict
 from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import IO, Any
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -109,8 +113,9 @@ def perform(
                 raise HelperError("助手版本太旧，不认识这个任务")
             if digest(payload["flow"]) != payload["sha256"]:
                 raise HelperError("流程文件和启用时的不一致，没有运行")
+            flow = validate_flow_data(check_flow(payload["flow"]))
             done = run(
-                validate_flow_data(check_flow(payload["flow"])),
+                flow,
                 payload["inputs"],
                 None,
                 Path(workdir),
@@ -119,11 +124,66 @@ def perform(
                 storage_state_ttl_seconds=SIGN_IN_SECONDS,
             )
             if done.status != "passed":
-                why = REASONS.get(done.reason.value, done.reason.value)
-                raise HelperError(f"{why}（停在 {done.failed_step_id}）")
+                raise HelperError(why_not(done, [post.url for post in flow.query_posts]))
             return {"rows": done.outputs["rows"]}
     except DemonstrationError as exc:
         raise HelperError(str(exc)) from exc
+
+
+def why_not(done: Any, confirmed: Sequence[str]) -> str:
+    """What to tell the person about a run that failed.
+
+    `confirmed` holds the addresses of the POST queries of the flow. Every text here is kept by the
+    platform, so an address goes in without anything that may be a secret.
+    """
+    why = REASONS.get(done.reason.value, done.reason.value)
+    text = f"{why}（停在 {done.failed_step_id}）"
+    outside = [b for b in done.blocked_requests if b.reason == "SITE_BLOCKED"]
+    if done.reason.value == "SITE_BLOCKED":
+        # The last one is what the run stopped at; a browser asks for other things by itself.
+        sites = dict.fromkeys(urlsplit(b.target).hostname or "" for b in reversed(outside))
+        return text + (f"：{_some([site for site in sites if site])}" if any(sites) else "")
+    held = [b for b in done.blocked_requests if b.reason != "SITE_BLOCKED"]
+    if away := [b for b in held if "redirected" in b.reason]:
+        return f"{text}。查询被网站转到了 {_some(_shown(away))}，多半是登录过期，请重新登录再查"
+    changed = [b for b in held if b.target in confirmed]
+    if changed:
+        return (
+            f"{text}。拦下了网页发出的请求：{_some(_shown(changed))}，它和录制时确认过的不一样。"
+            "先重新登录再查；还是这样就重新录制，这一次手工填写"
+        )
+    return text + (f"。另外拦下了录制时没有确认过的请求：{_some(_shown(held))}" if held else "")
+
+
+def _clean(text: str) -> str:
+    """An error without the tickets that an address in it may hold."""
+    pattern = r"(?i)(?:https?|wss?)://[^\s\"<>]+"
+    return re.sub(pattern, lambda url: without_secrets(url[0]), text)
+
+
+def unexpected(exc: Exception) -> str:
+    return _clean(f"浏览器出错：{type(exc).__name__}: {str(exc).partition(chr(10))[0]}")
+
+
+def _shown(requests: Sequence[Any]) -> list[str]:
+    return list(dict.fromkeys(f"{b.method} {without_secrets(b.target)}" for b in requests))
+
+
+def _some(names: Sequence[str]) -> str:
+    return "、".join(names[:3]) + (f" 等 {len(names)} 个" if len(names) > 3 else "")
+
+
+def without_secrets(address: str) -> str:
+    """Site and path; a part of the path that looks like a key or a token is left out."""
+    try:
+        url = urlsplit(address)
+    except ValueError:  # not an address after all
+        return "…"
+    parts = [
+        "…" if len(part) >= 16 and re.search(r"\d|eyJ|%", part) else part
+        for part in (part.partition(";")[0] for part in url.path.split("/"))
+    ]
+    return f"{url.scheme}://{url.netloc.rpartition('@')[2]}{'/'.join(parts)}"
 
 
 def _dump(flow: dict[str, Any]) -> str:
@@ -139,15 +199,77 @@ def _child(
     tempfile.tempdir = scratch  # the parent removes it, even when this process is ended
     try:
         out.send((True, do(kind, payload, state)))
-    except (HelperError, ValueError) as exc:
-        out.send((False, str(exc)))
+    except HelperError as exc:
+        out.send((False, str(exc)))  # written for the person, its addresses are clean already
+    except ValueError as exc:
+        out.send((False, _clean(str(exc))))
     except Exception as exc:
-        out.send(
-            (
-                False,
-                f"浏览器出错：{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}",
-            )
+        out.send((False, unexpected(exc)))
+
+
+@contextmanager
+def ending_with(child: BaseProcess) -> Iterator[None]:
+    """Ends the browser that `child` started together with this block.
+
+    On Windows a process that is ended leaves the ones it started behind. A job object ends them all
+    when its last handle is closed, and Windows closes the handle of a helper that is ended itself.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
         )
+
+    class Extended(ctypes.Structure):
+        _fields_ = (
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    kernel.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    )
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    limits = Extended()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    job = kernel.CreateJobObjectW(None, None)
+    try:
+        # 9 is JobObjectExtendedLimitInformation; the sentinel of a process is its handle.
+        if not (
+            job
+            and kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(job, child.sentinel)
+        ):
+            print("提醒：中途关掉助手时，它打开的浏览器窗口可能要自己关")
+        yield
+    finally:
+        if job:
+            kernel.CloseHandle(job)
 
 
 # ---- talking to the platform ------------------------------------------------------------------
@@ -198,18 +320,19 @@ class Helper:
         )
         child.start()
         into.close()  # so that a child that dies ends the pipe
-        try:
-            while not out.poll(2.0):
-                if not self._wanted(job["id"]):
-                    print("已取消")
-                    return True
+        with ending_with(child):
             try:
-                ok, answer = out.recv()
-            except EOFError:
-                ok, answer = False, "助手的浏览器进程意外结束"
-        finally:
-            child.terminate()
-            child.join()
+                while not out.poll(2.0):
+                    if not self._wanted(job["id"]):
+                        print("已取消")
+                        return True
+                try:
+                    ok, answer = out.recv()
+                except EOFError:
+                    ok, answer = False, "助手的浏览器进程意外结束"
+            finally:
+                child.terminate()
+                child.join()
         self._hand_in(
             job["id"], {"ok": True, "data": answer} if ok else {"ok": False, "message": answer}
         )
