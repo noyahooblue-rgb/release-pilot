@@ -294,7 +294,7 @@
             <div class="lf">变更手册，可以多选<span class="hint">文件名和清单里的手册一致；重名时改成“模块_文件名”。</span>{{ pick_file("变更手册", accept="", multiple=True) }}</div>
             <label class="check-label"><input type="checkbox" data-field="confirmed"> 清单里每个模块都已核对</label>
           {% elif step == "BUILD" and sub_versions and shape %}
-            {% if order.plan.get("same_build_as") %}{% call banner("primary") %}和 {{ order.plan.same_build_as }} 是同一次构建，构建编号填那张单里的，产物上传正式版本的。{% if order.plan.get("full_kinds") %}{{ order.plan.full_kinds | join("、") }}除外：功能版本里只有增量，正式版本要按下面的备单号单独组一个全量包。组之前先把已经出的产物都下载好，同名的包会被盖掉。全量包只在演练和生产环境执行，不要在测试环境再执行。{% else %}不用再跑流水线。{% endif %}{% endcall %}{% endif %}
+            {% if order.plan.get("same_build_as") %}{% call banner("primary") %}和 {{ order.plan.same_build_as }} 是同一次构建，{% if shared_numbers %}构建编号已经从那张单带出来{% else %}构建编号填那张单里的{% endif %}，产物上传正式版本的，下面另有说明的除外。{% if order.plan.get("full_kinds") %}{{ order.plan.full_kinds | join("、") }}除外：功能版本里只有增量，正式版本要按下面的备单号单独组一个全量包。组之前先把已经出的产物都下载好，同名的包会被盖掉。全量包只在演练和生产环境执行，不要在测试环境再执行。{% else %}不用再跑流水线。{% endif %}{% endcall %}{% endif %}
             {% if order.plan.get("held_back", {}).get("tickets") %}{% call banner("primary") %}以前的版本已经出过的不再重复出：{% for kind, numbers in order.plan.held_back.tickets.items() %}{{ kind }}备单 {{ numbers | join("、") }}{% if not loop.last %}；{% endif %}{% endfor %}。正式版本再按整个批次出全量。{% endcall %}{% endif %}
             {% if is_formal and build_parameters and not order.plan.get("same_build_as") %}{% call banner("pending") %}正式版本通常和最后一个功能版本同一次构建。请先在功能版本的单子里填上这个正式版本号；单独构建时，留空的几格平台不知道该填什么。{% endcall %}{% endif %}
             {% for pipeline, fields in build_parameters %}
@@ -317,7 +317,8 @@
             {% for p in shape.pipelines %}
             <fieldset class="part" data-pipeline="{{ p.id }}">
               <legend>上传产物：{{ p.name }}<span class="hint">{{ "只在有" ~ p.kind ~ "备单时填" if p.kind else "" if p.required else "这次没有就都不填" }}</span></legend>
-              {% if p.built %}{% set before = last_archives.values() | selectattr("pipeline", "equalto", p.id) | map(attribute="build_id") | first %}<label class="lf" style="margin-bottom:12px">构建编号<span class="field"><input type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"{% if before %} placeholder="上次填的是 {{ before }}，沿用上次的产物就还填它"{% endif %}></span></label>{% endif %}
+              {% if order.plan.get("same_build_as") and shape.rules(p.id) | selectattr("named_as_built") | list %}<div style="margin-bottom:12px">{% call banner("pending") %}这一份用功能版本号，不要用正式版本号。从构建机下载 {{ order.plan.same_build_as }} 这个文件夹；导出参数表时，{% if built_names %}每个实例分别填 {{ built_names | join("、") }}{% else %}每个实例一次，版本号里的字母要对应{% endif %}。{% endcall %}</div>{% endif %}
+              {% if p.built %}{% set before = last_archives.values() | selectattr("pipeline", "equalto", p.id) | map(attribute="build_id") | first %}<label class="lf" style="margin-bottom:12px">构建编号{% if shared_numbers.get(p.id) %}<span class="hint">从 {{ order.plan.same_build_as }} 带出来的，一般不用改。</span>{% endif %}<span class="field"><input type="text" data-build-id value="{{ shared_numbers.get(p.id, "") }}" maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"{% if before %} placeholder="上次填的是 {{ before }}，沿用上次的产物就还填它"{% endif %}></span></label>{% endif %}
               {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
               {% set last = last_archives.get((p.id, x)) %}
               {% set what = x ~ " 版产物 zip" if x else ("产物 zip，里面包含全部子版本" if shape.may_skip(p) or not p.kind else "产物 zip") %}

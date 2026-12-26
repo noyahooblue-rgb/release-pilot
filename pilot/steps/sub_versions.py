@@ -71,6 +71,11 @@ class ContentRule:
         """Whether the directory belongs to one version."""
         return bool(_OWN_RE.search(self.source))
 
+    @property
+    def named_as_built(self) -> bool:
+        """Its directory has the version number of the build, also when a formal version shares that build."""
+        return "{built_as}" in self.source
+
 
 _OWN_RE = re.compile(r"\{(version|letter|region)\}")
 

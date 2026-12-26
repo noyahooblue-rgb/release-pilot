@@ -69,7 +69,12 @@ from pilot.core.state_machine import (
 )
 from pilot.steps.batches import batch_doubt, batch_question, known_batches
 from pilot.steps.failure_analysis import JUDGE_BUILD_FAILURE
-from pilot.steps.formal_version import functional_order, later_versions, refuse_outdated
+from pilot.steps.formal_version import (
+    build_numbers,
+    functional_order,
+    later_versions,
+    refuse_outdated,
+)
 from pilot.steps.guide import STEP_NAMES, build_guide, guide_text
 from pilot.steps.manual_results import COLUMNS, KEEP_LAST, entries_text, version_digest
 from pilot.steps.notices import notice_for, reachable
@@ -600,6 +605,22 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         except (OSError, ValueError, yaml.YAMLError):
             return None
 
+    def built_names(order: Order) -> list[str]:
+        """The sub-versions of the functional version whose build this formal one shares; [] when unknown."""
+        shape, base = shape_for_page(), str(order.plan.get("same_build_as", ""))
+        if shape is None or not base:
+            return []
+        try:
+            return [v.name for v in shape.names(base, [v.letter for v in order_versions(order.plan)])]
+        except ValueError:  # the rules were changed since; the page still has to open
+            return []
+
+    def shared_numbers(order: Order) -> dict[str, str]:
+        """Pipeline -> build number of the functional order whose build this formal one shares."""
+        name = order.plan.get("same_build_as")
+        other = functional_order(services.orders, order) if name else None
+        return build_numbers(other) if other and other.version_name == name else {}
+
     def document_folders() -> list[str]:
         try:
             rules = services.pipeline.package_template().documents
@@ -782,6 +803,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             build_effect=build_effect,
             shape=shape_for_page(),
             sub_versions=order_versions(order.plan),
+            built_names=built_names(order),
+            shared_numbers=shared_numbers(order) if waiting_at == Stage.BUILD.value else {},
             package_parts=package_parts(order.plan.get("package", {})),
             version_digest=version_digest,
             decision=next(iter(services.judge.for_order(order_id)), None),
