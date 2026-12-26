@@ -421,6 +421,14 @@ def shoot_platform(browser: Browser, work: Path, cam: Camera) -> None:
             height=1000,
         )
         fill_build(opener, FIRST, "101", {"sql/demo.sql": "1"}, config=True)
+        part = opener.locator("[data-pipeline=config]")
+        cam.shot(
+            opener,
+            "pilot-config",
+            [part.locator("[data-build-id]"), part.locator(".file-pick")],
+            at=part,
+            height=560,
+        )
         app = opener.locator("[data-pipeline=app]")
         archives = [
             app.locator(".file-pick").first,
@@ -823,6 +831,8 @@ def main() -> None:
     if len(sys.argv) < 2 or not set(sys.argv[2:]) <= set(PARTS):
         raise SystemExit(f"用法：python docs/manual/tools/shots.py 输出目录 [{' '.join(PARTS)}]")
     os.environ["TZ"] = "Asia/Shanghai"  # the pages and the check show local time
+    # Pages name the account that ran a command; never the one of whoever takes the pictures.
+    os.environ.update(dict.fromkeys(("LOGNAME", "USER", "LNAME", "USERNAME"), "demo-admin"))
     cam = Camera(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
         browser = p.chromium.launch(
