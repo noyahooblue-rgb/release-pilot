@@ -1,0 +1,13 @@
+{% extends "_page.html" %}
+{% from "_ui.html" import icon %}
+{% block title %}{{ title }} · {% endblock %}
+{% block body %}
+  <main class="{{ 'container' if session else 'shell' }}">
+    <section class="empty" style="padding-top:96px">
+      <span class="art">{{ icon("alert-circle") }}</span>
+      <h1 style="font-size:var(--fs-28);color:var(--text-1)">{{ title }}</h1>
+      <p>{{ detail }}</p>
+      <a class="btn btn-primary" href="/" style="margin-top:12px">{{ "回到发版单" if session else "去登录" }}</a>
+    </section>
+  </main>
+{% endblock %}
