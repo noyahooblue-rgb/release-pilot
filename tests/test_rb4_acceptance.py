@@ -9,7 +9,7 @@ Criteria (Claude's acceptance list, Atlas run 2026-12-10):
    VERSION_DIGEST_CHANGED, publish never sent
 4. missing publish scope wording names seal+publish
 5. job failed / unknown status -> NEEDS_ACTION immediately (one poll)
-6. material check: 10 modules concurrent faster than serial, issue order = plan order,
+6. material check: 10 modules four at a time, issue order = plan order,
    429 retried
 7. contract smoke vs the real relay binary: run manually (tools/contract_smoke.py),
    not in pytest -- see the acceptance report. Loopback guard is unit-checked here.
@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
-import time
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -448,10 +447,31 @@ def test_rb4_5_job_failed_or_unknown_needs_action(
 # --- 6. concurrent material check + 429 -----------------------------------------
 
 
-class _Delay(BaseHTTPMiddleware):
+class _Together(BaseHTTPMiddleware):
+    """Counts the requests that are inside at the same moment, however slow the machine is."""
+
+    now = peak = 0
+    wanted = 1
+
     async def dispatch(self, request: Request, call_next: Any) -> Response:
-        await asyncio.sleep(0.05)
-        return await call_next(request)
+        cls = _Together
+        cls.now += 1
+        cls.peak = max(cls.peak, cls.now)
+        try:
+            # The first ones wait for the others; when these never come, the count says so.
+            for _ in range(500):
+                if cls.peak >= cls.wanted or request.url.path == "/api/v1/user":
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                cls.wanted = 1  # waited once, that is enough
+            return await call_next(request)
+        finally:
+            cls.now -= 1
+
+    @classmethod
+    def expect(cls, wanted: int) -> None:
+        cls.now, cls.peak, cls.wanted = 0, 0, wanted
 
 
 def _material_order(store: Any, version: str, entries: list[dict[str, Any]]) -> str:
@@ -476,31 +496,29 @@ def _entries(bad_manual: set[int] | None = None) -> list[dict[str, Any]]:
     ]
 
 
-def test_rb4_6_materials_concurrent_faster_and_ordered(tmp_path: Path) -> None:
+def test_rb4_6_materials_concurrent_and_ordered(tmp_path: Path) -> None:
     app = create_code_repo_app()
-    app.add_middleware(_Delay)
+    app.add_middleware(_Together)
     with serve(app) as url:
         store, audit = make_store(tmp_path)
         client = CodeRepoClient(base_url=url, token=VALID_DEMO_TOKEN)
 
         oid_serial = _material_order(store, "DEMO-ABC-V6-serial", _entries())
-        t0 = time.monotonic()
+        _Together.expect(1)
         serial = run_check_materials(
             store, oid_serial, client, actor=ACTOR, audit=audit, max_workers=1
         )
-        serial_sec = time.monotonic() - t0
         assert serial.stage == Stage.BUILD
+        assert _Together.peak == 1
 
         oid_par = _material_order(store, "DEMO-ABC-V6-parallel", _entries())
-        t0 = time.monotonic()
+        _Together.expect(4)
         parallel = run_check_materials(
             store, oid_par, client, actor=ACTOR, audit=audit, max_workers=4
         )
-        parallel_sec = time.monotonic() - t0
         assert parallel.stage == Stage.BUILD
         assert parallel.plan["material_check"]["checked_count"] == 10
-        print(f"\nmaterials 10 modules: serial={serial_sec:.2f}s parallel={parallel_sec:.2f}s")
-        assert parallel_sec < serial_sec * 0.6
+        assert _Together.peak == 4
 
         # Issues come back in plan order even though entries run concurrently.
         oid_bad = _material_order(store, "DEMO-ABC-V6-bad", _entries(bad_manual={2, 5, 7}))
