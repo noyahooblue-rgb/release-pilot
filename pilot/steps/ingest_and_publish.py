@@ -155,7 +155,7 @@ def _refuse_sealing_others(
         for path in sorted(paths):
             if path.casefold() in own or (gone and path.casefold() in taken_on):
                 continue
-            if path.rpartition("/")[0] == layer_path and _is_unsealed(relay, path):
+            if path.rpartition("/")[0].casefold() == layer_path.casefold() and _is_unsealed(relay, path):
                 raise _StopError(
                     "LAYER_BEING_CHECKED",
                     f"同一个目录里的 {path.rpartition('/')[2]} "

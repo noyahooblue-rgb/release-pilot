@@ -168,6 +168,18 @@ def test_a_version_that_was_opened_again_and_checked_does_not_hold_up_others(rel
     release.approve_ready(other)
 
 
+def test_a_batch_written_in_another_case_is_the_same_directory(release: SummaryRelease) -> None:
+    release.to_uploaded()  # not checked yet
+    other = release.open("DEMO-ABC-APP_V01.2_B44", plan={"batch": "b44"})
+    release.to_build(other)
+    release.fill(other, "BUILD", builds=release.builds(other))
+    release.site.wait(other, "INGEST", "HUMAN_TASK")
+    for task in ("developer_check", "start_check"):
+        assert release.record(other, task) == 200
+    release.site.wait(other, "INGEST", "LAYER_BEING_CHECKED")
+    assert not release.relay.sealed
+
+
 # ---- the relay lost what was uploaded ----------------------------------------------
 
 
