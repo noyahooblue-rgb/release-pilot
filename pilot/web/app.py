@@ -27,6 +27,9 @@ from starlette.requests import ClientDisconnect
 
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import LOGIN_LOCK_MINUTES, AuthManager, LoginLockedError, UserSession
+from pilot.core.backup import KEEP as BACKUPS_KEPT
+from pilot.core.backup import DailyBackup
+from pilot.core.cleanup import CLEANED, CLEANUP_INCOMPLETE, KEEP_DAYS, Cleaner, CleanupChangedError
 from pilot.core.config import PilotConfig
 from pilot.core.credential_provider import VaultCredentialProvider
 from pilot.core.credentials import ALLOWED_CREDENTIAL_SYSTEMS, CredentialStore
@@ -53,6 +56,8 @@ from pilot.core.judge import AlreadyAnsweredError, JudgeMode, JudgeService
 from pilot.core.pipeline import PipelineRunner
 from pilot.core.sanitize import RedactingLogFilter, SecretRedactor
 from pilot.core.state_machine import (
+    PUSH_QUEUED,
+    PUSH_STOPPED,
     DuplicateActiveOrderError,
     InvalidTransitionError,
     Order,
@@ -133,6 +138,10 @@ AUDIT_WORDS = {
     "approve": "放行",
     "approve_and_publish": "放行并推送",
     "approve_denied": "放行被拒绝",
+    "stop_waiting": "停止排队",
+    "restored": "从备份恢复，进行中的单已停下",
+    CLEANED: "清理本机文件",
+    CLEANUP_INCOMPLETE: "有文件没有清理掉",
     "set_credential": "录入凭据",
     "token_scope_warning": "令牌权限提醒",
     "judge_mode": "改判断方式",
@@ -164,6 +173,7 @@ YOUR_TURN = {
     MANUAL_STEP: "等人填结果",
     HUMAN_TASK: "等人完成事项",
     SENT_BACK: "已退回，等人改正",
+    PUSH_STOPPED: "已停止排队",
 }
 
 PIPELINE_STAGES: list[tuple[str, str]] = list(STEP_NAMES.items())
@@ -286,6 +296,16 @@ class SetCredentialRequest(BaseModel):
     endpoint: str = ""
 
 
+class CleanupItem(BaseModel):
+    order_id: str
+    #: Bytes as the page showed them.
+    size: int
+
+
+class CleanupRequest(BaseModel):
+    orders: list[CleanupItem]
+
+
 class PilotServices:
     """Container holding initialized core services for a FastAPI app instance."""
 
@@ -334,6 +354,14 @@ class PilotServices:
             lease_sec=self.config.executor_lease_sec,
         )
 
+        self.backup = DailyBackup(
+            self.config.data_dir,
+            db_path=self.config.db_path,
+            credentials_dir=self.config.credentials_dir,
+            site_dir=self.config.site_config_dir,
+        )
+        self.cleaner = Cleaner(self.orders, self.config.work_dir, self.audit)
+
         # Attach R4 redacting filter to root pilot logger.
         pilot_logger = logging.getLogger("pilot")
         pilot_logger.addFilter(RedactingLogFilter(self.redactor))
@@ -343,13 +371,17 @@ class PilotServices:
         self.judge.forget_old_inputs()
         self.pipeline.manual.drop_partials()
         self.orders.clear_all_leases(owner_prefix=host_owner_prefix())
+        self.orders.hold_restored()
         self.orders.resume_incomplete_orders(self.pipeline)
         self.executor.submit_runnable()
+        self.backup.start()
 
     def shutdown(self) -> None:
         if self._stopped:
             return
         self._stopped = True
+        self.pipeline.stop()
+        self.backup.stop()
         self.executor.shutdown(wait=False)
         # While a step or a model answer may still write, the process exit closes the database
         # (closing a connection another thread is using crashes SQLite) and frees the directory
@@ -379,6 +411,8 @@ def _is_same_origin(header_url: str, request: Request) -> bool:
 def _stage_label(order: Order) -> str:
     if order.stage == Stage.NEEDS_ACTION and order.reason_code in YOUR_TURN:
         return "等你操作"
+    if order.stage == Stage.PUBLISHING and order.checkpoint == PUSH_QUEUED:
+        return "排队等推送"
     return STAGE_LABELS.get(order.stage.value, order.stage.value)
 
 
@@ -412,6 +446,14 @@ def _audit_word(word: str) -> str:
     return AUDIT_WORDS.get(word) or " → ".join(names.get(part, part) for part in word.split("->"))
 
 
+def _file_size(size: int) -> str:
+    """In the units that Windows shows."""
+    for unit, factor in (("GB", 1024**3), ("MB", 1024**2)):
+        if size >= factor:
+            return f"{size / factor:.1f} {unit}"
+    return f"{max(1, round(size / 1024))} KB"
+
+
 def _build_no(version_name: str) -> tuple[str, str]:
     """The end of a version name, by which people tell versions apart: ("B44.", "01"), ("", "B44").
 
@@ -442,6 +484,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
     templates.env.filters["local_time"] = _local_time
     templates.env.filters["build_no"] = _build_no
     templates.env.filters["plain"] = _plain
+    templates.env.filters["file_size"] = _file_size
     templates.env.filters["audit_word"] = _audit_word
     templates.env.globals["role_names"] = ROLE_NAMES
     static_dir = WEB_DIR / "static"
@@ -586,6 +629,12 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         meta = next((m for m in services.credentials.list_meta() if m.system == "version_relay"), None)
         return reachable(meta.endpoint) if meta else ""
 
+    def waiting_for(order: Order) -> list[str] | None:
+        """Versions whose push this order waits for; None when it does not wait."""
+        if order.stage != Stage.PUBLISHING or order.checkpoint != PUSH_QUEUED:
+            return None
+        return [o.version_name for o in services.orders.pushing_in_layer(order)]
+
     def parameters_for_page(order: Order) -> list[tuple[str, list[tuple[str, str]]]]:
         """What to type into the build platform; of a version that another build brings along, only the rest."""
         if order.plan.get("same_build_as"):
@@ -642,6 +691,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             stage_badge_class=_stage_badge_class,
             two_person_required=services.orders.two_person_required(),
             needs_batch=bool(cfg.relay_project),
+            backup_problem=services.backup.problem if sess and sess.role == "admin" else "",
             shape=shape_for_page(),
             tasks_left={
                 o.id: len(open_tasks(cfg.human_tasks, o.plan, AFTER_PUBLISH))
@@ -743,6 +793,8 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             stage_label=_stage_label,
             your_turn=YOUR_TURN,
             pipeline_stages=PIPELINE_STAGES,
+            waiting_for=waiting_for(order),
+            cleaned=next((ev for ev in audit_events if ev.action == CLEANED), None),
             stage_badge_class=_stage_badge_class,
         )
         return HTMLResponse(content=html)
@@ -760,6 +812,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             else {}
         )
         audit_events = services.audit.query()[:100] if sess else []
+        is_admin = bool(sess and sess.role == "admin")
         html = templates.env.get_template("settings.html").render(
             request=request,
             session=sess,
@@ -769,7 +822,10 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             creds_by_sys=creds_by_sys,
             audit_events=audit_events,
             two_person_required=services.orders.two_person_required(),
-            is_admin=bool(sess and sess.role == "admin"),
+            is_admin=is_admin,
+            backup={"latest": services.backup.latest(), "problem": services.backup.problem, "keep": BACKUPS_KEPT},
+            leftovers=services.cleaner.leftovers() if is_admin else [],
+            keep_days=KEEP_DAYS,
             judges=services.judge.overview(),
             judge_mode_labels=JUDGE_MODE_LABELS,
         )
@@ -1095,6 +1151,27 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         services.executor.submit(order_id, actor=sess.username)
         return asdict(updated)
+
+    @app.post("/api/orders/{order_id}/stop-waiting")
+    def api_stop_waiting(order_id: str, rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:
+        """Take an approved order out of the queue before its push has begun."""
+        sess = require_session(rp_session)
+        with order_errors():
+            return asdict(services.orders.stop_waiting(order_id, actor=sess.username))
+
+    @app.post("/api/settings/cleanup")
+    def api_cleanup(body: CleanupRequest, rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:
+        """Remove the local files of releases that ended long ago; administrators only, on record."""
+        sess = require_session(rp_session)
+        if sess.role != "admin":
+            raise HTTPException(status_code=403, detail="仅系统管理员可清理")
+        try:
+            stayed = services.cleaner.clean([(o.order_id, o.size) for o in body.orders], actor=sess.username)
+        except CleanupChangedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"stayed": stayed}
 
     @app.get("/api/settings/approval")
     def api_get_approval_setting(rp_session: str | None = Cookie(default=None)) -> dict[str, Any]:

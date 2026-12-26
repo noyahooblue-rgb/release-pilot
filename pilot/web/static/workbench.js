@@ -530,6 +530,53 @@
     });
   }
 
+  const stopWaiting = document.getElementById("rp-stop-waiting");
+  if (stopWaiting) {
+    stopWaiting.addEventListener("click", async () => {
+      try {
+        await busy(stopWaiting, () => postJson("/api/orders/" + encodeURIComponent(stopWaiting.dataset.orderId) + "/stop-waiting", {}));
+        reload("已停止排队");
+      } catch (err) {
+        showToast(document.getElementById("rp-detail-toast"), err.message, true);
+      }
+    });
+  }
+
+  const cleanupForm = document.getElementById("rp-cleanup-form");
+  if (cleanupForm) {
+    const chosen = () => [...cleanupForm.querySelectorAll('input[name="order"]:checked')];
+    const total = () => {
+      const size = chosen().reduce((sum, el) => sum + Number(el.dataset.size), 0);
+      const [unit, factor] = size >= 1024 ** 3 ? ["GB", 1024 ** 3] : ["MB", 1024 ** 2];
+      if (size < 1024 ** 2) return Math.max(chosen().length ? 1 : 0, Math.round(size / 1024)) + " KB";
+      return (size / factor).toFixed(1) + " " + unit;
+    };
+    const button = cleanupForm.querySelector('button[type="submit"]');
+    const sum = () => {
+      document.getElementById("rp-cleanup-sum").textContent = "选了 " + chosen().length + " 张单，共 " + total();
+      button.disabled = !chosen().length;
+    };
+    cleanupForm.addEventListener("change", sum);
+    sum();
+    cleanupForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const sure = await confirm({
+        title: "清理选中的",
+        lead: "会删掉这 " + chosen().length + " 张单留在本机的产物、组好的包和网页截图，共 " + total() + "，删了找不回来。单子和记录都保留，制品库里的版本不受影响。",
+        confirmText: "清理选中的",
+        danger: true,
+      });
+      if (!sure) return;
+      try {
+        const orders = chosen().map((el) => ({ order_id: el.value, size: Number(el.dataset.size) }));
+        const done = await busy(button, () => postJson("/api/settings/cleanup", { orders }));
+        reload(done.stayed.length ? "有文件正在使用，没有清理完：" + done.stayed.join("、") : "已清理");
+      } catch (err) {
+        showToast(cleanupForm.querySelector(".msg"), err.message, true);
+      }
+    });
+  }
+
   document.querySelectorAll(".rp-cred-form").forEach((form) => {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();

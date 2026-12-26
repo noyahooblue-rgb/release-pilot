@@ -271,6 +271,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--c-primary); outl
 fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .letters { display: flex; align-items: center; gap: 4px 18px; min-height: 44px; }
 .letters .check-label { font-size: var(--fs-15); }
+.data-table .check-label { min-height: 0; padding: 0; line-height: inherit; }
 
 /* 一项一项做的大表单：编号 + 标题，内容缩进对齐 */
 .part { padding: var(--sp-5) 0 0; border-top: 1px solid var(--line); }
