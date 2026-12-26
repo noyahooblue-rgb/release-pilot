@@ -28,14 +28,14 @@ def _list_digest(plan: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(taken, sort_keys=True).encode()).hexdigest()
 
 
-def _batch_orders(store: OrderStore, order: Order) -> list[Order]:
-    """Other orders of this batch that know what they release, newest first."""
+def _batch_orders(store: OrderStore, order: Order, *, cancelled: bool = False) -> list[Order]:
+    """Other orders of this batch that know what they release, newest first; or those that were cancelled."""
     batch = batch_key(order.plan)
     return [
         o
         for o in store.list_orders(limit=500)
         if o.id != order.id
-        and o.stage != Stage.CANCELLED
+        and (o.stage == Stage.CANCELLED) is cancelled
         and batch
         and batch_key(o.plan) == batch
         and "tickets" in o.plan
@@ -84,7 +84,11 @@ def take_over(
         raise ValueError("没有找到同时出这个正式版本的功能版本单，请刷新页面")
     lacking = _letters(order) - _letters(other)
     if lacking:
-        raise ValueError(f"{other.version_name} 那次构建没有出 {'、'.join(sorted(lacking))}，正式版本不能多出来")
+        raise ValueError(
+            f"{other.version_name} 那次构建没有出 {'、'.join(sorted(lacking))}，正式版本不能多出来。"
+            f"正式版本也不出，就中止这张单，重新开单时只勾 {'、'.join(sorted(_letters(other)))}；"
+            f"要出，就再开一个包含 {'、'.join(sorted(_letters(order)))} 的功能版本，在那张单里填这个正式版本号"
+        )
     later = later_versions(store, order, other)
     if later and not later_reason.strip():
         raise ValueError(
@@ -180,11 +184,19 @@ def with_whole_batch(
     modules = {e["module"] for e in plan["entries"]}
     tasks = list(plan["release_tasks"])
     had = {*tickets, *modules, *tasks}
+    letters = {letter for o in others for letter in _letters(o)}
+    absent = letters - _letters(order) - unwanted
+    if absent:
+        raise ValueError(
+            f"这个批次以前的单出过 {'、'.join(sorted(absent))}，这张单没有出，正式版本也就出不了。"
+            f"要出，请中止这张单，重新开单时把 {'、'.join(sorted(absent))} 也勾上；"
+            "正式版本确实不出，就把它写进“不要补进来的”那一格"
+        )
     if unwanted & had:
         raise ValueError(
             f"{'、'.join(sorted(unwanted & had))} 写在这次的汇总单里，又写了不要补。确实撤掉了，请从汇总单里删掉"
         )
-    seen: set[str] = set()
+    seen: set[str] = set(letters)
     before: set[tuple[str, str]] = set()
     waiting: set[tuple[str, str]] = set()
     files_before: set[str] = set()
@@ -210,6 +222,10 @@ def with_whole_batch(
         files = {*(other.plan.get("form") or {}).get("files", [])}
         seen |= {*theirs, *jobs, *files}
         files_before |= (files & released_files) - unwanted
+    dropped: set[str] = set()
+    for other in _batch_orders(store, order, cancelled=True):
+        dropped |= {*(str(t["number"]) for t in other.plan["tickets"]), *map(str, other.plan.get("release_tasks", []))}
+    seen |= dropped
     if unwanted - seen:
         raise ValueError(
             f"不要补的 {'、'.join(sorted(unwanted - seen))}，在这个批次以前的单里没有找到，请核对有没有写错"
@@ -245,5 +261,7 @@ def with_whole_batch(
             "modules": sorted(modules - had),
             "tasks": [t for t in tasks if t not in had],
             "left_out": sorted(unwanted),
+            # Perhaps withdrawn, perhaps only the order was: a person has to know.
+            "cancelled": sorted(dropped - unwanted - {*tickets, *tasks}),
         },
     }

@@ -260,7 +260,7 @@
               <span class="field"><input type="text" data-field="formal_version" maxlength="128" autocomplete="off" value="{{ order.plan.get("formal_version", "") }}"></span>
             </label>
             <p class="hint">填了正式版本号，平台会把本批次以前各单出过的备单号、模块和任务都补进来，并列出补了哪些。</p>
-            <label class="lf">不要补进来的<span class="hint">批次里已经撤掉的备单号、模块、任务编号或程序清单里的文件，没有就留空。</span>
+            <label class="lf">不要补进来的<span class="hint">批次里已经撤掉的备单号、模块、任务编号或程序清单里的文件，正式版本确实不出的实例，也写在这里（如 Y）。没有就留空。</span>
               <span class="field"><input type="text" data-field="left_out" maxlength="500" autocomplete="off" value="{{ order.plan.get("batch_added", {}).get("left_out", []) | join(",") }}"></span>
             </label>
             {% endif %}
@@ -390,7 +390,9 @@
       {% set entries = order.plan.get("entries", []) if order.plan else [] %}
       {% if order.plan.get("tickets") or order.plan.get("form") %}
         <p>模块：{{ entries | map(attribute="module") | join("、") }}</p>
-        {% if order.plan.get("form") and order.plan.form.files %}<p class="fname">程序清单：{{ order.plan.form.files | join("、") }}</p>{% endif %}
+        {% set listed = (order.plan.get("form") or {}).get("files", []) %}
+        {% if listed | length > 20 %}<details class="fold" style="margin:12px 0"><summary>程序清单<span class="muted">{{ listed | length }} 个文件</span>{{ chev() }}</summary><div class="in"><p class="fname">{{ listed | join("、") }}</p></div></details>
+        {% elif listed %}<p class="fname">程序清单：{{ listed | join("、") }}</p>{% endif %}
         {% if order.plan.get("later_ignored") %}{% call banner("pending") %}没有用后来的 {{ order.plan.later_ignored.versions | join("、") }}，原因：{{ order.plan.later_ignored.reason }}{% endcall %}{% endif %}
         {% if order.plan.get("formal_version") %}
         {% set added = order.plan.batch_added %}
@@ -400,6 +402,7 @@
           {% else %}对照以前的 {{ added.orders | length }} 张单，没有要补的。{% endif %}
           {% for kind, numbers in order.plan.get("held_back", {}).get("tickets", {}).items() %}{{ kind }}备单 {{ numbers | join("、") }} 以前的版本已经出过，这个功能版本不再出，留给正式版本的全量包。{% endfor %}
           {% for kind, numbers in order.plan.get("held_back", {}).get("waiting", {}).items() %}{{ kind }}备单 {{ numbers | join("、") }} 所在的那张单还没有封版，先放进这个版本一起出；那张单要是还会出，请先出完它，再退回这一步重新提交，免得重复执行。{% endfor %}
+          {% if added.get("cancelled") %}已中止的单里还有 {{ added.cancelled | join("、") }}，没有补进来。要出，就退回第一步写进汇总单；确实不出，可以不管。{% endif %}
           {% if added.left_out %}按填写的没有补：{{ added.left_out | join("、") }}。{% endif %}{% endcall %}
         {% endif %}
         <p>任务：{{ order.plan.get("release_tasks", []) | join("；") }}</p>

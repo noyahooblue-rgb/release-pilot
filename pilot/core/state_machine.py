@@ -47,6 +47,7 @@ from pilot.core.human_steps import (
     steps_before,
     tasks_at,
     tasks_before,
+    uploaded_message,
     uploaded_paths,
 )
 from pilot.core.sanitize import SecretRedactor
@@ -358,8 +359,12 @@ class OrderStore:
         return self._redactor.redact(text, scrub_paths=True)
 
     def _clean_evidence(self, evidence: dict[str, Any] | None) -> str:
-        raw = json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)
-        return self._redactor.redact(raw, scrub_paths=True)
+        clean = self._redactor.redact_all(evidence or {}, scrub_paths=True)
+        return json.dumps(clean, ensure_ascii=False, sort_keys=True)
+
+    def _clean_plan(self, plan: dict[str, Any]) -> str:
+        """Paths stay: they are those of the summary, and a step reads them again."""
+        return json.dumps(self._redactor.redact_all(plan), ensure_ascii=False, sort_keys=True)
 
     def create_order(
         self,
@@ -373,9 +378,10 @@ class OrderStore:
             raise ValueError("version_name must not be empty")
         order_id = f"rp-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
-        plan_json = json.dumps(plan or {}, ensure_ascii=False, sort_keys=True)
         try:
             with self._db.transaction() as conn:
+                plan = self._with_leftover_in_tx(conn, vname, plan or {})
+                plan_json = json.dumps(plan, ensure_ascii=False, sort_keys=True)
                 conn.execute(
                     "INSERT INTO orders "
                     "(id, version_name, stage, checkpoint, external_ref, failed_stage, "
@@ -404,6 +410,23 @@ class OrderStore:
                 f"active release order already exists for version {vname}"
             ) from exc
         return self.get_order(order_id)
+
+    @staticmethod
+    def _with_leftover_in_tx(conn: sqlite3.Connection, version_name: str, plan: dict[str, Any]) -> dict[str, Any]:
+        """A cancelled order of this very version may have left its files in the relay, not sealed.
+
+        They are in the way exactly like those of a rejected round, so the new order has to know them.
+        """
+        rows = conn.execute(
+            "SELECT plan_json FROM orders WHERE version_name = ? AND stage = ?",
+            (version_name, Stage.CANCELLED.value),
+        ).fetchall()
+        left = set(plan.get("relay_leftover", []))
+        for row in rows:
+            old = json.loads(str(row["plan_json"]) or "{}")
+            if batch_key(old) == batch_key(plan):
+                left |= {*old.get("relay_leftover", []), *uploaded_paths(old)}
+        return {**plan, "relay_leftover": sorted(left)} if left else plan
 
     def get_order(self, order_id: str) -> Order:
         with self._db.read() as conn:
@@ -564,7 +587,7 @@ class OrderStore:
         actor: str = "system",
     ) -> Order:
         now = utc_now_iso()
-        plan_json = self._clean_evidence(plan)
+        plan_json = self._clean_plan(plan)
         with self._db.transaction() as conn:
             row = conn.execute("SELECT id FROM orders WHERE id = ?", (order_id,)).fetchone()
             if row is None:
@@ -698,18 +721,24 @@ class OrderStore:
         if made_from is not None and made_from != list_digest(order.plan):
             raise ValueError(f"构建 {ref} 是按旧清单出的，清单改过以后不能再用，请按新清单重新构建")
         # Orders of this very version may hand the build on, however often it changed hands. A functional
-        # version and the formal version made with it share one build, within their batch.
+        # version and the formal version made with it share one build, within their batch. Every batch copies
+        # the pipelines of the one before, and a copy counts from 1 again.
         family = {order.version_name, order.plan.get("formal_version"), order.plan.get("same_build_as")}
         owners = conn.execute(
             "SELECT o.version_name, o.plan_json FROM effects e JOIN orders o ON o.id = e.order_id "
             "WHERE e.action = ? AND e.external_ref = ?",
             (action, ref),
         ).fetchall()
-        if any(
-            row["version_name"] != order.version_name
-            and (row["version_name"] not in family or batch_key(json.loads(row["plan_json"])) != batch_key(order.plan))
-            for row in owners
-        ):
+        mine = batch_key(order.plan)
+
+        def is_taken(version_name: str, batch: str) -> bool:
+            if version_name == order.version_name:
+                return False
+            if batch != mine:
+                return action == TRIGGER_BUILD or not (batch and mine)
+            return version_name not in family
+
+        if any(is_taken(str(row["version_name"]), batch_key(json.loads(row["plan_json"]))) for row in owners):
             raise ValueError(f"构建编号 {ref} 已属于另一张发版单，请重新核对")
         for other in elsewhere_in_tx(conn, order.id, action):
             set_state_in_tx(conn, other.id, EffectState.ABANDONED)
@@ -938,7 +967,8 @@ class OrderStore:
                 raise ValueError("请填写结果，最多 500 字")
             done = {"by": actor, "at": utc_now_iso(), "result": note}
             tasks = {**cur.plan.get("tasks", {}), task_id: done}
-            self._save_plan_in_tx(conn, order_id, {**cur.plan, "tasks": tasks})
+            plan = {**cur.plan, "tasks": tasks}
+            self._save_plan_in_tx(conn, order_id, plan)
             self._audit.record(
                 "manual_action",
                 actor=actor,
@@ -948,7 +978,19 @@ class OrderStore:
                 detail={"task": task_id, "result": note},
                 conn=conn,
             )
-            if at_step:
+            left_here = self.waiting_tasks(plan, cur.failed_stage) if at_step else []
+            if left_here and is_uploaded(plan):
+                # Nothing for the program to do yet, and people record these checks one right after the other.
+                conn.execute(
+                    "UPDATE orders SET reason_message = ?, evidence_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        uploaded_message(left_here[0]),
+                        self._clean_evidence({**cur.evidence, "task": left_here[0].id}),
+                        utc_now_iso(),
+                        order_id,
+                    ),
+                )
+            elif at_step:
                 self._transition_in_tx(
                     conn,
                     order_id,
@@ -1001,7 +1043,7 @@ class OrderStore:
     def _save_plan_in_tx(self, conn: sqlite3.Connection, order_id: str, plan: dict[str, Any]) -> None:
         conn.execute(
             "UPDATE orders SET plan_json = ?, updated_at = ? WHERE id = ?",
-            (self._clean_evidence(plan), utc_now_iso(), order_id),
+            (self._clean_plan(plan), utc_now_iso(), order_id),
         )
 
     def record_unused_build(self, order_id: str, *, build_id: str, attempt: int) -> None:

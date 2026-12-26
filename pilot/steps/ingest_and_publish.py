@@ -22,7 +22,13 @@ from pilot.adapters.version_relay import (
 )
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
-from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
+from pilot.core.human_steps import (
+    BEFORE_SEAL,
+    HUMAN_TASK,
+    open_tasks,
+    uploaded_message,
+    uploaded_paths,
+)
 from pilot.core.state_machine import PUSH_ASKING, PUSH_QUEUED, Order, OrderStore, Stage
 from pilot.steps.formal_version import refuse_outdated
 from pilot.steps.handoff import HandoffSender
@@ -128,19 +134,28 @@ def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) ->
 def _refuse_sealing_others(
     store: OrderStore, relay: VersionRelayClient, order: Order, layer_path: str
 ) -> None:
-    """Sealing covers the whole layer: it would also seal what another order has not had checked."""
+    """Sealing covers the whole layer: it would also seal what another order has not had checked.
+
+    Paths of ``order`` itself are its own by now, also when a cancelled order of this version was there first.
+    """
+    own = set(uploaded_paths(order.plan))
     for other in store.list_orders(limit=1000):
         if other.id == order.id:
             continue
         paths = set(other.plan.get("relay_leftover", []))
         if open_tasks(store.human_tasks, other.plan, BEFORE_SEAL):
             paths |= set(uploaded_paths(other.plan))
-        for path in sorted(paths):
+        gone = other.stage == Stage.CANCELLED
+        for path in sorted(paths - own):
             if path.rpartition("/")[0] == layer_path and _is_unsealed(relay, path):
                 raise _StopError(
                     "LAYER_BEING_CHECKED",
-                    f"同一个目录里的 {path.rpartition('/')[2]} 还没有验证通过，现在封版会把它一起封掉。"
-                    "等它验证完再点重试；它已经不要了，就请中转站的系统管理员先删掉",
+                    f"同一个目录里的 {path.rpartition('/')[2]} "
+                    + ("是已经中止的单留下的" if gone else "还没有验证通过")
+                    + "，现在封版会把它一起封掉。"
+                    + ("" if gone else "等它验证完再点重试；它已经不要了，就")
+                    + "请中转站的系统管理员先删掉"
+                    + ("，再点重试" if gone else ""),
                     {"order_id": other.id, "target_path": path},
                 )
 
@@ -229,11 +244,13 @@ def run_ingest_and_seal(
                                 attempt_no=attempt_no,
                                 idempotency_key=idempotency_key,
                                 handoff=handoff,
+                                may_be_gone=_by_digest(part),
                             )
                         )
                         break
                     except RelayNotFoundError as exc:
-                        # Sessions do not survive a relay restart: rebuild once with attempt_no + 1.
+                        # Sessions do not survive a relay restart, and one whose files were removed is of
+                        # no use: rebuild once with attempt_no + 1.
                         if not client_ref or round_no == 1 or exc.code != "session_not_found":
                             raise
                         attempt_no += 1
@@ -255,7 +272,7 @@ def run_ingest_and_seal(
                 return store.fail_to_needs_action(
                     order_id,
                     reason_code=HUMAN_TASK,
-                    reason_message=f"已上传到中转站，还没有封版。请先完成“{waiting[0].name}”，然后在这里记录结果",
+                    reason_message=uploaded_message(waiting[0]),
                     actor=actor,
                     evidence={"task": waiting[0].id, "target_path": target_path},
                 )
@@ -377,8 +394,12 @@ def _ingest_once(
     attempt_no: int,
     idempotency_key: str,
     handoff: HandoffSender | None,
+    may_be_gone: bool,
 ) -> str:
     """Open (or replay) the session, send every file, complete. Returns the session id.
+
+    ``may_be_gone``: the relay can tell whether it still has this version. An administrator may have
+    removed the directory since, while its session still says that everything arrived.
 
     The relay re-hashes every file on complete (422 on any mismatch), so the local manifest
     is not compared against a relay value here.
@@ -398,8 +419,12 @@ def _ingest_once(
         external_ref=session_id,
         evidence={"session_id": session_id, "target_path": target_path, "attempt_no": attempt_no},
     )
-    if created.get("status") == "ingested":
-        return session_id  # taken in by an earlier run; the relay closed this session
+    if created.get("status") == "ingested":  # taken in by an earlier run; the relay closed this session
+        if client_ref and may_be_gone and _folder(relay_client, target_path) is None:
+            raise RelayNotFoundError(
+                "上传过的版本目录已经不在中转站里", status_code=404, code="session_not_found"
+            )
+        return session_id
     for fspec in files_spec:
         rel = str(fspec["rel"])
         if handoff is not None and handoff.send(

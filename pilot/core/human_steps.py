@@ -115,6 +115,10 @@ def is_uploaded(plan: dict[str, Any]) -> bool:
     return bool(ingest.get("uploaded")) and not ingest.get("sealed")
 
 
+def uploaded_message(task: HumanTask) -> str:
+    return f"已上传到中转站，还没有封版。请先完成“{task.name}”，然后在这里记录结果"
+
+
 def uploaded_paths(plan: dict[str, Any]) -> list[str]:
     """Where the package of this order goes in the relay, one path for each version."""
     package = plan.get("package") or {}
