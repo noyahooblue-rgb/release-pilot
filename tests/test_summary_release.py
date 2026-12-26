@@ -952,6 +952,8 @@ def test_sql_is_new_in_a_functional_version_and_complete_in_the_formal_one(on_si
     formal = on_site.to_build(FORMAL, same_build=True, summary="")
     page = on_site.site.opener.get(f"/orders/{formal}").text
     assert ">DEMO-4\nDEMO-2</textarea>" in page and "不要在测试环境再执行" in page
+    # Only the configuration keeps the number of the functional version.
+    assert page.count(f"这一份用功能版本号 {BASE}.01，不要用正式版本号") == 1
     # The number is that of the shared build; only the database archive was made by itself.
     part = on_site.builds(formal, "20", {"b.sql": b"1"}, config)
     assert "全量包" in release.refused(formal, "BUILD", builds=part)
