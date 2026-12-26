@@ -219,3 +219,10 @@ def test_a_database_without_room_answers_in_plain_words(tmp_path: Path, monkeypa
     monkeypatch.setattr(site.services.orders, "create_order", full)
     made = site.opener.post("/api/orders", json={"version_name": "DEMO-ABC-V1", "plan": {"batch": "B44"}})
     assert made.status_code == 507 and "磁盘满了" in made.json()["message"]
+
+
+def test_a_page_opened_on_a_full_disk_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = Site(tmp_path)
+    monkeypatch.setattr(site.services.orders, "list_orders", _no_space)
+    page = site.opener.get("/", headers={"accept": "text/html"})
+    assert page.status_code == 507 and "服务器磁盘满了" in page.text and "Errno" not in page.text
