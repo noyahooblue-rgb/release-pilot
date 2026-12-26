@@ -600,6 +600,16 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         except (OSError, ValueError, yaml.YAMLError):
             return None
 
+    def built_names(order: Order) -> list[str]:
+        """The sub-versions of the functional version whose build this formal one shares; [] when unknown."""
+        shape, base = shape_for_page(), str(order.plan.get("same_build_as", ""))
+        if shape is None or not base:
+            return []
+        try:
+            return [v.name for v in shape.names(base, [v.letter for v in order_versions(order.plan)])]
+        except ValueError:  # the rules were changed since; the page still has to open
+            return []
+
     def document_folders() -> list[str]:
         try:
             rules = services.pipeline.package_template().documents
@@ -782,6 +792,7 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             build_effect=build_effect,
             shape=shape_for_page(),
             sub_versions=order_versions(order.plan),
+            built_names=built_names(order),
             package_parts=package_parts(order.plan.get("package", {})),
             version_digest=version_digest,
             decision=next(iter(services.judge.for_order(order_id)), None),

@@ -317,7 +317,7 @@
             {% for p in shape.pipelines %}
             <fieldset class="part" data-pipeline="{{ p.id }}">
               <legend>上传产物：{{ p.name }}<span class="hint">{{ "只在有" ~ p.kind ~ "备单时填" if p.kind else "" if p.required else "这次没有就都不填" }}</span></legend>
-              {% if order.plan.get("same_build_as") and shape.rules(p.id) | selectattr("named_as_built") | list %}<div style="margin-bottom:12px">{% call banner("pending") %}这一份用功能版本号，不要用正式版本号。从构建机下载 {{ order.plan.same_build_as }} 这个文件夹；导出参数表时，每个实例分别填 {{ shape.names(order.plan.same_build_as, sub_versions | map(attribute="letter") | list) | map(attribute="name") | join("、") }}。{% endcall %}</div>{% endif %}
+              {% if order.plan.get("same_build_as") and shape.rules(p.id) | selectattr("named_as_built") | list %}<div style="margin-bottom:12px">{% call banner("pending") %}这一份用功能版本号，不要用正式版本号。从构建机下载 {{ order.plan.same_build_as }} 这个文件夹；导出参数表时，{% if built_names %}每个实例分别填 {{ built_names | join("、") }}{% else %}每个实例一次，版本号里的字母要对应{% endif %}。{% endcall %}</div>{% endif %}
               {% if p.built %}{% set before = last_archives.values() | selectattr("pipeline", "equalto", p.id) | map(attribute="build_id") | first %}<label class="lf" style="margin-bottom:12px">构建编号<span class="field"><input type="text" data-build-id maxlength="128"{% if p.required %} required{% endif %} autocomplete="off"{% if before %} placeholder="上次填的是 {{ before }}，沿用上次的产物就还填它"{% endif %}></span></label>{% endif %}
               {% for x in (sub_versions | map(attribute="letter") if p.each else [""]) %}
               {% set last = last_archives.get((p.id, x)) %}
