@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -345,46 +345,9 @@ def admin_site(tmp_path: Path) -> Site:
     return site
 
 
-def _token(site: Site, day: str) -> httpx.Response:
-    body = {"system": "version_relay", "secret": "demo-token", "endpoint": "http://127.0.0.1:1", "expires_on": day}
+def _token(site: Site) -> httpx.Response:
+    body = {"system": "version_relay", "secret": "demo-token", "endpoint": "http://127.0.0.1:1"}
     return site.boss.post("/api/settings/credentials", json=body)  # type: ignore[attr-defined,no-any-return]
-
-
-def _in_days(days: int) -> str:
-    return (date.today() + timedelta(days=days)).isoformat()
-
-
-def test_everybody_is_told_before_the_token_ends(admin_site: Site) -> None:
-    said = "中转站的令牌"
-    assert said not in admin_site.opener.get("/").text
-    assert _token(admin_site, _in_days(15)).status_code == 200
-    assert said not in admin_site.opener.get("/").text
-    assert _token(admin_site, _in_days(14)).status_code == 200
-    page = admin_site.opener.get("/").text
-    assert said in page and "还有 14 天" in page
-    assert said not in _login_page(admin_site)
-    assert "还有 14 天" in admin_site.boss.get("/settings").text  # type: ignore[attr-defined]
-
-
-def _login_page(site: Site) -> str:
-    from fastapi.testclient import TestClient
-
-    return TestClient(site.app).get("/").text
-
-
-def test_a_token_without_a_day_counts_as_ninety_days(admin_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("pilot.core.credentials.utc_now_iso", lambda: (datetime.now().astimezone() - timedelta(days=80)).isoformat())
-    answer = _token(admin_site, "")
-    assert answer.json()["expires_on"] == _in_days(10) and answer.json()["expiry_guessed"]
-    page = admin_site.opener.get("/").text
-    assert "还有 10 天" in page and "按 90 天算" in page
-
-
-@pytest.mark.parametrize("day", ["2026/1/1", "明年", _in_days(-1), _in_days(400)])
-def test_a_wrong_day_is_refused_and_nothing_is_stored(admin_site: Site, day: str) -> None:
-    refused = _token(admin_site, day)
-    assert refused.status_code == 400 and ("到期日" in refused.json()["detail"])
-    assert admin_site.services.credentials.get_secret("version_relay") is None
 
 
 # ---- the daily copy ----------------------------------------------------------------------
@@ -406,7 +369,7 @@ def _backup(site: Site, days: Days) -> DailyBackup:
 
 
 def test_a_copy_a_day_that_the_service_can_start_from(admin_site: Site, tmp_path: Path) -> None:
-    _token(admin_site, _in_days(60))
+    _token(admin_site)
     oid = admin_site.open_order()
     days = Days()
     backup = _backup(admin_site, days)
@@ -497,7 +460,7 @@ def test_copies_from_a_wrong_clock_do_not_push_out_the_new_ones(admin_site: Site
 
 
 def test_a_file_that_was_not_copied_well_is_no_backup(admin_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    _token(admin_site, _in_days(60))
+    _token(admin_site)
     backup = _backup(admin_site, Days())
     real = Path.read_bytes
 
@@ -657,13 +620,12 @@ def looking(admin_site: Site, browser: Browser) -> Iterator[tuple[Site, Eyes, Ey
 def test_the_pages_with_all_of_it(looking: tuple[Site, Eyes, Eyes]) -> None:
     site, boss, opener = looking
     boss.look("nothing to clean", "/settings", "现在没有可以清理的")
-    _token(site, _in_days(3))
+    _token(site)
     site.services.backup.problem = "没有备份成（OSError）"
     old = _finished(site, "DEMO-ABC-APP-WITH-A-VERY-LONG-NAME_V01.1_B44.12", 120)
     _finished(site, "DEMO-ABC-V2", 120)
-    boss.look("everything at once", "/settings", "还有 3 天")
-    boss.look("the reminders of the list", "/", "自动备份有问题")
-    opener.look("the reminder of the token", "/", "还有 3 天")
+    boss.look("everything at once", "/settings", "没有备份成")
+    boss.look("the reminder of the list", "/", "自动备份有问题")
 
     page = boss.page
     page.goto(HOST + "/settings")

@@ -9,7 +9,7 @@ import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -294,7 +294,6 @@ class SetCredentialRequest(BaseModel):
     secret: str
     username: str = ""
     endpoint: str = ""
-    expires_on: str = ""
 
 
 class CleanupItem(BaseModel):
@@ -305,10 +304,6 @@ class CleanupItem(BaseModel):
 
 class CleanupRequest(BaseModel):
     orders: list[CleanupItem]
-
-
-#: From how many days before its last day the relay token is mentioned on the pages.
-TOKEN_REMINDER_DAYS = 14
 
 
 class PilotServices:
@@ -634,16 +629,6 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
         meta = next((m for m in services.credentials.list_meta() if m.system == "version_relay"), None)
         return reachable(meta.endpoint) if meta else ""
 
-    def token_reminder() -> dict[str, Any] | None:
-        """What to say about a relay token that is about to end; None when there is nothing to say."""
-        meta = next((m for m in services.credentials.list_meta() if m.system == "version_relay"), None)
-        if meta is None or not meta.expires_on:
-            return None
-        left = (date.fromisoformat(meta.expires_on) - date.today()).days
-        if left > TOKEN_REMINDER_DAYS:
-            return None
-        return {"day": meta.expires_on, "left": left, "guessed": meta.expiry_guessed}
-
     def waiting_for(order: Order) -> list[str] | None:
         """Versions whose push this order waits for; None when it does not wait."""
         if order.stage != Stage.PUBLISHING or order.checkpoint != PUSH_QUEUED:
@@ -706,7 +691,6 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             stage_badge_class=_stage_badge_class,
             two_person_required=services.orders.two_person_required(),
             needs_batch=bool(cfg.relay_project),
-            token=token_reminder() if sess else None,
             backup_problem=services.backup.problem if sess and sess.role == "admin" else "",
             shape=shape_for_page(),
             tasks_left={
@@ -839,7 +823,6 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
             audit_events=audit_events,
             two_person_required=services.orders.two_person_required(),
             is_admin=is_admin,
-            token=token_reminder(),
             backup={"latest": services.backup.latest(), "problem": services.backup.problem, "keep": BACKUPS_KEPT},
             leftovers=services.cleaner.leftovers() if is_admin else [],
             keep_days=KEEP_DAYS,
@@ -1280,7 +1263,6 @@ def create_app(config: PilotConfig | None = None) -> FastAPI:
                 actor=sess.username,
                 username=body.username,
                 endpoint=body.endpoint,
-                expires_on=body.expires_on,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

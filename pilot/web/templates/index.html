@@ -1,5 +1,5 @@
 {% extends "_page.html" %}
-{% from "_ui.html" import icon, banner, big_number, chev, token_banner %}
+{% from "_ui.html" import icon, banner, big_number, chev %}
 {% set here = "/" %}
 {% block title %}{{ "发版单 · " if session else "登录 · " }}{% endblock %}
 {% block body %}
@@ -37,10 +37,9 @@
       <div class="actions"><button id="rp-create-open" class="btn btn-primary" type="button" aria-expanded="{{ 'false' if orders else 'true' }}" aria-controls="rp-create-section">{{ icon("plus") }}新建发版单</button></div>
     </header>
 
-    {% if token or backup_problem %}
+    {% if backup_problem %}
     <div style="margin-bottom:24px">
-      {% if token %}{{ token_banner(token, link=True) }}{% endif %}
-      {% if backup_problem %}{% call banner("pending") %}<b>每天的自动备份有问题。</b>{{ backup_problem }}{% endcall %}{% endif %}
+      {% call banner("pending") %}<b>每天的自动备份有问题。</b>{{ backup_problem }}{% endcall %}
     </div>
     {% endif %}
 

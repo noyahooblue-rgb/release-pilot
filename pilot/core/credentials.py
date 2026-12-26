@@ -27,7 +27,6 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -85,45 +84,6 @@ class CredentialMeta:
     username_hint: str
     updated_at: str
     account: str = ""
-    #: Last day of a relay token, like 2026-01-31; empty for the other systems.
-    expires_on: str = ""
-    #: Nobody entered the day: it is the relay's usual 90 days from when the token was stored.
-    expiry_guessed: bool = False
-
-
-#: How long the relay's tokens last unless somebody chose otherwise there, and at most.
-RELAY_TOKEN_DAYS = 90
-RELAY_TOKEN_MAX_DAYS = 365
-_HAS_EXPIRY = "version_relay"
-
-
-def _expiry(system: str, entry: dict[str, str]) -> tuple[str, bool]:
-    """(day, whether it is guessed)."""
-    if system != _HAS_EXPIRY:
-        return "", False
-    if entry.get("expires_on"):
-        return entry["expires_on"], False
-    try:
-        stored = datetime.fromisoformat(entry.get("updated_at", ""))
-    except ValueError:
-        return "", False
-    return (stored.astimezone().date() + timedelta(days=RELAY_TOKEN_DAYS)).isoformat(), True
-
-
-def _checked_expiry(system: str, text: str) -> str:
-    text = text.strip()
-    if not text or system != _HAS_EXPIRY:
-        return ""
-    try:
-        day = date.fromisoformat(text)
-    except ValueError as exc:
-        raise ValueError("到期日要写成 2026-01-31 这样") from exc
-    left = (day - date.today()).days
-    if left < 0:
-        raise ValueError("到期日已经过去了，请核对")
-    if left > RELAY_TOKEN_MAX_DAYS + 1:  # the two clocks may be a day apart
-        raise ValueError("中转站的令牌最长 365 天，请核对到期日")
-    return day.isoformat()
 
 
 class CryptoBackend(Protocol):
@@ -359,13 +319,11 @@ class CredentialStore:
         actor: str,
         username: str = "",
         endpoint: str = "",
-        expires_on: str = "",
     ) -> CredentialMeta:
         if system not in ALLOWED_CREDENTIAL_SYSTEMS:
             raise ValueError(f"unsupported credential system: {system}")
         if not secret.strip():
             raise ValueError("secret must not be empty")
-        last_day = _checked_expiry(system, expires_on)
 
         self._redactor.register_secret(secret)
         payload = json.dumps(
@@ -384,7 +342,6 @@ class CredentialStore:
                 "username_hint": _mask_username(username),
                 "updated_at": now,
                 "account": account,
-                "expires_on": last_day,
             }
             self._write_vault(vault)
 
@@ -398,7 +355,6 @@ class CredentialStore:
                 detail={"system": system, "endpoint": endpoint.strip(), "account": account},
             )
 
-        day, guessed = _expiry(system, {"expires_on": last_day, "updated_at": now})
         return CredentialMeta(
             system=system,
             configured=True,
@@ -406,8 +362,6 @@ class CredentialStore:
             username_hint=_mask_username(username),
             updated_at=now,
             account=account,
-            expires_on=day,
-            expiry_guessed=guessed,
         )
 
     def get_secret(self, system: str) -> CredentialPayload | None:
@@ -442,7 +396,6 @@ class CredentialStore:
         for system in sorted(ALLOWED_CREDENTIAL_SYSTEMS):
             entry = vault.get(system)
             if entry:
-                day, guessed = _expiry(system, entry)
                 result.append(
                     CredentialMeta(
                         system=system,
@@ -451,8 +404,6 @@ class CredentialStore:
                         username_hint=entry.get("username_hint", ""),
                         updated_at=entry.get("updated_at", ""),
                         account=entry.get("account", ""),
-                        expires_on=day,
-                        expiry_guessed=guessed,
                     )
                 )
             else:

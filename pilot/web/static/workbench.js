@@ -586,15 +586,12 @@
       const endpoint = form.querySelector('input[name="endpoint"]').value.trim();
       const secretInput = form.querySelector('input[name="secret"]');
       const secret = secretInput.value;
-      const lastDay = form.querySelector('input[name="expires_on"]');
       if (!secret) {
         showToast(toast, "请输入新的凭据密钥（不会明文回显）", true);
         return;
       }
       try {
-        await busy(e.submitter, () => postJson("/api/settings/credentials", {
-          system, username, endpoint, secret, expires_on: lastDay ? lastDay.value.trim() : "",
-        }));
+        await busy(e.submitter, () => postJson("/api/settings/credentials", { system, username, endpoint, secret }));
         secretInput.value = "";
         reload("已加密保存");
       } catch (err) {

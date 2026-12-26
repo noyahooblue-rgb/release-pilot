@@ -1,5 +1,5 @@
 {% extends "_page.html" %}
-{% from "_ui.html" import icon, banner, chev, token_banner %}
+{% from "_ui.html" import icon, banner, chev %}
 {% set here = "/settings" %}
 {% block title %}凭据与审计 · {% endblock %}
 {% block body %}
@@ -29,7 +29,6 @@
       <div class="section-head"><h2>外部系统凭据</h2></div>
       {% if can_manage_credentials %}
       <p class="lead">密码和令牌加密保存，存进去之后谁也看不到原文，只能换新的。</p>
-      {% if token %}<div style="margin-bottom:16px">{{ token_banner(token) }}</div>{% endif %}
       <div class="rows">
         {% for sys_key in allowed_systems %}
           {% set meta = creds_by_sys.get(sys_key) %}
@@ -37,7 +36,7 @@
             <summary>
               <div class="grow">
                 <div class="nm">{{ system_labels.get(sys_key, sys_key) }}</div>
-                <div class="hint">{% if meta.configured %}{{ meta.updated_at | local_time }} 更新{% if meta.account %}，由 {{ meta.account }} 录入{% endif %}{% if meta.expires_on %}，{{ meta.expires_on }} {{ "前后到期（没有填到期日，按 90 天算）" if meta.expiry_guessed else "到期" }}{% endif %}{% else %}还没有录入{% endif %}</div>
+                <div class="hint">{% if meta.configured %}{{ meta.updated_at | local_time }} 更新{% if meta.account %}，由 {{ meta.account }} 录入{% endif %}{% else %}还没有录入{% endif %}</div>
               </div>
               <span class="cap badge {{ 'badge-ok' if meta.configured else '' }}">{{ "已配置" if meta.configured else "未配置" }}</span>
               {{ chev() }}
@@ -47,7 +46,6 @@
                 <label class="lf">服务地址<span class="field"><input name="endpoint" type="text" autocomplete="off" spellcheck="false" value="{{ meta.endpoint if meta else '' }}"></span></label>
                 <label class="lf">账号<span class="field"><input name="username" type="text" autocomplete="off" placeholder="{{ '现为 ' ~ meta.username_hint if meta.username_hint else '可不填' }}"></span></label>
                 <label class="lf">新密码或令牌<span class="field"><input name="secret" type="password" autocomplete="new-password"></span></label>
-                {% if sys_key == "version_relay" %}<label class="lf">令牌到期日<span class="field"><input name="expires_on" type="text" autocomplete="off" inputmode="numeric" placeholder="例如 2026-12-31，不填按 90 天算"></span></label>{% endif %}
                 <button class="btn btn-primary" type="submit">加密保存</button>
               </div>
               <div class="msg"></div>
