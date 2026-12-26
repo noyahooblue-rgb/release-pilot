@@ -201,6 +201,7 @@ def test_pages_of_the_list_the_settings_and_the_helper(
     desk.do({"rows": ROWS})
     opener.look("a draft of the helper", order, "rp-use-draft")
     assert desk.typed(helper_checked=True).status_code in (200, 400)
+    desk.wait(desk.oid, "CHECK_MATERIALS", "MANUAL_STEP")  # until then the list says that it is running
     opener.look("the list", "/", "要处理的")
 
 
