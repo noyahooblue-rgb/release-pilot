@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -432,16 +433,20 @@ def test_an_old_copy_that_cannot_go_is_named_and_tried_again(
     days = Days()
     backup = _backup(admin_site, days)
     backup.folder.mkdir()
-    for n in range(20, 20 + KEEP):
+    for n in range(19, 20 + KEEP):
         (backup.folder / f"202512{n}").mkdir()
+    really = shutil.rmtree
 
-    def in_use(_path: Path) -> None:
-        raise PermissionError(13, "in use")
+    def in_use(path: Path) -> None:
+        if path.name == "20251220":
+            raise PermissionError(13, "in use")
+        really(path)
 
     with monkeypatch.context() as busy:
         busy.setattr("pilot.core.backup.shutil.rmtree", in_use)
         assert backup.run_if_due()
-    assert "已经做好" in backup.problem and "没有备份成" not in backup.problem
+    assert "已经做好" in backup.problem and "没有备份成" not in backup.problem and "20251220" in backup.problem
+    assert not (backup.folder / "20251219").exists(), "one that is in use must not keep the others"
     assert not backup.run_if_due() and not backup.problem, "an hour later, with today's copy there"
     assert not (backup.folder / "20251220").exists() and (backup.folder / "20260101").is_dir()
 
