@@ -705,7 +705,7 @@ class ManualResults:
         if not reason:
             raise ValueError(
                 f"正式版本要和程序清单对得上：{'；'.join(what)}。请核对汇总单，包要用整个批次的全量包，不是增量包或旧包；"
-                "确实没有问题，就在“写明原因”那一格写清楚，放行人会看到"
+                "确实没有问题，就在“对不上的原因”那一格写清楚，放行人会看到"
             )
         return {"what": what, "reason": reason}
 

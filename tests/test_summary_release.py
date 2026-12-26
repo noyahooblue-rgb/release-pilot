@@ -953,6 +953,7 @@ def test_sql_is_new_in_a_functional_version_and_complete_in_the_formal_one(on_si
     page = on_site.site.opener.get(f"/orders/{formal}").text
     assert ">DEMO-4\nDEMO-2</textarea>" in page and "不要在测试环境再执行" in page
     # Only the configuration keeps the number of the functional version.
+    assert page.count('data-build-id value="20"') == 2 and "构建编号已经从那张单带出来" in page
     assert page.count("这一份用功能版本号，不要用正式版本号") == 1
     assert f"从构建机下载 {BASE}.01 这个文件夹" in page
     # The table of parameters is exported once for each version, under the number with its letter.
