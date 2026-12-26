@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import time
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -448,30 +449,34 @@ def test_rb4_5_job_failed_or_unknown_needs_action(
 
 
 class _Together(BaseHTTPMiddleware):
-    """Counts the requests that are inside at the same moment, however slow the machine is."""
+    """Lets requests through in full groups only, so that the speed of the machine does not matter."""
 
-    now = peak = 0
-    wanted = 1
+    size = 1  # how many must be inside at the same moment
+    grouped = 0  # for this many requests; the last modules cannot fill a group
+    came = now = peak = 0
+    short = False  # a group was not filled
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         cls = _Together
+        if request.url.path == "/api/v1/user":  # the check of the token, before the modules
+            return await call_next(request)
+        cls.came += 1
         cls.now += 1
         cls.peak = max(cls.peak, cls.now)
         try:
-            # The first ones wait for the others; when these never come, the count says so.
-            for _ in range(500):
-                if cls.peak >= cls.wanted or request.url.path == "/api/v1/user":
-                    break
-                await asyncio.sleep(0.01)
-            else:
-                cls.wanted = 1  # waited once, that is enough
+            if cls.came <= cls.grouped:
+                full = ((cls.came - 1) // cls.size + 1) * cls.size
+                deadline = time.monotonic() + 5
+                while cls.came < full and not cls.short:
+                    cls.short = time.monotonic() > deadline
+                    await asyncio.sleep(0.005)
             return await call_next(request)
         finally:
             cls.now -= 1
 
     @classmethod
-    def expect(cls, wanted: int) -> None:
-        cls.now, cls.peak, cls.wanted = 0, 0, wanted
+    def expect(cls, size: int, grouped: int) -> None:
+        cls.size, cls.grouped, cls.came, cls.now, cls.peak, cls.short = size, grouped, 0, 0, 0, False
 
 
 def _material_order(store: Any, version: str, entries: list[dict[str, Any]]) -> str:
@@ -504,22 +509,24 @@ def test_rb4_6_materials_concurrent_and_ordered(tmp_path: Path) -> None:
         client = CodeRepoClient(base_url=url, token=VALID_DEMO_TOKEN)
 
         oid_serial = _material_order(store, "DEMO-ABC-V6-serial", _entries())
-        _Together.expect(1)
+        _Together.expect(1, 0)
         serial = run_check_materials(
             store, oid_serial, client, actor=ACTOR, audit=audit, max_workers=1
         )
         assert serial.stage == Stage.BUILD
-        assert _Together.peak == 1
+        assert _Together.peak == 1 and _Together.came == 50
 
         oid_par = _material_order(store, "DEMO-ABC-V6-parallel", _entries())
-        _Together.expect(4)
+        # Four workers take 4 + 4 + 2 modules of five requests each: the first 40 come in fours.
+        _Together.expect(4, 40)
         parallel = run_check_materials(
             store, oid_par, client, actor=ACTOR, audit=audit, max_workers=4
         )
         assert parallel.stage == Stage.BUILD
         assert parallel.plan["material_check"]["checked_count"] == 10
-        assert _Together.peak == 4
+        assert _Together.peak == 4 and not _Together.short and _Together.came == 50
 
+        _Together.expect(1, 0)
         # Issues come back in plan order even though entries run concurrently.
         oid_bad = _material_order(store, "DEMO-ABC-V6-bad", _entries(bad_manual={2, 5, 7}))
         bad = run_check_materials(store, oid_bad, client, actor=ACTOR, audit=audit, max_workers=4)
