@@ -25,6 +25,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Protocol, TypeVar
 
+from pilot.core.disk import DISK_FULL, DISK_FULL_TEXT, is_disk_full
 from pilot.core.state_machine import (
     InvalidTransitionError,
     Order,
@@ -222,6 +223,8 @@ class StepExecutor:
             name = f"步骤 {order.stage.value} 意外出错（{type(exc).__name__}）"
             evidence = {"stage": order.stage.value, "error_type": type(exc).__name__}
             try:
+                if is_disk_full(exc):
+                    return self._stop_order(order, reopened, DISK_FULL_TEXT, evidence, DISK_FULL)
                 return self._stop_order(order, reopened, f"{name}：{exc}", evidence)
             except (InvalidTransitionError, OrderNotFoundError):  # the stage moved meanwhile
                 return self._look(order.id)
@@ -230,7 +233,7 @@ class StepExecutor:
             except Exception:  # noqa: BLE001 - the text itself cannot be stored
                 return self._stop_order(order, reopened, f"{name}，出错说明存不下来", evidence)
 
-    def _stop_order(self, order: Order, reopened: int, message: str, evidence: dict[str, Any]) -> Order:
+    def _stop_order(self, order: Order, reopened: int, message: str, evidence: dict[str, Any], code: str = "STEP_EXCEPTION") -> Order:
         """Record a failed step. One that was recorded, and retried by a person since, is left alone."""
 
         def record() -> Order:
@@ -238,7 +241,7 @@ class StepExecutor:
                 return self._store.get_order(order.id)
             return self._store.fail_to_needs_action(
                 order.id,
-                reason_code="STEP_EXCEPTION",
+                reason_code=code,
                 reason_message=message,
                 actor="system",
                 evidence=evidence,

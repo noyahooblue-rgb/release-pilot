@@ -17,6 +17,7 @@ import httpx
 from pilot.adapters.asset_platform import RawOrderEntry
 from pilot.adapters.version_relay import RelayNotFoundError, VersionRelayClient, VersionRelayError
 from pilot.core.credential_provider import CredentialUnavailableError
+from pilot.core.disk import need_room
 from pilot.core.effects import build_key
 from pilot.core.human_steps import list_digest
 from pilot.core.state_machine import InvalidTransitionError, Order, OrderStore, Stage
@@ -232,16 +233,23 @@ class NotSealedError(ValueError):
     """The relay has the version but no digest: its layer is not sealed (any more)."""
 
 
-def relay_has_version(relay: RelayFactory, target_path: str, expected: str) -> tuple[bool, dict[str, Any]]:
+def relay_has_version(
+    relay: RelayFactory, target_path: str, expected: str, *, explain: bool = False
+) -> tuple[bool, dict[str, Any]]:
     """(checked, answer) for a sealed version. Raises ValueError when the relay contradicts us.
 
-    checked=False means that the relay could not be asked, not that anything is wrong.
+    checked=False means that the relay could not be asked, not that anything is wrong. A caller
+    that has to say why passes ``explain=True`` and gets the error itself.
     """
     try:
         answer = relay().get_version_status(target_path)
     except RelayNotFoundError as exc:
         raise ValueError(f"中转站里还没有这个版本：{target_path}") from exc
-    except (CredentialUnavailableError, VersionRelayError, httpx.HTTPError, ValueError):
+    except (CredentialUnavailableError, VersionRelayError, httpx.HTTPError):
+        if explain:
+            raise
+        return False, {}
+    except ValueError:  # not JSON
         return False, {}
     folder = answer.get("folder")
     if not isinstance(folder, dict):
@@ -463,6 +471,7 @@ class ManualResults:
         name = f"{order.id}_manual_{uuid.uuid4().hex[:8]}.zip"
         artifact = self._artifacts / name
         try:
+            need_room(self._artifacts, source.stat().st_size)
             shutil.copyfile(source, artifact)
             size, sha = sha256_stream(artifact)
             done = self._store.complete_by_hand(
@@ -562,6 +571,7 @@ class ManualResults:
         theirs = self._functional_archives(order)
         copies: list[Path] = []
         parts: list[dict[str, Any]] = []
+        need_room(self._artifacts, sum(source.stat().st_size for _, _, source, _, _ in new))
         try:
             for pipeline, letter, source, given_name, uploader in wanted:
                 if (pipeline, letter) in kept:
