@@ -119,12 +119,15 @@ class DailyBackup:
                 problem = DISK_FULL_TEXT if is_disk_full(exc) else f"今天没有备份成（{type(exc).__name__}）"
                 log.error("daily backup failed: %s", type(exc).__name__)
         if not problem:
-            try:
-                for old in self._until_today()[KEEP:]:
+            stuck = []
+            for old in self._until_today()[KEEP:]:
+                try:
                     shutil.rmtree(old)
-            except OSError as exc:
-                problem = "今天的备份已经做好，但有旧备份删不掉，可能有人正开着那个文件夹"
-                log.error("an old backup cannot be removed: %s", type(exc).__name__)
+                except OSError as exc:
+                    stuck.append(old.name)
+                    log.error("an old backup cannot be removed: %s", type(exc).__name__)
+            if stuck:
+                problem = f"今天的备份已经做好，但旧备份 {'、'.join(sorted(stuck))} 删不掉，可能有人正开着这个文件夹"
         self.problem = problem
         return made
 
