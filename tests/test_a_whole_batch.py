@@ -8,6 +8,7 @@ import pytest
 from test_sub_versions import BASE, LAYER, VM, VO, VY
 from test_summary_release import FORMAL, Pair, SummaryRelease, form
 
+from pilot.adapters.version_relay import VersionRelayError
 from pilot.core.sanitize import SecretRedactor
 
 __all__ = ["pair", "release"]
@@ -95,6 +96,78 @@ def test_files_of_a_cancelled_version_are_not_sealed_with_another(release: Summa
     assert "已经中止" in message and "删掉" in message and not release.relay.sealed
 
 
+def test_reopened_with_fewer_letters_does_not_ask_to_remove_its_own_upload(release: SummaryRelease) -> None:
+    cancel(release, release.to_uploaded())
+    oid = release.open(BASE, letters=["Y"])
+    release.to_build(oid)
+    builds = release.builds(oid)
+    builds["config"]["files"] = {"Y": "conf_Y.zip"}
+    release.fill(oid, "BUILD", builds=builds)
+    release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
+    del release.relay.stored[f"{LAYER}/{VY}"]
+    release.retry(oid)
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    for task in ("developer_check", "start_check"):
+        assert release.record(oid, task) == 200
+    # O and M of the cancelled order are still there, so it has to be about those.
+    release.site.wait(oid, "INGEST", "LAYER_BEING_CHECKED")
+    for v in (VO, VM):
+        del release.relay.stored[f"{LAYER}/{v}"]
+    release.retry(oid)
+    release.approve_ready(oid)
+
+
+def test_a_cancelled_order_that_was_checked_is_not_sealed_along(
+    release: SummaryRelease, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, seal = release.to_uploaded(), release.relay.seal
+
+    def away(**_: Any) -> None:
+        raise VersionRelayError("网络中断")
+
+    monkeypatch.setattr(release.relay, "seal", away)
+    for task in ("developer_check", "start_check"):
+        assert release.record(first, task) == 200
+    release.site.wait(first, "INGEST", "RELAY_ERROR")
+    monkeypatch.setattr(release.relay, "seal", seal)
+    cancel(release, first)
+    other = release.to_uploaded("DEMO-ABC-APP_V01.2_B44")
+    for task in ("developer_check", "start_check"):
+        assert release.record(other, task) == 200
+    release.site.wait(other, "INGEST", "LAYER_BEING_CHECKED")
+
+
+def test_an_old_directory_written_in_another_case_is_the_same(release: SummaryRelease) -> None:
+    cancel(release, release.to_uploaded())
+    oid = reopened(release)
+    release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
+    order = release.store.get_order(oid)
+    left = [p.casefold() for p in order.plan["relay_leftover"]]  # as if the batch had been typed as b44
+    release.store.update_plan(oid, plan={**order.plan, "relay_leftover": left})
+    release.retry(oid)
+    release.site.wait(oid, "INGEST", "RELAY_OLD_CONTENT")
+    release.relay.stored.clear()
+    release.retry(oid)
+    release.site.wait(oid, "INGEST", "HUMAN_TASK")
+    assert release.store.get_order(oid).plan["relay_leftover"] == []
+
+
+def test_a_version_that_was_opened_again_and_checked_does_not_hold_up_others(release: SummaryRelease) -> None:
+    cancel(release, release.to_uploaded())
+    again = reopened(release)
+    release.site.wait(again, "INGEST", "RELAY_OLD_CONTENT")
+    release.relay.stored.clear()
+    release.retry(again)
+    release.site.wait(again, "INGEST", "HUMAN_TASK")
+    other = release.to_uploaded("DEMO-ABC-APP_V01.2_B44")
+    for oid in (again, other):
+        for task in ("developer_check", "start_check"):
+            assert release.record(oid, task) == 200
+        if oid == again:
+            release.site.wait(oid, "INGEST", "LAYER_BEING_CHECKED")
+    release.approve_ready(other)
+
+
 # ---- the relay lost what was uploaded ----------------------------------------------
 
 
@@ -163,25 +236,28 @@ def test_the_last_functional_version_must_have_every_letter_of_the_batch(pair: P
     why = release.refused(last, "COLLECT_PLAN", summary=form(), formal_version=FORMAL)
     assert "O、Y" in why and "中止" in why and "不要补" in why
     release.fill(last, "COLLECT_PLAN", summary=form(), formal_version=FORMAL, left_out="Y,O")
+    whole = release.open(BASE + ".02")
+    assert "又写了不要补" in release.refused(whole, "COLLECT_PLAN", summary=form(), formal_version=FORMAL, left_out="Y")
     assert pair.store.get_order(last).plan["batch_added"]["left_out"] == ["O", "Y"]
 
 
 def test_a_ticket_of_a_cancelled_order_is_not_lost_in_silence(pair: Pair) -> None:
     release = pair.release
     gone = release.open(BASE)
-    release.fill(gone, "COLLECT_PLAN", summary=form(sql="DEMO-2", config="DEMO-9", files="sql/a.sql"))
+    release.fill(gone, "COLLECT_PLAN", summary=form(sql="DEMO-2", config="DEMO-9", modules="demo-core,demo-gone", files="sql/a.sql,sql/gone.sql"))
     release.site.wait(gone, "CHECK_MATERIALS", "MANUAL_STEP")
     cancel(release, gone)
     last = release.open(BASE + ".01")
     release.fill(last, "COLLECT_PLAN", summary=form(sql="DEMO-2", files="sql/a.sql"), formal_version=FORMAL)
-    assert pair.store.get_order(last).plan["batch_added"]["cancelled"] == ["DEMO-9"]
+    assert pair.store.get_order(last).plan["batch_added"]["cancelled"] == ["DEMO-9", "demo-gone"]
     page = pair.site.opener.get(f"/orders/{last}").text
-    assert "已中止的单里还有 DEMO-9" in page
+    assert "已中止的单里还有 DEMO-9、demo-gone、sql/gone.sql，" in page
     release.site.wait(last, "CHECK_MATERIALS", "MANUAL_STEP")
     pair.back(last, "COLLECT_PLAN")
     summary = form(sql="DEMO-2", files="sql/a.sql")
-    release.fill(last, "COLLECT_PLAN", summary=summary, formal_version=FORMAL, left_out="DEMO-9")
-    assert pair.store.get_order(last).plan["batch_added"]["cancelled"] == []
+    release.fill(last, "COLLECT_PLAN", summary=summary, formal_version=FORMAL, left_out="DEMO-9,demo-gone,sql/gone.sql")
+    added = pair.store.get_order(last).plan["batch_added"]
+    assert added["cancelled"] == added["cancelled_files"] == []
 
 
 def test_a_long_list_of_files_is_folded(release: SummaryRelease) -> None:

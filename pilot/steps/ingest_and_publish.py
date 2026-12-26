@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -114,13 +114,18 @@ def _is_unsealed(relay: VersionRelayClient, path: str) -> bool:
     return folder is not None and not folder.get("digest")
 
 
-def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) -> None:
-    """After going back, the files of the rejected round are still in the relay, not sealed.
+def _same_on_windows(paths: Iterable[str]) -> set[str]:
+    return {path.casefold() for path in paths}
+
+
+def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]], leftover: list[str]) -> None:
+    """After going back, the files of the rejected round (``leftover``) are still in the relay, not sealed.
 
     The relay refuses a changed file but keeps one that the new package no longer has, and sealing
     would take it in. This platform never removes anything there, so a person has to.
     """
-    old = [part for part in parts if _is_unsealed(relay, part["target_path"])]
+    known = _same_on_windows(leftover)
+    old = [p for p in parts if p["target_path"].casefold() in known and _is_unsealed(relay, p["target_path"])]
     if old:
         names = "、".join(str(part["folder"]) for part in old)
         raise _StopError(
@@ -138,15 +143,18 @@ def _refuse_sealing_others(
 
     Paths of ``order`` itself are its own by now, also when a cancelled order of this version was there first.
     """
-    own = set(uploaded_paths(order.plan))
-    for other in store.list_orders(limit=1000):
-        if other.id == order.id:
-            continue
-        paths = set(other.plan.get("relay_leftover", []))
-        if open_tasks(store.human_tasks, other.plan, BEFORE_SEAL):
-            paths |= set(uploaded_paths(other.plan))
+    own = _same_on_windows(uploaded_paths(order.plan))
+    others = [o for o in store.list_orders(limit=1000) if o.id != order.id]
+    # What a cancelled order left there belongs to the order that was opened for the version since.
+    taken_on = _same_on_windows(p for o in others if o.stage != Stage.CANCELLED for p in uploaded_paths(o.plan))
+    for other in others:
         gone = other.stage == Stage.CANCELLED
-        for path in sorted(paths - own):
+        paths = set(other.plan.get("relay_leftover", []))
+        if gone or open_tasks(store.human_tasks, other.plan, BEFORE_SEAL):
+            paths |= set(uploaded_paths(other.plan))
+        for path in sorted(paths):
+            if path.casefold() in own or (gone and path.casefold() in taken_on):
+                continue
             if path.rpartition("/")[0] == layer_path and _is_unsealed(relay, path):
                 raise _StopError(
                     "LAYER_BEING_CHECKED",
@@ -216,12 +224,14 @@ def run_ingest_and_seal(
         except RelayNotFoundError:
             client_ref = ""
         if order.plan.get("relay_leftover"):
-            _refuse_leftovers(relay_client, parts)
+            _refuse_leftovers(relay_client, parts, order.plan["relay_leftover"])
             # A name that is free now only gets what this round sends. A sealed one stays marked:
             # an administrator may open it again, with the old files still in it.
             plan = dict(store.get_order(order_id).plan)
-            free = {p["target_path"] for p in parts if _folder(relay_client, p["target_path"]) is None}
-            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p not in free]
+            free = _same_on_windows(
+                p["target_path"] for p in parts if _folder(relay_client, p["target_path"]) is None
+            )
+            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p.casefold() not in free]
             store.update_plan(order_id, plan=plan, actor=actor)
 
         with relay_client.ingest_slot():

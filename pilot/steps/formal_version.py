@@ -192,6 +192,11 @@ def with_whole_batch(
             f"要出，请中止这张单，重新开单时把 {'、'.join(sorted(absent))} 也勾上；"
             "正式版本确实不出，就把它写进“不要补进来的”那一格"
         )
+    if unwanted & _letters(order):
+        raise ValueError(
+            f"这张单勾了 {'、'.join(sorted(unwanted & _letters(order)))}，又写了不要补。"
+            "确实不出，请中止这张单，重新开单时不要勾它"
+        )
     if unwanted & had:
         raise ValueError(
             f"{'、'.join(sorted(unwanted & had))} 写在这次的汇总单里，又写了不要补。确实撤掉了，请从汇总单里删掉"
@@ -223,9 +228,13 @@ def with_whole_batch(
         seen |= {*theirs, *jobs, *files}
         files_before |= (files & released_files) - unwanted
     dropped: set[str] = set()
+    dropped_files: set[str] = set()
     for other in _batch_orders(store, order, cancelled=True):
         dropped |= {*(str(t["number"]) for t in other.plan["tickets"]), *map(str, other.plan.get("release_tasks", []))}
-    seen |= dropped
+        dropped |= {str(e["module"]) for e in other.plan["entries"]}
+        dropped_files |= {*(other.plan.get("form") or {}).get("files", [])}
+        dropped_files |= {f for t in other.plan["tickets"] for f in t["files"]}
+    seen |= dropped | dropped_files
     if unwanted - seen:
         raise ValueError(
             f"不要补的 {'、'.join(sorted(unwanted - seen))}，在这个批次以前的单里没有找到，请核对有没有写错"
@@ -241,6 +250,7 @@ def with_whole_batch(
         found = {kind: sorted(n for k, n in pairs - this_time if k == kind) for kind in sorted(apart)}
         return {kind: numbers for kind, numbers in found.items() if numbers}
 
+    all_files = {*(form or {}).get("files", []), *(f for t in tickets.values() for f in t["files"])}
     held = {
         "tickets": by_kind(before),
         "files": sorted(files_before - own_files),
@@ -262,6 +272,7 @@ def with_whole_batch(
             "tasks": [t for t in tasks if t not in had],
             "left_out": sorted(unwanted),
             # Perhaps withdrawn, perhaps only the order was: a person has to know.
-            "cancelled": sorted(dropped - unwanted - {*tickets, *tasks}),
+            "cancelled": sorted(dropped - unwanted - {*tickets, *tasks, *modules}),
+            "cancelled_files": sorted(dropped_files - unwanted - all_files),
         },
     }

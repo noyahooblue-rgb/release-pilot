@@ -402,7 +402,8 @@
           {% else %}对照以前的 {{ added.orders | length }} 张单，没有要补的。{% endif %}
           {% for kind, numbers in order.plan.get("held_back", {}).get("tickets", {}).items() %}{{ kind }}备单 {{ numbers | join("、") }} 以前的版本已经出过，这个功能版本不再出，留给正式版本的全量包。{% endfor %}
           {% for kind, numbers in order.plan.get("held_back", {}).get("waiting", {}).items() %}{{ kind }}备单 {{ numbers | join("、") }} 所在的那张单还没有封版，先放进这个版本一起出；那张单要是还会出，请先出完它，再退回这一步重新提交，免得重复执行。{% endfor %}
-          {% if added.get("cancelled") %}已中止的单里还有 {{ added.cancelled | join("、") }}，没有补进来。要出，就退回第一步写进汇总单；确实不出，可以不管。{% endif %}
+          {% set gone_files = added.get("cancelled_files", []) %}
+          {% if added.get("cancelled") or gone_files %}已中止的单里还有 {{ (added.get("cancelled", []) + (gone_files if gone_files | length <= 20 else [gone_files | length ~ " 个程序清单里的文件"])) | join("、") }}，没有补进来。要出，就退回第一步写进汇总单；确实不出，可以不管。{% endif %}
           {% if added.left_out %}按填写的没有补：{{ added.left_out | join("、") }}。{% endif %}{% endcall %}
         {% endif %}
         <p>任务：{{ order.plan.get("release_tasks", []) | join("；") }}</p>
