@@ -7,6 +7,7 @@ import re
 import threading
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 SESSION_TOKEN_PREFIX = "rps_"
 CSRF_TOKEN_PREFIX = "rpc_"
@@ -115,6 +116,23 @@ class SecretRedactor:
                 paths_snapshot = list(self._extra_paths)
             out = scrub_server_paths(out, extra_prefixes=paths_snapshot)
         return out
+
+    def redact_all(self, value: Any, *, scrub_paths: bool = False) -> Any:
+        """``value`` with every text in it redacted, one by one.
+
+        Never redact JSON as one text: its escaped backslashes look like a network path, and a
+        replacement may take a quote away.
+        """
+        if isinstance(value, str):
+            return self.redact(value, scrub_paths=scrub_paths)
+        if isinstance(value, dict):
+            return {
+                self.redact(str(k), scrub_paths=scrub_paths): self.redact_all(v, scrub_paths=scrub_paths)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self.redact_all(v, scrub_paths=scrub_paths) for v in value]
+        return value
 
 
 def scrub_server_paths(text: str, *, extra_prefixes: Iterable[str] = ()) -> str:

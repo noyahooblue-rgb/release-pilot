@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,13 @@ from pilot.adapters.version_relay import (
 )
 from pilot.core.audit import AuditLogger
 from pilot.core.auth import AuthManager, UserSession
-from pilot.core.human_steps import BEFORE_SEAL, HUMAN_TASK, open_tasks, uploaded_paths
+from pilot.core.human_steps import (
+    BEFORE_SEAL,
+    HUMAN_TASK,
+    open_tasks,
+    uploaded_message,
+    uploaded_paths,
+)
 from pilot.core.state_machine import PUSH_ASKING, PUSH_QUEUED, Order, OrderStore, Stage
 from pilot.steps.formal_version import refuse_outdated
 from pilot.steps.handoff import HandoffSender
@@ -108,13 +114,18 @@ def _is_unsealed(relay: VersionRelayClient, path: str) -> bool:
     return folder is not None and not folder.get("digest")
 
 
-def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) -> None:
-    """After going back, the files of the rejected round are still in the relay, not sealed.
+def _same_on_windows(paths: Iterable[str]) -> set[str]:
+    return {path.casefold() for path in paths}
+
+
+def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]], leftover: list[str]) -> None:
+    """After going back, the files of the rejected round (``leftover``) are still in the relay, not sealed.
 
     The relay refuses a changed file but keeps one that the new package no longer has, and sealing
     would take it in. This platform never removes anything there, so a person has to.
     """
-    old = [part for part in parts if _is_unsealed(relay, part["target_path"])]
+    known = _same_on_windows(leftover)
+    old = [p for p in parts if p["target_path"].casefold() in known and _is_unsealed(relay, p["target_path"])]
     if old:
         names = "、".join(str(part["folder"]) for part in old)
         raise _StopError(
@@ -128,19 +139,31 @@ def _refuse_leftovers(relay: VersionRelayClient, parts: list[dict[str, Any]]) ->
 def _refuse_sealing_others(
     store: OrderStore, relay: VersionRelayClient, order: Order, layer_path: str
 ) -> None:
-    """Sealing covers the whole layer: it would also seal what another order has not had checked."""
-    for other in store.list_orders(limit=1000):
-        if other.id == order.id:
-            continue
+    """Sealing covers the whole layer: it would also seal what another order has not had checked.
+
+    Paths of ``order`` itself are its own by now, also when a cancelled order of this version was there first.
+    """
+    own = _same_on_windows(uploaded_paths(order.plan))
+    others = [o for o in store.list_orders(limit=1000) if o.id != order.id]
+    # What a cancelled order left there belongs to the order that was opened for the version since.
+    taken_on = _same_on_windows(p for o in others if o.stage != Stage.CANCELLED for p in uploaded_paths(o.plan))
+    for other in others:
+        gone = other.stage == Stage.CANCELLED
         paths = set(other.plan.get("relay_leftover", []))
-        if open_tasks(store.human_tasks, other.plan, BEFORE_SEAL):
+        if gone or open_tasks(store.human_tasks, other.plan, BEFORE_SEAL):
             paths |= set(uploaded_paths(other.plan))
         for path in sorted(paths):
-            if path.rpartition("/")[0] == layer_path and _is_unsealed(relay, path):
+            if path.casefold() in own or (gone and path.casefold() in taken_on):
+                continue
+            if path.rpartition("/")[0].casefold() == layer_path.casefold() and _is_unsealed(relay, path):
                 raise _StopError(
                     "LAYER_BEING_CHECKED",
-                    f"同一个目录里的 {path.rpartition('/')[2]} 还没有验证通过，现在封版会把它一起封掉。"
-                    "等它验证完再点重试；它已经不要了，就请中转站的系统管理员先删掉",
+                    f"同一个目录里的 {path.rpartition('/')[2]} "
+                    + ("是已经中止的单留下的" if gone else "还没有验证通过")
+                    + "，现在封版会把它一起封掉。"
+                    + ("" if gone else "等它验证完再点重试；它已经不要了，就")
+                    + "请中转站的系统管理员先删掉"
+                    + ("，再点重试" if gone else ""),
                     {"order_id": other.id, "target_path": path},
                 )
 
@@ -201,12 +224,14 @@ def run_ingest_and_seal(
         except RelayNotFoundError:
             client_ref = ""
         if order.plan.get("relay_leftover"):
-            _refuse_leftovers(relay_client, parts)
+            _refuse_leftovers(relay_client, parts, order.plan["relay_leftover"])
             # A name that is free now only gets what this round sends. A sealed one stays marked:
             # an administrator may open it again, with the old files still in it.
             plan = dict(store.get_order(order_id).plan)
-            free = {p["target_path"] for p in parts if _folder(relay_client, p["target_path"]) is None}
-            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p not in free]
+            free = _same_on_windows(
+                p["target_path"] for p in parts if _folder(relay_client, p["target_path"]) is None
+            )
+            plan["relay_leftover"] = [p for p in plan["relay_leftover"] if p.casefold() not in free]
             store.update_plan(order_id, plan=plan, actor=actor)
 
         with relay_client.ingest_slot():
@@ -229,11 +254,13 @@ def run_ingest_and_seal(
                                 attempt_no=attempt_no,
                                 idempotency_key=idempotency_key,
                                 handoff=handoff,
+                                may_be_gone=_by_digest(part),
                             )
                         )
                         break
                     except RelayNotFoundError as exc:
-                        # Sessions do not survive a relay restart: rebuild once with attempt_no + 1.
+                        # Sessions do not survive a relay restart, and one whose files were removed is of
+                        # no use: rebuild once with attempt_no + 1.
                         if not client_ref or round_no == 1 or exc.code != "session_not_found":
                             raise
                         attempt_no += 1
@@ -255,7 +282,7 @@ def run_ingest_and_seal(
                 return store.fail_to_needs_action(
                     order_id,
                     reason_code=HUMAN_TASK,
-                    reason_message=f"已上传到中转站，还没有封版。请先完成“{waiting[0].name}”，然后在这里记录结果",
+                    reason_message=uploaded_message(waiting[0]),
                     actor=actor,
                     evidence={"task": waiting[0].id, "target_path": target_path},
                 )
@@ -377,8 +404,12 @@ def _ingest_once(
     attempt_no: int,
     idempotency_key: str,
     handoff: HandoffSender | None,
+    may_be_gone: bool,
 ) -> str:
     """Open (or replay) the session, send every file, complete. Returns the session id.
+
+    ``may_be_gone``: the relay can tell whether it still has this version. An administrator may have
+    removed the directory since, while its session still says that everything arrived.
 
     The relay re-hashes every file on complete (422 on any mismatch), so the local manifest
     is not compared against a relay value here.
@@ -398,8 +429,12 @@ def _ingest_once(
         external_ref=session_id,
         evidence={"session_id": session_id, "target_path": target_path, "attempt_no": attempt_no},
     )
-    if created.get("status") == "ingested":
-        return session_id  # taken in by an earlier run; the relay closed this session
+    if created.get("status") == "ingested":  # taken in by an earlier run; the relay closed this session
+        if client_ref and may_be_gone and _folder(relay_client, target_path) is None:
+            raise RelayNotFoundError(
+                "上传过的版本目录已经不在中转站里", status_code=404, code="session_not_found"
+            )
+        return session_id
     for fspec in files_spec:
         rel = str(fspec["rel"])
         if handoff is not None and handoff.send(

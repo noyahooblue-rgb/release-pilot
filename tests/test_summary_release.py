@@ -19,7 +19,7 @@ from pilot.core.human_steps import (
     result_fillers,
     review_digest,
 )
-from pilot.steps.formal_version import refuse_outdated
+from pilot.steps.formal_version import functional_order, refuse_outdated
 from pilot.steps.package_release import load_package_template, zip_names
 from pilot.steps.summary_plan import (
     DocumentRules,
@@ -784,7 +784,11 @@ def test_a_formal_name_typed_in_another_batch_shares_nothing(pair: Pair) -> None
     other = release.open(BASE, plan={"batch": "B99"})
     release.fill(other, "COLLECT_PLAN", summary=form(), formal_version=FORMAL)
     pair.documents(other)
-    assert "另一张发版单" in release.refused(other, "BUILD", builds=pair.built(other, "50"))
+    # The pipelines of another batch count for themselves, so the same number there is another build.
+    release.fill(other, "BUILD", builds=pair.built(other, "50"))
+    assert functional_order(pair.store, pair.store.get_order(alone)) is None
+    kept = pair.store.effects.latest(alone, "trigger_build:source")
+    assert kept is not None and kept.state.value == "CONFIRMED"
 
 
 def test_sealing_the_formal_version_by_hand_checks_the_same(

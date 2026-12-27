@@ -51,8 +51,8 @@ class AuditLogger:
         self._redactor = redactor
 
     def _sanitize_detail(self, detail: dict[str, Any] | None) -> str:
-        raw = json.dumps(detail or {}, ensure_ascii=False, sort_keys=True)
-        return self._redactor.redact(raw, scrub_paths=True)
+        clean = self._redactor.redact_all(detail or {}, scrub_paths=True)
+        return json.dumps(clean, ensure_ascii=False, sort_keys=True)
 
     def record(
         self,
